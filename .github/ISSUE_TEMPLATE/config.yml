@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Hyperflare serving quickstart
+    url: https://github.com/NVIDIA/hyperflare-inference/blob/main/QUICKSTART.md
+    about: Native Flare installation, prepared cores and publisher review.
+  - name: Qwen4 preparation
+    url: https://github.com/local-inference-lab/hyperflare-recipes/blob/main/docs/models/qwen38.md
+    about: Qwen4 recipe capabilities and hardware requirements.

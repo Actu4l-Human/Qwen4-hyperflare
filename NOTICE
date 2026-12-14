@@ -1,0 +1,20 @@
+Qwen4 Hyperflare for DGX Spark
+
+Derived from Actu4l-Human/Qwen4 and the work of MiaAI-Lab.
+Copyright (c) 2026 MiaAI-Lab. See LICENSE for the MIT terms.
+
+Hyperflare and Hyperflare Recipes are installed separately:
+https://github.com/NVIDIA/hyperflare-inference
+https://github.com/local-inference-lab/hyperflare-recipes
+
+The compatibility patch modifies the Hyperflare Recipes Qwen4 checkpoint
+schema, PLE scale handling, NVFP4 expert scales and associated tests.
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare community
+contributors. See LICENSE-Hyperflare for the Apache License 2.0.
+
+Qwen4-35B-A3B-Unbound by nokeep: https://nokeep.ai
+Hosted services, APIs and products must credit the model with the above
+name and link wherever it is listed or described. See the publisher's terms:
+https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/blob/2925ce097da1f7840a408eb57cc64f5460ef07f2/NOTICE
+Optional DFlash2 drafter: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+Neither weights nor compiled cores are distributed in this repository.

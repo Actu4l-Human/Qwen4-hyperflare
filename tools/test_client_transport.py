@@ -1,0 +1,311 @@
+"""Wire-level checks for the common inference transport. No real server or credentials."""
+import http.server
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import bench
+import client
+
+TOOLS = Path(__file__).resolve().parent
+KEY = 'synthetic-transport-key'
+MARKER = 'private-server-text'
+DELTA = {'choices': [{'index': 0, 'delta': {'content': 'hi'}}]}
+FINISH = {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}
+USAGE = {'usage': {'prompt_tokens': 3, 'completion_tokens': 2}}
+CHAT = {'choices': [{'message': {'content': 'OK'}, 'finish_reason': 'stop'}]}
+
+
+def events(*chunks):
+    return b''.join(b'data: ' + json.dumps(c).encode() + b'\n\n' for c in chunks) + b'data: [DONE]\n\n'
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        server = self.server
+        if self.path in ('/slow-header', '/slow-chunk'):
+            self.wfile.write(b'HTTP/1.1 200 OK\r\n')
+            if self.path == '/slow-header':
+                self.wfile.write(b'X-Note: ')
+                end = b'\r\nContent-Length: 2\r\n\r\n{}'
+            else:
+                self.wfile.write(b'Transfer-Encoding: chunked\r\n\r\n2;info=')
+                end = b'\r\n{}\r\n0\r\n\r\n'
+            try:
+                for _ in range(40):
+                    self.wfile.write(b'x')
+                    time.sleep(.025)
+                self.wfile.write(end)
+            except OSError:
+                pass  # the client should close without waiting for the line to end
+            return
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length']))) if self.command == 'POST' else {}
+        server.requests.append((self.path, self.headers.get('Authorization'), request.get('model')))
+        body = server.body
+        if body is None:
+            if self.path.endswith('/models'):
+                body = json.dumps({'data': [{'id': server.model}]}).encode()
+            elif request.get('stream'):
+                body = events(DELTA, FINISH, USAGE | {'tensorfold': {'tokens_per_second': 42, 'prefill_seconds': .5},
+                                                       'usage': USAGE['usage'] | {'prompt_tokens_details': {'cached_tokens': 0}}})
+            else:
+                body = json.dumps(CHAT).encode()
+        self.send_response(server.status)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        try:
+            for start in range(0, len(body), server.chunk):
+                self.wfile.write(body[start:start + server.chunk])
+                if server.delay:
+                    time.sleep(server.delay)
+        except OSError:
+            pass  # expected if the client rejected the response partway through
+
+    do_GET = do_POST = answer
+
+
+class TransportTest(unittest.TestCase):
+    def serve(self, model='custom-model'):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.model, server.requests = model, []
+        server.body, server.status, server.chunk, server.delay = None, 200, 65536, 0
+        server.url = f'http://127.0.0.1:{server.server_port}'
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
+        return server
+
+    def setUp(self):
+        self.server = self.serve()
+        self.enterContext(patch.dict(os.environ))
+        for name in list(os.environ):
+            if name in ('API_KEY', 'SECOND_API_KEY', 'MODEL') or name.lower().endswith('_proxy'):
+                os.environ.pop(name)
+        self.enterContext(patch.object(client, 'API_URL', self.server.url))
+        self.enterContext(patch.object(client, '_MODEL', None))
+        self.enterContext(patch.object(client, '_MODEL_URL', None))
+
+    def tool(self, *args, **env):
+        return subprocess.run([sys.executable, '-B', *args], cwd=TOOLS, capture_output=True, text=True, timeout=10,
+                              env={**os.environ, 'API_URL': self.server.url, 'API_KEY': KEY, **env})
+
+    def test_direct_requests_ignore_proxy_without_bypass_and_discover_the_model(self):
+        proxy = self.serve('wrong-model')
+        for args in (('client.py', 'hello'), ('client.py', '--stream', 'hello'), ('bench.py',),
+                     ('bench_streams.py', self.server.url + '/v1/', '--prefill-only', '--sizes', '50', '--reps', '1')):
+            with self.subTest(args=args):
+                self.server.requests.clear()
+                result = self.tool(*args, API_URL=self.server.url + '/v1', http_proxy=proxy.url, DECODE_ONLY='1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(KEY, result.stdout + result.stderr)
+                self.assertFalse(proxy.requests)
+                listing, *chats = self.server.requests
+                self.assertEqual(listing, ('/v1/models', 'Bearer ' + KEY, None))
+                self.assertEqual(set(chats), {('/v1/chat/completions', 'Bearer ' + KEY, self.server.model)})
+
+    def test_prefix_and_model_cache_follow_the_selected_endpoint(self):
+        other = self.serve('other')
+        for server, suffix in ((self.server, '/gw/v1/'), (other, '/gw/'), (self.server, '/gw')):
+            client.API_URL = server.url + suffix
+            client.chat([])
+            self.assertEqual(server.requests[-1], ('/gw/v1/chat/completions', None, server.model))
+        with patch.dict(os.environ, MODEL='override'):
+            client.API_URL = other.url
+            bench.run('hello', 16)
+            self.assertEqual(other.requests[-1], ('/v1/chat/completions', None, 'override'))
+            self.assertEqual(len(other.requests), 3)  # no lookup with an explicit override
+
+    def test_invalid_and_unprotected_authorities_are_refused_before_io(self):
+        with patch.object(client._OPENER, 'open', side_effect=AssertionError('outbound request')):
+            for bad in ('ftp://localhost', 'http:///v1', '127.0.0.1:80', 'http://host:99999', 'http://host:abc',
+                        'http://[::1', 'http://host:0', 'http://host:80:81', 'http://localhost/..', 'http://host\\x',
+                        ' http://localhost', 'http://localhost/\n', 'http://localhost#' + KEY,
+                        'http://user:' + KEY + '@localhost', 'http://localhost/v1?token=' + KEY):
+                client.API_URL = bad
+                with self.subTest(url=bad), self.assertRaisesRegex(client.ApiError, 'API_URL') as err:
+                    client.get_json('/v1/models')
+                self.assertNotIn(KEY, str(err.exception))
+            for url in ('http://remote.invalid', 'http://192.0.2.10', 'http://[2001:db8::1]', 'http://0.0.0.0',
+                        'http://[::ffff:127.0.0.1]'):
+                client.API_URL = url
+                for key in (client.using_key(KEY), patch.dict(os.environ, API_KEY=KEY)):
+                    with self.subTest(url=url), key, self.assertRaisesRegex(client.ApiError, 'clear text'):
+                        client.load_status()
+
+    def test_local_and_https_credentials_and_unkeyed_http_are_allowed(self):
+        for url, key in (('http://127.0.0.2', KEY), ('http://[::1]', KEY), ('http://localhost', KEY),
+                         ('https://remote.invalid/v1', KEY), ('http://remote.invalid', '')):
+            client.API_URL = url
+            with self.subTest(url=url), client.using_key(key), patch.object(client._OPENER, 'open', return_value=io.BytesIO(b'{}')) as call:
+                self.assertEqual(client.get_json('/v1/models'), {})
+                self.assertEqual(call.call_args.args[0].get_header('Authorization'), 'Bearer ' + key if key else None)
+
+    def test_invalid_environment_url_fails_without_echo_or_traceback(self):
+        for args, status in ((('client.py', 'hello'), 2), (('toolcheck.py',), 2), (('bench.py',), 1)):
+            result = self.tool(*args, API_URL='http://user:' + KEY + '@127.0.0.1:1', MODEL='explicit')
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn('API_URL', result.stderr)
+            self.assertNotIn(KEY, result.stdout + result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+
+    def test_bounded_documents_and_reflected_errors(self):
+        self.server.body = json.dumps({'pad': MARKER * 40}).encode()
+        with patch.object(client, 'JSON_LIMIT', 120), patch.object(client, 'CHAT_LIMIT', 160):
+            for call in (lambda: client.get_json('/v1/models'), lambda: client.post_json('/v1/chat/completions', {}),
+                         lambda: client.response_bytes('/metrics')):
+                with self.assertRaises(client.ApiError) as err:
+                    call()
+                self.assertNotIn(MARKER, str(err.exception))
+            self.assertIn('pad', client.post_json('/tokenize', {}))
+        self.server.status = 403
+        self.server.body = b'x' * 290 + KEY.encode() + b'end'
+        for limit in (300, 512):  # key crosses the byte limit or the diagnostic display limit
+            with client.using_key(KEY), patch.object(client, 'ERROR_LIMIT', limit), self.assertRaisesRegex(client.ApiError, '403') as err:
+                client.get_json('/v1/models')
+            self.assertNotIn(KEY[:8], str(err.exception))
+
+    def test_trickling_json_error_and_stream_share_the_original_deadline(self):
+        self.server.chunk, self.server.delay = 4, .025
+        for code, stream in ((200, False), (200, True), (403, False)):
+            self.server.status = code
+            self.server.body = events(DELTA, FINISH, USAGE) if stream else json.dumps({'pad': 'x' * 240}).encode()
+            start = time.monotonic()
+            with self.subTest(code=code, stream=stream), patch.dict(os.environ, MODEL='m'), self.assertRaisesRegex(
+                    client.ApiError, 'timed out' if code == 200 else 'HTTP 403'):
+                client.chat([], stream=stream, timeout=.2)
+            self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_deadline_interrupts_slow_headers_and_chunk_size_lines(self):
+        # Neither line terminates for a second, but each byte arrives before a socket idle timeout.
+        for path in ('/slow-header', '/slow-chunk'):
+            with self.subTest(path=path):
+                start = time.monotonic()
+                with self.assertRaisesRegex(client.ApiError, 'timed out'):
+                    client.get_json(path, timeout=.12)
+                self.assertLess(time.monotonic() - start, .6)
+
+    def test_helios_whole_and_stream_preserve_reasoning_usage_and_timings(self):
+        # Helios sends null usage until its final, choice-less usage chunk. Timings travel there too.
+        usage = {'prompt_tokens': 12, 'completion_tokens': 4, 'total_tokens': 16,
+                 'prompt_tokens_details': {'cached_tokens': 8}, 'completion_tokens_details': {'reasoning_tokens': 2}}
+        timings = {'cache_n': 8, 'prompt_n': 4, 'prompt_ms': 125.0, 'predicted_n': 4, 'predicted_ms': 50.0}
+        envelope = {'id': 'chatcmpl-test', 'created': 1234, 'model': self.server.model}
+
+        def chunk(delta, finish=None):
+            return envelope | {'object': 'chat.completion.chunk', 'usage': None,
+                               'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
+
+        whole = envelope | {'object': 'chat.completion', 'usage': usage, 'timings': timings,
+                            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
+                                'role': 'assistant', 'reasoning_content': 'thought', 'content': 'OK'}}]}
+        streamed = events(chunk({'role': 'assistant', 'content': ''}), chunk({'reasoning_content': 'thought'}),
+                          chunk({'content': 'OK'}), chunk({}, 'stop'), envelope | {
+                              'object': 'chat.completion.chunk', 'choices': [], 'usage': usage, 'timings': timings})
+        for stream, data in ((False, json.dumps(whole).encode()), (True, streamed)):
+            with self.subTest(stream=stream), patch.dict(os.environ, MODEL=self.server.model):
+                self.server.body = data
+                reply = client.chat([{'role': 'user', 'content': 'hi'}], thinking=True, stream=stream)
+                self.assertEqual((reply.content, reply.reasoning, reply.finish_reason), ('OK', 'thought', 'stop'))
+                self.assertEqual((reply.prompt_tokens, reply.cached_tokens), (12, 8))
+                self.assertEqual(reply.usage['completion_tokens_details']['reasoning_tokens'], 2)
+                self.assertEqual(reply.prefill_seconds, .125)
+                if stream:
+                    self.assertIsNotNone(reply.first_token_s)
+
+    def test_clock_steps_do_not_change_elapsed_or_first_token_time(self):
+        for stream in (False, True):
+            with patch.object(client.time, 'time', return_value=1_700_000_000):
+                reply = client.chat([], stream=stream)
+            self.assertGreater(reply.seconds, 0)
+            if stream:
+                self.assertTrue(0 < reply.first_token_s <= reply.seconds)
+
+
+class ReplyTest(unittest.TestCase):
+    def test_whole_reply_rejects_ambiguous_and_malformed_data_without_echo(self):
+        good = CHAT['choices'][0]
+        malformed = [[], MARKER, {'choices': [good, good]}, {'choices': [MARKER]}, {'choices': {}},
+                     CHAT | {'usage': MARKER}, CHAT | {'tensorfold': []}, CHAT | {'speculative': MARKER}]
+        for field in ({'index': 1}, {'message': MARKER}, {'message': {'content': [MARKER]}},
+                      {'finish_reason': True}, {'finish_reason': ' '}):
+            malformed.append({'choices': [good | field]})
+        for calls in ([MARKER], {}, [{'function': MARKER}], [{'function': {}}], [{'function': {'name': 'f', 'arguments': []}}]):
+            malformed.append({'choices': [good | {'message': {'tool_calls': calls}}]})
+        for raw in malformed:
+            with self.subTest(raw=raw), self.assertRaises(client.ApiError) as err:
+                client._parse_whole(raw)
+            self.assertNotIn(MARKER, str(err.exception))
+        msg = {'content': None, 'reasoning_content': 'thinking', 'tool_calls': [
+            {'id': 'c', 'function': {'name': 'add', 'arguments': '{}'}}]}
+        reply = client._parse_whole({'choices': [{'message': msg, 'finish_reason': 'tool_calls'}]})
+        self.assertEqual((reply.reasoning, reply.tool_calls[0]['name']), ('thinking', 'add'))
+
+    def test_chat_requires_a_finish_reason_even_if_the_message_is_readable(self):
+        for fields in ({}, {'finish_reason': None}):
+            raw = {'choices': [{'message': {'content': MARKER}, **fields}]}
+            with patch.dict(os.environ, MODEL='m'), patch.object(client, 'post_json', return_value=raw), \
+                    self.assertRaisesRegex(client.ApiError, 'finish reason') as error:
+                client.chat([])
+            self.assertNotIn(MARKER, str(error.exception))
+
+    def test_stream_rejects_mixed_choices_and_post_finish_data(self):
+        for chunk in ({'choices': [DELTA['choices'][0]] * 2}, {'choices': [{'index': 1}]}, {'choices': [{'index': True}]},
+                      {'choices': [{'delta': {'content': [MARKER]}}]}, {'choices': [{'delta': {'reasoning': {}}}]},
+                      {'choices': [{'finish_reason': ' '}]}, {'usage': MARKER}, {'tensorfold': [MARKER]}):
+            with self.subTest(chunk=chunk), self.assertRaises(client.ApiError) as err:
+                list(client.stream_events('/chat', io.BytesIO(events(DELTA, chunk, FINISH))))
+            self.assertNotIn(MARKER, str(err.exception))
+        for call in (MARKER, {'index': -1}, {'index': True}, {'index': '0'}, {'function': MARKER},
+                     {'function': {'name': []}}, {'function': {}, 'id': 7}):
+            with self.subTest(call=call), self.assertRaises(client.ApiError):
+                list(client.stream_events('/chat', io.BytesIO(events({'choices': [{'delta': {'tool_calls': [call]}}]}, FINISH))))
+        for extra in (DELTA, FINISH, {'error': {'message': MARKER}}):
+            with self.assertRaises(client.ApiError):
+                list(client.stream_events('/chat', io.BytesIO(events(DELTA, FINISH, extra))))
+        self.assertEqual(list(client.stream_events('/chat', io.BytesIO(events(DELTA, FINISH, USAGE))))[-1]['usage'], USAGE['usage'])
+
+    def test_limits_count_wire_bytes_before_decoding_and_bound_split_events(self):
+        with patch.object(client, 'EVENT_LIMIT', 100):
+            for data in (b'data: ' + 'Ж'.encode() * 60 + b'\n\n', b'data: \n' * 30 + b'\n', b':' + b'x' * 101 + b'\n'):
+                with self.assertRaisesRegex(client.ApiError, 'exceeded'):
+                    list(client.stream_events('/chat', io.BytesIO(data)))
+        with patch.object(client, 'STREAM_LIMIT', 100), self.assertRaisesRegex(client.ApiError, 'stream exceeded'):
+            list(client.stream_events('/chat', io.BytesIO(events(DELTA, FINISH, USAGE))))
+
+    def test_split_tool_deltas_keep_their_indexes(self):
+        def calls(*parts):
+            return {'choices': [{'delta': {'tool_calls': list(parts)}}]}
+        data = events(calls({'index': 1, 'id': 'b', 'function': {'name': 'f', 'arguments': '{'}}),
+                      calls({'index': 0, 'id': 'a', 'function': {'name': 'g', 'arguments': '{}'}},
+                            {'index': 1, 'function': {'arguments': '"x":1}'}}),
+                      {'choices': [{'finish_reason': 'tool_calls'}]}, USAGE)
+        with patch.object(client, '_open', return_value=io.BytesIO(data)), patch.dict(os.environ, MODEL='m'):
+            reply = client.chat([], stream=True)
+        self.assertEqual(reply.tool_calls, [{'id': 'a', 'name': 'g', 'arguments': '{}'},
+                                            {'id': 'b', 'name': 'f', 'arguments': '{"x":1}'}])
+
+    def test_non_integer_or_missing_counts_are_not_zero(self):
+        reply = client.Reply()
+        for value in (False, True, 1.0, '44', None):
+            for field in ('cached_tokens', 'prompt_cache_hit_tokens', 'cache_read_input_tokens'):
+                reply.usage = {'prompt_tokens': value, field: value, 'prompt_tokens_details': {'cached_tokens': value}}
+                self.assertIsNone(reply.prompt_tokens)
+                self.assertIsNone(reply.cached_tokens)
+        reply.usage = {'prompt_tokens_details': {'cached_tokens': False}, 'cached_tokens': 7}
+        self.assertEqual(reply.cached_tokens, 7)
+
+    def test_four_repeats_including_a_cut_final_piece(self):
+        for text in ('!!!!', '!!!!!!!', '好的好的好的好', ' very' * 4 + ' ver', 'abababa', '12 34 ' * 4):
+            self.assertTrue(client.degenerate(text), text)
+        for text in ('', ' ', '!!!', 'OK.', 'ha ha ha', 'No no no no.', '2 + 2 = 4. 4 is even.', 'x' * 10000 + ' y'):
+            self.assertFalse(client.degenerate(text), text)

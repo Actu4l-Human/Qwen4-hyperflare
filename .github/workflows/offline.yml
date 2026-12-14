@@ -1,0 +1,38 @@
+name: Offline checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENSPEC_TELEMETRY: '0'
+      OPENSPEC_NO_UPDATE_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24.0'
+          package-manager-cache: false
+      - name: Install OpenSpec
+        run: npm install --global --ignore-scripts --no-audit --no-fund @fission-ai/openspec@2.4.1
+      - name: Check Qwen4 compatibility patch against the pinned Hyperflare recipe
+        run: |
+          git init -q "$RUNNER_TEMP/recipes"
+          git -C "$RUNNER_TEMP/recipes" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 58c86ad8f931b2b603a00323cc8a009b7f67c981
+          git -C "$RUNNER_TEMP/recipes" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/recipes" apply --check "$PWD/patches/hyperflare-qwen4-ple.patch"
+      - name: Check native launch, core preparation, clients and specifications
+        run: scripts/check-offline.sh
