@@ -4,6 +4,8 @@ Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `h
 
 **Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/docs/models/qwen38.md). `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
 
+[Benchmarks: Hyperflare vs. TensorFold](#benchmarks-hyperflare-vs-tensorfold) · [DFlash2 setup](#single-lane-gb10-performance-profile)
+
 ## Quick start
 
 Use a non-root Linux account on the Spark. The launcher requires Bash, Python 3.10+ with Linux pidfds, `/proc` and a working NVIDIA driver. Run commands from this checkout. **Start with a new `.env`** if migrating from TensorFold; see [.env.example](.env.example). Preview the cold path without any downloads, GPU work or state changes:
@@ -86,6 +88,40 @@ The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/
 
 **Output quality was spot-checked, not benchmarked.** The adaptive profile passed six synthetic image checks and the final vision smoke test. An earlier configuration with a fixed six-row verification budget called the red circle blue. These checks do not establish quality parity with MTP. Test representative prompts and images before switching workloads.
 
+## Benchmarks: Hyperflare vs TensorFold
+
+On one DGX Spark GB10, **Hyperflare with DFlash2 decoded code 7.1% faster than TensorFold**. Chat decode was effectively tied. Both Hyperflare profiles processed prompts faster than TensorFold at every length tested. At 219,980 input tokens, DFlash2 delivered the first token **33 seconds sooner** than TensorFold in a single run.
+
+We ran each configuration separately with the same Qwen4-35B-A3B-Unbound-NVFP4 checkpoint, one active inference lane, a 262,144-token KV budget, vision enabled and thinking disabled. TensorFold v1.4.2 (build `74b1eb92f852`) used embedded MTP. Hyperflare [15547d84](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37) used either the default MTP profile or the [adaptive DFlash2 profile](#single-lane-gb10-performance-profile). The DFlash2 results include the RAM-resident embedding table, so the comparison measures the whole profile, not just the drafter.
+
+### Generation speed
+
+Output tokens per second, higher is better. **Decode** measures server generation only. **Two-client throughput** counts total tokens over elapsed time, including prefill and queueing on the single lane.
+
+| Workload | TensorFold MTP | Hyperflare MTP | Hyperflare DFlash2 |
+|---|---:|---:|---:|
+| Code decode | 85.99 | 79.56 | 92.11 |
+| Chat decode | 63.35 | 62.44 | 62.95 |
+| Code, two-client throughput | 86.31 | 83.65 | 93.17 |
+| Prose, two-client throughput | 64.54 | 63.15 | 63.11 |
+
+Decode results are medians of five requests per workload. Two-client results are medians of three bursts. We matched prompts and seeds across configurations, capped replies at 256 tokens and used top-p 0.95 and top-k 20. Temperature was 0.7 for code and bursts, and 1.0 for single-client chat.
+
+### Prompt processing and time to first token
+
+Each cell shows **prefill throughput (input tokens/s) / time to first token (seconds)**. Higher throughput and shorter waits are better. Prefill counts only uncached tokens; time to first token is measured at the client.
+
+| Input tokens | Runs per profile | TensorFold MTP | Hyperflare MTP | Hyperflare DFlash2 |
+|---:|---:|---:|---:|---:|
+| 6,322 | 3 | 3,726 / 1.70 | 5,029 / 1.26 | 5,498 / 1.16 |
+| 12,618 | 3 | 3,692 / 3.42 | 5,398 / 2.35 | 6,059 / 2.10 |
+| 25,182 | 3 | 3,626 / 6.95 | 5,518 / 4.59 | 6,134 / 4.12 |
+| 50,315 | 3 | 3,572 / 14.11 | 5,496 / 9.20 | 6,129 / 8.25 |
+| 117,876 | 1 | 3,377 / 34.95 | 5,316 / 22.29 | 5,907 / 20.08 |
+| 219,980 | 1 | 3,044 / 72.34 | 4,996 / 44.30 | 5,630 / 39.34 |
+
+The first four rows report medians for fresh synthetic prompts. The two longest prompts were measured once each. These are speed measurements, not a comparison of response quality. The comparison used [bench.py](tools/bench.py) and [bench_streams.py](tools/bench_streams.py) with the sampling settings above and extra long prompts; the default `bench.py` command alone does not reproduce the full comparison.
+
 ## Configuration
 
 Flags override exported variables, which override literal `.env` entries. Paths should be absolute. Use `./start.sh --help` for flags.
@@ -116,4 +152,4 @@ For a running server, `python3 tools/bench.py` reads Hyperflare's final streamin
 
 Hyperflare is a research runtime. TensorFold's Docker build, patch stack, qualification scripts, DFlash2 presets and benchmark results do not carry over. Use the [Hyperflare DFlash2 profile](#single-lane-gb10-performance-profile) described above. Specialist tools that depend on TensorFold-only endpoints or counters may not work. For supported requests see [Hyperflare's API](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/api.md).
 
-The [MIT license](LICENSE) covers this project's own code. Hyperflare, its dependencies and model weights have separate terms. Hosted services, APIs and products must credit [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) wherever the model is listed or described. See [NOTICE](NOTICE) and [LICENSE-Hyperflare](LICENSE-Hyperflare).
+The MIT license covers this project's own code. Hyperflare, its dependencies and model weights have separate terms. Hosted services, APIs and products must credit [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) wherever the model is listed or described.
