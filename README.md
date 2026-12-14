@@ -1,6 +1,6 @@
 # Qwen4 on DGX Spark with NVIDIA Hyperflare
 
-Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `http://127.0.0.1:8888/v1`. This variant replaces the TensorFold Docker build with [Hyperflare](https://github.com/NVIDIA/hyperflare-inference). No Docker, Zig, TensorFold or TensorFlow installation is needed.
+Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `http://127.0.0.1:8888/v1`. This variant of Actu4l-Human/Qwen4 replaces its TensorFold Docker build with [Hyperflare](https://github.com/NVIDIA/hyperflare-inference). No Docker, Zig, TensorFold or TensorFlow installation is needed.
 
 **Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/docs/models/qwen38.md). `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
 
@@ -84,6 +84,8 @@ scripts/prepare.sh
 
 The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into Ignition's `paths.hub_cache` (normally `~/.cache/huggingface/hub`, independent of `HF_CACHE`). It exports seven draft positions, MXFP8 draft projections and an NVFP4 draft head. The target retains its original precision and verifies proposals. The server adapts verification to draft acceptance (up to seven rows, alpha 1.5), keeps the 19.1 GiB embedding table in RAM and disables host/disk prefix retention. GPU prefix reuse remains enabled. This needs more available RAM and may change sampled output. For multiple lanes or lower memory use, select `FLARE_PROFILE=mtp` instead. Stop the old server before exporting or switching profiles.
 
+**Output quality was spot-checked, not benchmarked.** The adaptive profile passed six synthetic image checks and the final vision smoke test. An earlier configuration with a fixed six-row verification budget called the red circle blue. These checks do not establish quality parity with MTP. Test representative prompts and images before switching workloads.
+
 ## Configuration
 
 Flags override exported variables, which override literal `.env` entries. Paths should be absolute. Use `./start.sh --help` for flags.
@@ -110,6 +112,8 @@ Keep loopback for personal use. For remote use prefer an SSH tunnel; a wildcard 
 
 For a running server, `python3 tools/bench.py` reads Hyperflare's final streaming `timings` and OpenAI `usage` fields. Use `DECODE_ONLY=1 python3 tools/bench.py` to skip the large prefill prompts. Use a Flare build with request timings; older builds may omit them.
 
-`scripts/check-offline.sh` runs shell syntax, Python tests and strict OpenSpec validation. The launcher tests exercise actual local HTTP processes, not CUDA inference. A real export and completion on the target Spark are required to qualify a model/runtime pair. Hyperflare is a research runtime; the original Docker build, patch stack, qualification scripts, DFlash2 presets and benchmark results do not carry over. Historical notes and specialist tools that expect TensorFold-only endpoints or counters are not evidence of Hyperflare support. For supported requests see [Hyperflare's API](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/api.md).
+`scripts/check-offline.sh` runs shell syntax, Python tests and strict OpenSpec validation. The launcher tests exercise actual local HTTP processes, not CUDA inference. A real export and completion on the target Spark are required to qualify a model/runtime pair.
+
+Hyperflare is a research runtime. TensorFold's Docker build, patch stack, qualification scripts, DFlash2 presets and benchmark results do not carry over. Use the [Hyperflare DFlash2 profile](#single-lane-gb10-performance-profile) described above. Specialist tools that depend on TensorFold-only endpoints or counters may not work. For supported requests see [Hyperflare's API](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/api.md).
 
 The [MIT license](LICENSE) covers this project's own code. Hyperflare, its dependencies and model weights have separate terms. Hosted services, APIs and products must credit [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) wherever the model is listed or described. See [NOTICE](NOTICE) and [LICENSE-Hyperflare](LICENSE-Hyperflare).
