@@ -62,9 +62,8 @@ def options():
     if action == 'stop':
         return args
     args.parallel = number(args.parallel, 'PARALLEL', 8)
-    args.dflash = env['FLARE_PROFILE'] == 'dflash2'
-    if args.dflash and args.parallel != 1:
-        raise LaunchError('dflash2 requires PARALLEL=1 for its tuned verification budget')
+    args.dflash = env['FLARE_PROFILE'] != 'mtp'
+    args.marker = Path(env['BATCH_CORE_MARKER'] if args.dflash and args.parallel > 1 else env['CORE_MARKER'])
     args.trust_store = env.get('FLARE_TRUST_STORE')
     args.context = number(args.context, 'CONTEXT', 1048576)
     args.wait = number(env.get('WAIT_TIMEOUT', '600'), 'WAIT_TIMEOUT', 86400)
@@ -106,13 +105,12 @@ def read_key(path):
 def resolve_core(args):
     if args.core:
         return args.core
-    marker = Path(os.environ['CORE_MARKER'])
     try:
-        path = marker.read_text().strip()
+        path = args.marker.read_text().strip()
     except FileNotFoundError:
         return None
     if not Path(path).is_absolute() or '\n' in path or '\r' in path:
-        raise LaunchError(f'invalid {marker}; run scripts/prepare.sh')
+        raise LaunchError(f'invalid {args.marker}; run scripts/prepare.sh')
     return path
 
 
@@ -122,7 +120,7 @@ def prepare_core(args, lock_fd=None):
     env = os.environ | {'PARALLEL': str(args.parallel), 'DRY_RUN': str(int(args.dry_run))}
     if args.dry_run:
         subprocess.run(['scripts/prepare.sh'], check=True, env=env)
-        return f"<core recorded in {os.environ['CORE_MARKER']}>"
+        return f"<core recorded in {args.marker}>"
     env['QWEN4_PREPARE_LOCK_FD'] = str(lock_fd)
     subprocess.run(['scripts/prepare.sh'], check=True, env=env, pass_fds=(lock_fd,))
     core = resolve_core(args)
@@ -143,8 +141,12 @@ def commands(args, core):
            '--host', args.host, '--port', str(args.port), '--served-model-name', args.model,
            '--max-concurrency', str(args.parallel), '--kv-cache-limit', str(args.context)]
     if args.dflash:
-        run.extend(['--embedding-table-storage', 'ram', '--mtp-max-verification-token-budget', '7',
-                    '--mtp-adaptive-verification-alpha', '1.5',
+        run.extend(['--embedding-table-storage', 'ram'])
+        # This is a total row budget, not a per-lane limit. Let the scheduler
+        # select from the full packed catalog when batching requests.
+        if args.parallel == 1:
+            run.extend(['--mtp-max-verification-token-budget', '7'])
+        run.extend(['--mtp-adaptive-verification-alpha', '1.5',
                     '--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
     if args.key_file:
         run.extend(['--api-key-file', args.key_file])
@@ -342,6 +344,33 @@ def ready(fd, pid, args, key, child=None):
     raise LaunchError(f'readiness timeout: {last}')
 
 
+def _prefetch_table(core, done):
+    """Overlap Linux page-cache fills with Flare's own signed payload verification."""
+    try:
+        directory = os.open(Path(core).parent / 'weights', os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open('engram-0-weights.safetensors', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 20 * 1024**3:
+                return
+            # The Spark NVMe read-ahead window is 128 KiB. Larger hints can
+            # leave gaps that stall the single digest of this 19.1 GiB table.
+            window = 128 * 1024
+            for offset in range(0, info.st_size, window):
+                if done.is_set():
+                    break
+                os.posix_fadvise(fd, offset, window, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Packed cores and filesystems without this hint still load through Flare.
+        return
+
+
 def start(args, state, record, active, lock_fd):
     key = read_key(args.key_file)
     binary = shutil.which(os.environ['FLARE_BIN'])
@@ -403,9 +432,15 @@ def start(args, state, record, active, lock_fd):
         temp.replace(record)
         recorded = True
         fd = os.pidfd_open(child.pid)
+        done = Event()
         try:
+            metadata = report.get('core')
+            if (not args.core and report.get('engram_tables') == 1
+                    and isinstance(metadata, dict) and metadata.get('signatures_verified') is True):
+                Thread(target=_prefetch_table, args=(core, done), daemon=True).start()
             ready(fd, child.pid, args, key, child)
         finally:
+            done.set()
             os.close(fd)
     except BaseException as startup_error:
         try:

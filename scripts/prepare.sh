@@ -9,11 +9,17 @@ hub="$HF_CACHE/hub"
 snapshot="$hub/models--${PINNED_MODEL//\//--}/snapshots/$PINNED_REVISION"
 view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
 export_cmd=("$IGNITION_BIN" export "$view" --gpus 0 --max-concurrency "$PARALLEL")
-if [[ $FLARE_PROFILE == dflash2 ]]; then
-  [[ $PARALLEL == 1 ]] || die 'dflash2 requires PARALLEL=1 for its tuned verification budget'
-  # Only the proposal model is repacked; preserve target precision for verification.
+if [[ $FLARE_PROFILE != mtp ]]; then
+  if (( PARALLEL > 1 )); then
+    CORE_MARKER=$BATCH_CORE_MARKER
+    # Share one vision slot rather than reserving an encoder buffer per text lane.
+    export_cmd+=(--image-concurrency 1)
+  fi
+  # Target projection conversion changes logits; keep it opt-in.
+  scope=draft
+  if [[ $FLARE_PROFILE == dflash2-mxfp8 ]]; then scope=all; fi
   export_cmd+=(--speculative-method dflash2 --mtp-draft-tokens 7 --online-mxfp8
-               --online-mxfp8-scope draft --draft-head-quantization nvfp4)
+               --online-mxfp8-scope "$scope" --draft-head-quantization nvfp4)
 else
   export_cmd+=(--mtp-expert-quantization nvfp4)
 fi

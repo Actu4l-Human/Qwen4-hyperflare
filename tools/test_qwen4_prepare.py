@@ -194,7 +194,30 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertIn('--draft-head-quantization nvfp4', result.stdout)
         self.assertNotIn('--mtp-expert-quantization', result.stdout)
         self.assertIn('core-dflash2.path', result.stdout)
-        self.assertNotEqual(self.prepare(FLARE_PROFILE='dflash2', PARALLEL='2').returncode, 0)
+        self.assertNotIn('--image-concurrency', result.stdout)
+        for lanes in ('2', '4', '8'):
+            with self.subTest(lanes=lanes):
+                dry = self.prepare(FLARE_PROFILE='dflash2', PARALLEL=lanes, DRY_RUN='1')
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertIn('--max-concurrency ' + lanes, dry.stdout)
+                self.assertIn('--image-concurrency 1', dry.stdout)
+                self.assertIn('--online-mxfp8-scope draft', dry.stdout)
+                self.assertIn('core-dflash2-batch.path', dry.stdout)
+        self.assertNotEqual(self.prepare(FLARE_PROFILE='dflash2', PARALLEL='9').returncode, 0)
+        self.assertFalse(self.activity.exists())
+
+    def test_target_conversion_requires_explicit_profile_and_separate_marker(self):
+        result = self.prepare(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--online-mxfp8-scope all', result.stdout)
+        self.assertIn('--draft-head-quantization nvfp4', result.stdout)
+        self.assertIn('core-dflash2-mxfp8.path', result.stdout)
+        self.assertNotIn('--language-model-only', result.stdout)
+        batch = self.prepare(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='8')
+        self.assertEqual(batch.returncode, 0, batch.stderr)
+        self.assertIn('--online-mxfp8-scope all', batch.stdout)
+        self.assertIn('--max-concurrency 8', batch.stdout)
+        self.assertIn('core-dflash2-mxfp8-batch.path', batch.stdout)
         self.assertFalse(self.activity.exists())
 
     def test_rejects_obsolete_flags_before_creating_state(self):

@@ -81,7 +81,7 @@ Use Ctrl-C to finish the foreground run. Once trusted, `./start.sh` starts in th
 
 ## Single-lane GB10 performance profile
 
-Set `FLARE_PROFILE=dflash2` for preparation **and** launch. Leave `FLARE_CORE` unset to avoid overriding the profile's selection. The original MTP export remains available in `core.path`; the new one uses `core-dflash2.path`.
+Use `dflash2` to preserve the target checkpoint's precision. For faster decoding at the cost of different numerical results, try `dflash2-mxfp8`. Use the same profile for preparation **and** launch. Unset `FLARE_CORE` in both the shell and `.env`: an explicit file overrides the selected export, it does not convert weights.
 
 ```bash
 export FLARE_PROFILE=dflash2 PARALLEL=1
@@ -89,13 +89,51 @@ scripts/prepare.sh
 ./start.sh --foreground
 ```
 
-The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into Ignition's `paths.hub_cache` (normally `~/.cache/huggingface/hub`, independent of `HF_CACHE`). It exports seven draft positions, MXFP8 draft projections and an NVFP4 draft head. The target retains its original precision and verifies proposals. The server adapts verification to draft acceptance (up to seven rows, alpha 1.5), keeps the 19.1 GiB embedding table in RAM and disables host/disk prefix retention. GPU prefix reuse remains enabled. This needs more available RAM and may change sampled output. For multiple lanes or lower memory use, select `FLARE_PROFILE=mtp` instead. Stop the old server before exporting or switching profiles.
+The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into Ignition's `paths.hub_cache` (normally `~/.cache/huggingface/hub`, independent of `HF_CACHE`). Both profiles use seven draft positions, MXFP8 draft projections, an NVFP4 draft head and adaptive verification (alpha 1.5, up to seven verification rows for one active lane). Only `dflash2-mxfp8` also converts eligible BF16 **target** projections, including the vocabulary head. The source checkpoint stays unchanged. The target still verifies proposals, but conversion can change answers. Test your prompts before switching.
 
-**Output quality was spot-checked, not benchmarked.** The adaptive profile passed six synthetic image checks and the final vision smoke test. An earlier configuration with a fixed six-row verification budget called the red circle blue. These checks do not establish quality parity with MTP. Test representative prompts and images before switching workloads.
+DFlash2 keeps the 19.1 GiB embedding table in RAM. GPU prefix reuse remains enabled; host and disk prefix retention are disabled. Use `mtp` for a smaller memory footprint. For all managed directory exports, Linux read-ahead overlaps loading the embedding table with Flare's full weight verification. Explicit `FLARE_CORE` paths and packed cores skip this optimization.
+
+**Quality is workload-dependent.** Each profile passed the red-circle/blue-square vision smoke test. On a separate 22-case sample of the local math, structured-output, long-context and image graders, single-lane `dflash2` passed 12 and `dflash2-mxfp8` passed 14. Both missed some long-context totals, OCR and diagram questions. This small sampled run does not establish quality equivalence. For multi-turn use, keep prior messages intact: changing only the end of one large message did not reliably reuse its prefix, while appending chat turns did.
+
+## Concurrent requests on one GB10
+
+For multiple active clients, stop the server first and export a batch core. Choose `PARALLEL=1` for single-request speed or `2`–`8` to reduce queueing under concurrent load. More lanes improve aggregate throughput but can slow each individual stream. They share the KV token budget. One vision slot is reserved; additional image requests queue.
+
+```bash
+export FLARE_PROFILE=dflash2 PARALLEL=8
+scripts/prepare.sh
+./start.sh --foreground
+```
+
+The batch profile uses Flare's full packed verification catalog. The seven-row limit is a **total** budget, so applying it to eight lanes would prevent useful speculation. You can serve fewer active lanes than the prepared capacity, for example `./start.sh --parallel 4`. To increase capacity beyond the current batch export, stop and prepare again with the larger `PARALLEL` value.
+
+Each DFlash2 profile records its single-lane core in `$STATE_DIR/core-<profile>.path` and the latest batch core in `$STATE_DIR/core-<profile>-batch.path`. Switching back to `PARALLEL=1` selects the original single-lane export. MTP still uses `core.path`. Set `PREPARE=0` to fail instead of automatically exporting a missing core.
+
+### Choosing a profile on DGX Spark
+
+On one GB10 with a shared 262,144-token KV budget, the faster target conversion helped generation but cost some prompt throughput. Use the original precision for long input and short answers, and try MXFP8 for sustained generation. No change to the target checkpoint on disk is needed.
+
+| Measurement | `dflash2` | `dflash2-mxfp8` |
+|---|---:|---:|
+| Single lane: code decode, tokens/s | 89.45 | 104.70 |
+| Single lane: chat decode, tokens/s | 63.97 | 68.78 |
+| Single lane: 25,182-token prefill, tokens/s | 6,078 | 5,858 |
+| Single lane: 219,980-token time to first token | 39.91 s | 41.55 s |
+| Eight lanes: eight distinct mixed prompts, aggregate tokens/s | 210.07 | 217.34 |
+| Eight lanes: repeated code prompt, aggregate tokens/s | 354.4 | 402.2 |
+| Eight lanes: repeated prose prompt, aggregate tokens/s | 288.9 | 290.7 |
+
+Single-lane results use the matched workloads described below: five decode trials, three 25K prompts and one 220K prompt per profile. On six other coding prompts and six other prose prompts per profile, total generated intervals divided by total decode time improved from 94.0 to 106.2 and 52.1 to 57.5 tokens/s respectively. Seeds do not guarantee identical sampled text.
+
+Batch figures are medians of three bursts of eight clients, each capped at 160 output tokens. The mixed test sent four different coding tasks and four different prose tasks per burst. The repeated-prompt test shares the prompt and seed across clients; its aggregate rate is **not** a single user's decode rate. To repeat that test, run this against a fresh eight-lane server for each profile:
+
+```bash
+python3 tools/bench_streams.py http://127.0.0.1:8888 --streams 1,2,4,8 --sizes 8000,32000 --tokens 160 --reps 3 --seed 9001
+```
 
 ## Benchmarks: Hyperflare vs TensorFold
 
-On one DGX Spark GB10, **Hyperflare with DFlash2 decoded code 7.1% faster than TensorFold**. Chat decode was effectively tied. Both Hyperflare profiles processed prompts faster than TensorFold at every length tested. At 219,980 input tokens, DFlash2 delivered the first token **33 seconds sooner** than TensorFold in a single run.
+In the earlier single-lane comparison on one DGX Spark GB10, **Hyperflare with DFlash2 decoded code 7.1% faster than TensorFold**. Chat decode was effectively tied. Both Hyperflare profiles processed prompts faster than TensorFold at every length tested. At 219,980 input tokens, DFlash2 delivered the first token **33 seconds sooner** than TensorFold in a single run. These historical results predate the optional MXFP8 target conversion.
 
 We ran each configuration separately with the same Qwen4-35B-A3B-Unbound-NVFP4 checkpoint, one active inference lane, a 262,144-token KV budget, vision enabled and thinking disabled. TensorFold v1.4.2 (build `74b1eb92f852`) used embedded MTP. Hyperflare [15547d84](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37) used either the default MTP profile or the [adaptive DFlash2 profile](#single-lane-gb10-performance-profile). The DFlash2 results include the RAM-resident embedding table, so the comparison measures the whole profile, not just the drafter.
 
@@ -141,7 +179,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_CORE`, `--core` | Explicit primary `.safetensors` path instead of the local export record. |
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
 | `FLARE_TRUST_STORE` | Optional absolute path to a private Flare trust store. Does not grant new approvals. |
-| `FLARE_PROFILE` | `mtp` (default) or `dflash2` (single-lane GB10 profile above). |
+| `FLARE_PROFILE` | `mtp` (default), `dflash2` (original target precision), or `dflash2-mxfp8` (opt-in target conversion). |
 | `FLARE_BIN`, `IGNITION_BIN` | `flare`, `ignition` on `PATH`, or paths to the executables. |
 | `STATE_DIR`, `HF_CACHE` | Private `${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare` and Hub home `${HF_HOME:-$HOME/.cache/huggingface}`. Ignition separately manages its core cache, normally `~/.cache/flare/cores`. |
 | `PREPARE`, `FOREGROUND`, `DRY_RUN` | `auto` or `0` (never auto-export); foreground and dry run are each `0` or `1`. |

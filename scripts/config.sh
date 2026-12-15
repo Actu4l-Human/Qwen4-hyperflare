@@ -41,8 +41,10 @@ export PARALLEL=${PARALLEL:-1}
 export FLARE_PROFILE=${FLARE_PROFILE:-mtp}
 case $FLARE_PROFILE in
   mtp) export CORE_MARKER="$STATE_DIR/core.path" ;;
-  dflash2) export CORE_MARKER="$STATE_DIR/core-dflash2.path" ;;
-  *) die 'FLARE_PROFILE must be mtp or dflash2' ;;
+  dflash2|dflash2-mxfp8)
+    export CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE.path"
+    export BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch.path" ;;
+  *) die 'FLARE_PROFILE must be mtp, dflash2 or dflash2-mxfp8' ;;
 esac
 [[ $HF_CACHE == /* ]] || die 'HF_CACHE must be an absolute path'
 [[ $PARALLEL =~ ^[1-8]$ ]] || die 'PARALLEL must be 1–8'

@@ -24,7 +24,8 @@ if a[0] == 'inspect':
         Path(started).touch()
     if delay := os.getenv('INSPECT_DELAY'):
         time.sleep(float(delay))
-    print(json.dumps({'model': {'max_active': 1}}))
+    print(json.dumps({'model': {'max_active': 1}, 'engram_tables': 1,
+                      'core': {'signatures_verified': True}}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert a[0] == 'run'
 assert 'HF_TOKEN' not in os.environ
@@ -173,6 +174,69 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(run[run.index('--embedding-table-storage') + 1], 'ram')
         self.invoke('--dry-run', '--parallel', '2', ok=False, **env)
         self.invoke('--dry-run', ok=False, FLARE_PROFILE='unknown')
+
+    def test_dflash_parallel_override_uses_batch_core_and_shared_budget(self):
+        self.state.mkdir(mode=0o700)
+        batch = self.root / 'multi-lane.safetensors'
+        (self.state / 'core-dflash2-batch.path').write_text(str(batch) + '\n')
+        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2')
+        for lanes in ('2', '4', '8'):
+            out = self.invoke('--dry-run', '--parallel', lanes, PARALLEL='1', **env)
+            inspect, run = map(shlex.split, out.splitlines())
+            self.assertEqual((inspect[2], run[2]), (str(batch), str(batch)))
+            self.assertEqual(run[run.index('--max-concurrency') + 1], lanes)
+            self.assertNotIn('--mtp-max-verification-token-budget', run)
+            self.assertNotIn('--mtp-verification-token-budget', run)
+        out = self.invoke('--dry-run', '--parallel', '1', PARALLEL='4', **env)
+        self.assertEqual(shlex.split(out.splitlines()[-1])[2], str(self.core))
+
+    def test_dflash_batch_cold_launch_checks_capacity_before_replacing_single_core(self):
+        self.state.mkdir(mode=0o700)
+        single = self.state / 'core-dflash2.path'
+        single.write_text(str(self.core) + '\n')
+        activity = self.configure_prepare()
+        self.env.update(FLARE_CORE='', FLARE_PROFILE='dflash2')
+        self.invoke('--parallel', '4', ok=False, errors=('capacity',))
+        self.assertEqual(activity.read_text(), 'export\n')
+        self.assertEqual(single.read_text(), str(self.core) + '\n')
+        self.assertEqual((self.state / 'core-dflash2-batch.path').read_text().strip(),
+                         str(self.root / 'export/model.safetensors'))
+        self.assertFalse(self.record.exists())
+
+    def test_optional_mxfp8_export_does_not_shadow_original_weights(self):
+        self.state.mkdir(mode=0o700)
+        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8')
+        self.invoke('--dry-run', ok=False, **env)
+        target = self.root / 'fast model.safetensors'
+        (self.state / 'core-dflash2-mxfp8.path').write_text(str(target) + '\n')
+        out = self.invoke('--dry-run', **env)
+        run = shlex.split(out.splitlines()[-1])
+        self.assertEqual(run[2], str(target))
+        self.assertIn('--verify-weights', run)
+        self.assertEqual(run[run.index('--embedding-table-storage') + 1], 'ram')
+        (self.state / 'core-dflash2-batch.path').write_text(str(self.core) + '\n')
+        self.invoke('--dry-run', '--parallel', '2', ok=False, **env)
+        batch = self.root / 'fast batch.safetensors'
+        (self.state / 'core-dflash2-mxfp8-batch.path').write_text(str(batch) + '\n')
+        out = self.invoke('--dry-run', '--parallel', '8', **env)
+        run = shlex.split(out.splitlines()[-1])
+        self.assertEqual(run[2], str(batch))
+        self.assertNotIn('--mtp-max-verification-token-budget', run)
+        out = self.invoke('--dry-run', FLARE_PROFILE='dflash2', FLARE_CORE='', PREPARE='0')
+        self.assertEqual(shlex.split(out.splitlines()[-1])[2], str(self.core))
+
+    def test_table_read_ahead_cannot_block_launch_on_a_nonregular_companion(self):
+        self.state.mkdir(mode=0o700)
+        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        weights = self.core.parent / 'weights'
+        weights.mkdir()
+        os.mkfifo(weights / 'engram-0-weights.safetensors')
+        self.addCleanup(self.invoke, stop=True)
+        out = self.invoke(FLARE_PROFILE='dflash2', FLARE_CORE='', PREPARE='0')
+        self.assertIn('Hyperflare ready', out)
+        self.assertIn('--verify-weights', json.loads(self.record.read_text())['command'])
 
     def test_cold_cli_dry_run_does_not_attempt_export(self):
         out = self.invoke('--dry-run', FLARE_CORE='', IGNITION_BIN='/missing/ignition')
