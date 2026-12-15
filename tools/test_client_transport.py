@@ -1,4 +1,5 @@
 """Wire-level checks for the common inference transport. No real server or credentials."""
+from decimal import Decimal
 import http.server
 import io
 import json
@@ -49,12 +50,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass  # the client should close without waiting for the line to end
             return
-        request = json.loads(self.rfile.read(int(self.headers['Content-Length']))) if self.command == 'POST' else {}
+        request = {}
+        if self.command == 'POST':
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])), parse_float=Decimal)
+            server.last_post = request
         server.requests.append((self.path, self.headers.get('Authorization'), request.get('model')))
         body = server.body
         if body is None:
             if self.path.endswith('/models'):
-                body = json.dumps({'data': [{'id': server.model}]}).encode()
+                card = {'id': server.model}
+                if server.flare is not None:
+                    card['flare'] = server.flare
+                body = json.dumps({'data': [card]}).encode()
             elif request.get('stream'):
                 body = events(DELTA, FINISH, USAGE | {'tensorfold': {'tokens_per_second': 42, 'prefill_seconds': .5},
                                                        'usage': USAGE['usage'] | {'prompt_tokens_details': {'cached_tokens': 0}}})
@@ -78,6 +85,7 @@ class TransportTest(unittest.TestCase):
     def serve(self, model='custom-model'):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.model, server.requests = model, []
+        server.flare = server.last_post = None
         server.body, server.status, server.chunk, server.delay = None, 200, 65536, 0
         server.url = f'http://127.0.0.1:{server.server_port}'
         self.addCleanup(server.server_close)
@@ -94,6 +102,7 @@ class TransportTest(unittest.TestCase):
         self.enterContext(patch.object(client, 'API_URL', self.server.url))
         self.enterContext(patch.object(client, '_MODEL', None))
         self.enterContext(patch.object(client, '_MODEL_URL', None))
+        self.enterContext(patch.object(client, '_MODEL_SAMPLING', {}))
 
     def tool(self, *args, **env):
         return subprocess.run([sys.executable, '-B', *args], cwd=TOOLS, capture_output=True, text=True, timeout=10,
@@ -124,6 +133,52 @@ class TransportTest(unittest.TestCase):
             bench.run('hello', 16)
             self.assertEqual(other.requests[-1], ('/v1/chat/completions', None, 'override'))
             self.assertEqual(len(other.requests), 3)  # no lookup with an explicit override
+
+    def test_sampling_metadata_requires_discovery_for_the_current_endpoint(self):
+        defaults = {'temperature': 1.0}
+        ranges = {'temperature': {'min': 0.05, 'max': 2.0}}
+        self.server.flare = {'sampling_defaults': defaults, 'sampling_ranges': ranges, 'other': 'ignored'}
+        other = self.serve('other')
+        self.assertEqual(client.model_sampling(), {})
+        self.assertEqual(client.model_id(), self.server.model)
+        client.API_URL = self.server.url + '/v1/'
+        self.assertEqual(client.model_sampling(), {'sampling_defaults': defaults, 'sampling_ranges': ranges})
+        with patch.dict(os.environ, MODEL='override'):
+            self.assertEqual(client.model_id(), 'override')
+            self.assertEqual(client.model_sampling(), {})
+        self.assertEqual(self.server.requests, [('/v1/models', None, None)])
+        client.API_URL = other.url
+        self.assertEqual(client.model_sampling(), {})
+        self.assertFalse(other.requests)
+        self.assertEqual(client.model_id(), 'other')
+        self.assertEqual(client.model_sampling(), {})
+        self.assertEqual(other.requests, [('/v1/models', None, None)])
+
+    def test_nonfinite_json_is_rejected_before_transport(self):
+        path = '/v1/chat/completions'
+        floats = [float(value) for value in ('nan', 'inf', '-inf')]
+        decimals = [Decimal(value) for value in ('NaN', 'sNaN', 'Infinity', '-Infinity')]
+        cases = [[value] for value in floats + decimals] + [[Decimal('1.25'), value] for value in floats]
+        messages = set()
+        for values in cases:
+            with self.subTest(values=values):
+                with self.assertRaises(client.ApiError) as caught:
+                    client.post_json(path, {'messages': [{'content': MARKER, 'values': values}]}, timeout=2)
+                message = str(caught.exception)
+                self.assertIn('JSON', message)
+                self.assertNotIn(MARKER, message)
+                messages.add(message)
+        self.assertEqual(len(messages), 1)
+        self.assertFalse(self.server.requests)
+
+    def test_finite_decimals_remain_exact_json_numbers_on_the_wire(self):
+        exact = Decimal('0.123456789012345678901234567890')
+        path = '/v1/chat/completions'
+        for values, expected in (([0.125], [Decimal('0.125')]),
+                                 ([0.125, exact], [Decimal('0.125'), exact])):
+            with self.subTest(values=values):
+                client.post_json(path, {'schema': {'enum': values}}, timeout=2)
+                self.assertEqual(self.server.last_post['schema']['enum'], expected)
 
     def test_invalid_and_unprotected_authorities_are_refused_before_io(self):
         with patch.object(client._OPENER, 'open', side_effect=AssertionError('outbound request')):

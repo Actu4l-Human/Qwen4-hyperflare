@@ -1,4 +1,4 @@
-"""Decode burst accounting: queue time is real and unfinished bursts have no rate."""
+"""Decode burst accounting, prefill statistics, and the matched sampling CLI."""
 import contextlib
 import io
 import threading
@@ -54,10 +54,12 @@ class DecodeBurstTest(unittest.TestCase):
         def burst(rate):
             return {'output': 30, 'wall': 30 / rate, 'aggregate_tps': rate, 'decode_tps': 42, 'ttft': 0.25}
 
-        with patch.object(streams, 'decode', side_effect=[burst(2), burst(10), burst(30)] * 2), \
+        bursts = iter([burst(2), burst(10), burst(30)] * 2)
+        with patch.object(streams, 'decode', side_effect=lambda *_: next(bursts)), \
                 patch.object(streams.sys, 'argv', ['bench_streams.py', streams.client.API_URL, '--streams', '1',
                                                    '--decode-only', '--reps', '2']), \
                 patch.object(streams.client, 'model_id', return_value='m'), \
+                patch.object(streams.client, 'model_sampling', return_value={}), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             streams.main()
         self.assertEqual(out.getvalue().count('20.0 tok/s aggregate'), 2)
@@ -81,6 +83,114 @@ class DecodeBurstTest(unittest.TestCase):
             streams.main()
         self.assertEqual(str(stopped.exception.code), '/v1/models lists no model')
         burst.assert_not_called()
+
+
+def prefill_sample(prompt, cached, elapsed, ttft):
+    return {'prompt_tokens': prompt, 'cached': cached, 'prefill_s': elapsed, 'ttft': ttft,
+            'completion_tokens': 16, 'decode_tps': 30, 'decode_s': 0.5}
+
+
+class PrefillMedianTest(unittest.TestCase):
+    def prefill(self, *samples, out=None):
+        url = 'http://127.0.0.1:9'
+        if out is None:
+            out = io.StringIO()
+        pending = iter(samples)
+        with (patch.object(streams.sys, 'argv', ['bench_streams.py', url, '--prefill-only', '--sizes', '50',
+                                                '--reps', str(len(samples))]),
+              patch.object(streams.client, 'API_URL', url), patch.object(streams.client, 'model_id', return_value='m'),
+              patch.object(streams.client, 'model_sampling', return_value={}),
+              patch.object(streams.B, 'run', side_effect=lambda *_: next(pending)), contextlib.redirect_stdout(out)):
+            streams.main()
+        return out.getvalue()
+
+    def test_even_medians_use_each_samples_rate_not_division_after_aggregation(self):
+        out = self.prefill(prefill_sample(1000, 0, 1, 7), prefill_sample(1000, 0, 3, 5))
+        self.assertRegex(out, r'prefill\s+1,000 tok:\s+2\.00 s\s+666\.67 tok/s\s+TTFT\s+6\.00 s')
+        self.assertIn('medians of 2 requests', out)
+
+    def test_odd_medians_are_independent_including_cached_and_uncached_counts(self):
+        out = self.prefill(prefill_sample(1200, 50, 3, 4), prefill_sample(700, 0, 2, 7),
+                           prefill_sample(1000, 100, 1, 2))
+        self.assertRegex(out, r'prefill\s+1,000 tok:\s+2\.00 s\s+383\.33 tok/s\s+TTFT\s+4\.00 s')
+        self.assertIn('(50 cached)', out)
+        self.assertIn('900 uncached tok', out)
+
+    def test_even_token_count_medians_keep_half_tokens(self):
+        out = self.prefill(prefill_sample(1000, 44, 2, 3), prefill_sample(1001, 45, 2, 3))
+        self.assertIn('1,000.5 tok:', out)
+        self.assertIn('478 tok/s', out)
+        self.assertIn('(44.5 cached)', out)
+
+    def test_invalid_evidence_does_not_produce_a_prefill_rate(self):
+        cases = [({'prefill_s': value}, 'server timing')
+                 for value in (None, False, '1', 0, -1, float('inf'), float('nan'))]
+        cases += [({'ttft': value}, 'TTFT') for value in (None, True, -1, float('inf'), float('nan'))]
+        cases += [({'cached': None}, 'invalid prompt/cache counts'),
+                  ({'prompt_tokens': True}, 'invalid prompt/cache counts'),
+                  ({'cached': 1001}, 'invalid prompt/cache counts'),
+                  ({'cached': 257}, 'prompt cache hit'),
+                  ({'prompt_tokens': 44, 'cached': 44}, 'no uncached prompt tokens'),
+                  ({'prefill_s': 1e-309}, 'invalid uncached rate')]
+        for invalid, reason in cases:
+            out = io.StringIO()
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(SystemExit, reason):
+                    self.prefill(prefill_sample(1000, 44, 2, 3), prefill_sample(1000, 44, 2, 3) | invalid, out=out)
+                self.assertNotRegex(out.getvalue(), r'(?m)^prefill\s+\d')
+
+
+class SamplingCLITest(unittest.TestCase):
+    def test_seeded_repetitions_share_a_seed_with_all_clients_in_each_burst(self):
+        url = 'http://127.0.0.1:9'
+        argv = ['bench_streams.py', url, '--seed', '0', '--streams', '2', '--sizes', '50', '--reps', '2']
+        stats = prefill_sample(1000, 44, 2, 3)
+        with (patch.object(streams.sys, 'argv', argv), patch.object(streams.client, 'API_URL', url),
+              patch.object(streams.client, 'model_id', return_value='m'),
+              patch.object(streams.client, 'model_sampling', return_value={}),
+              patch.object(streams.B, 'run', return_value=stats) as run, contextlib.redirect_stdout(io.StringIO())):
+            streams.main()
+        self.assertEqual([(a[0], a[1], a[2:3], kw['seed']) for a, kw in run.call_args_list[:10]],
+                         [(prompt, tokens, (0.7,), seed) for prompt in (streams.PROSE, streams.CODE)
+                          for tokens, seed in ((16, 0), (256, 0), (256, 0), (256, 1), (256, 1))])
+        self.assertEqual([(a[1], a[2:3], kw['seed']) for a, kw in run.call_args_list[10:]],
+                         [(16, (1.0,), 0), (16, (1.0,), 1)])
+
+    def test_seeded_prefill_replays_requests_with_distinct_prefixes_for_repeated_sizes(self):
+        url = 'http://127.0.0.1:9'
+        argv = ['bench_streams.py', url, '--prefill-only', '--seed', '0', '--sizes', '500,500', '--reps', '2']
+        stats = prefill_sample(500, 44, 2, 3)
+
+        def requests_at(timestamp):
+            with (patch.object(streams.sys, 'argv', argv), patch.object(streams.client, 'API_URL', url),
+                  patch.object(streams.client, 'model_id', return_value='m'),
+                  patch.object(streams.client, 'model_sampling', return_value={}),
+                  patch.object(streams.time, 'time', return_value=timestamp),
+                  patch.object(streams.time, 'time_ns', return_value=timestamp * 10**9),
+                  patch.object(streams.B, 'run', return_value=stats) as run,
+                  contextlib.redirect_stdout(io.StringIO())):
+                streams.main()
+            return run.call_args_list
+
+        requests = requests_at(100)
+        self.assertEqual(requests, requests_at(200))
+        self.assertEqual([request.kwargs['seed'] for request in requests], [0, 1, 0, 1])
+        self.assertEqual(len({request.args[0].split('.', 1)[0] for request in requests}), 4)
+
+    def test_rejects_negative_seed_and_seed_with_ratchet_before_any_requests(self):
+        for options, reason in ((['--seed', '-1'], 'nonnegative'),
+                                (['--seed', '0', '--ratchet', 'tune', '--profile', 'plain', '--build', 'test'],
+                                 'cannot be used with --ratchet')):
+            argv = ['bench_streams.py', 'http://127.0.0.1:9', *options]
+            err = io.StringIO()
+            with (self.subTest(options=options), patch.object(streams.sys, 'argv', argv),
+                  patch.object(streams.client, 'model_id') as model_id, patch.object(streams.client, 'run') as run,
+                  contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped):
+                streams.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn(reason, err.getvalue())
+            model_id.assert_not_called()
+            run.assert_not_called()
 
 
 if __name__ == '__main__':

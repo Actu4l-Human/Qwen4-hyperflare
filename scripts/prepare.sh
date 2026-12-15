@@ -28,8 +28,20 @@ command -v python3 >/dev/null || die 'python3 is required to verify the checkpoi
 command -v -- "$IGNITION_BIN" >/dev/null || die "ignition not found: $IGNITION_BIN"
 mkdir -p -- "$STATE_DIR"
 [[ -O $STATE_DIR && $(stat -Lc %a -- "$STATE_DIR") == 700 ]] || die 'STATE_DIR must be private and owned by you (chmod 700)'
-exec 9>>"$STATE_DIR/prepare.lock"
-flock -n 9 || die 'another prepare.sh is already running'
+lock="$STATE_DIR/prepare.lock"
+if [[ -v QWEN4_PREPARE_LOCK_FD ]]; then
+  # Auto-prepare inherits the same open file description from the launcher.
+  lock_fd=$QWEN4_PREPARE_LOCK_FD
+  [[ $lock_fd =~ ^[1-9][0-9]*$ && "/proc/self/fd/$lock_fd" -ef $lock ]] || die 'invalid inherited preparation lock'
+  unset QWEN4_PREPARE_LOCK_FD
+else
+  exec {lock_fd}>>"$lock"
+fi
+flock -n "$lock_fd" || die 'another start, stop or prepare is already running'
+# Refuse even stale or malformed state here. Only the service manager may
+# verify and clear its records; the shared lock excludes a launch in progress.
+[[ ! -e $STATE_DIR/service.json && ! -L $STATE_DIR/service.json ]] ||
+  die 'managed Hyperflare state exists; run ./stop.sh before preparing a core'
 
 checkpoint_view() { python3 -I scripts/qwen4_view.py "$@"; }
 if verification=$(checkpoint_view --state "$STATE_DIR" "$snapshot" "$view" 2>&1); then

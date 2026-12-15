@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Prefill and decode benchmark against the running server.
 
-Every prompt is fresh random prose (a new seed per run), so the prompt cache never resumes more than the chat template's
-opening, which every prompt shares (44 tokens on v1.1.4), and each prompt looks up n-gram rows it has not touched before.
-Reports the server's own prefill seconds, the prefill rate over the tokens it did prefill (prompt minus cached), and decode tokens/s.
+Each prefill row uses different random prose. The benchmark rejects cache reuse beyond the shared chat template prefix
+(44 tokens on v1.1.4). With --seed, the prompts also match across invocations: use a cold prompt cache when repeating a seed.
+Reports server prefill seconds and throughput over prompt tokens minus cached tokens, client TTFT, and server decode rate.
 
-Usage: tools/bench.py [label]      (API_URL, default http://127.0.0.1:$PORT with PORT 8888; DECODE_ONLY=1 skips prefill;
-                                    API_KEY, when set, is sent as a bearer token by tools/client.py, which also
-                                    checks the address, uses no proxy and never follows a redirect; a stream that
-                                    ends early, carries an error or is not server-sent events is not a timing)
+Usage: tools/bench.py [label] [--seed N]
+API_URL defaults to http://127.0.0.1:$PORT with PORT 8888. DECODE_ONLY=1 skips prefill. API_KEY, when set, is sent
+as a bearer token by tools/client.py, which checks the address, uses no proxy, and never follows a redirect.
+An incomplete, erroneous or non-SSE stream is not a timing.
 """
 import http.client
 import math
@@ -31,6 +31,8 @@ SIZES = [(8_000, 1), (16_000, 1), (32_000, 1), (64_000, 1)]
 # The engine resumes a new conversation from the chat template's opening, which every prompt shares (44 tokens on v1.1.4).
 # A prompt of random prose that reuses more than this has hit the prompt cache, and its prefill time says nothing about prefill.
 MAX_SHARED_PREFIX = 256
+_MATCHED_TOP_P, _MATCHED_TOP_K = 0.95, 20
+_CODE_TEMPERATURE, _CHAT_TEMPERATURE = 0.7, 1.0
 
 
 def prose(tokens: int, seed: int) -> str:
@@ -59,19 +61,60 @@ def prefilled(r: dict) -> int:
     return r["prompt_tokens"] - r["cached"]
 
 
-def run(prompt: str, max_tokens: int, temperature=None) -> dict:
-    """One timed streamed request. The model is client.model_id()'s (MODEL, else the listing); the caller has
-    resolved it before the first timing, so only the request itself is inside the timing."""
+def _finite_number(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # a JSON integer can exceed floating-point range
+        return False
+
+
+def print_sampling(seed: int | None) -> None:
+    """Print requested settings and safe model metadata after model discovery."""
+    if seed is None:
+        print("sampling requested: temperature=0 for single code and bursts; single chat/prefill omit temperature; "
+              "top_p, top_k and seed omitted")
+    else:
+        print(f"sampling requested (matched): temperature={_CODE_TEMPERATURE} for code/bursts, "
+              f"temperature={_CHAT_TEMPERATURE} for single chat and prefill; top_p={_MATCHED_TOP_P}, top_k={_MATCHED_TOP_K}, "
+              f"seed={seed} (base; add the repetition index for prefill and decode; "
+              "clients in the same burst share a seed)")
+        print("matching --seed runs on the same server requires a cold prompt cache")
+    print("thinking requested: off (chat_template_kwargs.enable_thinking=false)")
+    metadata = client.model_sampling()
+    defaults = metadata.get("sampling_defaults")
+    ranges = metadata.get("sampling_ranges")
+    default_fields, range_fields = [], []
+    for field in ("temperature", "top_p", "top_k"):
+        value = defaults.get(field) if isinstance(defaults, dict) else None
+        if _finite_number(value):
+            default_fields.append(f"{field}={value}")
+        bounds = ranges.get(field) if isinstance(ranges, dict) else None
+        if isinstance(bounds, dict):
+            lo, hi = bounds.get("min"), bounds.get("max")
+            if _finite_number(lo) and _finite_number(hi) and lo <= hi:
+                range_fields.append(f"{field}=[{lo}, {hi}]")
+    print("sampling advertised defaults: " + (", ".join(default_fields) or "unknown"))
+    print("sampling advertised ranges: " + (", ".join(range_fields) or "unknown"))
+    print("effective sampling not verified: the server may clamp requests or keep fixed settings")
+    print("timing: prefill is server time for uncached tokens; TTFT is client request start to first content or reasoning; "
+          "native server decode rate uses inter-token intervals (generated tokens minus one)")
+
+
+def run(prompt: str, max_tokens: int, temperature=None, *, seed: int | None = None) -> dict:
+    """Time one streamed request. Callers resolve the model first and choose the workload temperature in matched mode."""
     body = {"model": client.model_id(), "stream": True, "max_tokens": max_tokens,
-            "stream_options": {"include_usage": True}, "messages": [{"role": "user", "content": prompt}]}
+            "stream_options": {"include_usage": True}, "messages": [{"role": "user", "content": prompt}],
+            "chat_template_kwargs": {"enable_thinking": False}}
     if temperature is not None:
         body["temperature"] = temperature
+    if seed is not None:
+        body.update(seed=seed, top_p=_MATCHED_TOP_P, top_k=_MATCHED_TOP_K)
     start, first, tf, usage, timings = time.perf_counter(), None, {}, {}, {}
     try:
         with client._open("/v1/chat/completions", body, 3600) as response:
             for chunk in client.stream_events("/v1/chat/completions", response):
                 delta = (chunk["choices"][0].get("delta") or {}) if chunk.get("choices") else {}
-                if (delta.get("content") or delta.get("reasoning_content")) and first is None:
+                if first is None and (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")):
                     first = time.perf_counter()
                 # Runtime stats and usage can arrive in separate chunks.
                 tf = chunk.get("tensorfold") or tf
@@ -84,9 +127,11 @@ def run(prompt: str, max_tokens: int, temperature=None) -> dict:
             # Hyperflare measures prefill and the intervals *between* generated tokens in ms.
             # usage.prompt_tokens already includes cached tokens; timings.prompt_n does not.
             tf = {"tokens_per_second": timings.get("predicted_per_second"), "cached": timings.get("cache_n")}
+            if "predicted_n" in timings:
+                tf["predicted_n"] = timings["predicted_n"]
             for field, name in (("prompt_ms", "prefill_seconds"), ("predicted_ms", "seconds")):
                 ms = timings.get(field)
-                if type(ms) in (float, int) and math.isfinite(ms) and ms > 0:
+                if _finite_number(ms) and ms > 0:
                     tf[name] = ms / 1000
         return normalize(tf, usage, first - start)
     except client.ApiError as exc:
@@ -111,9 +156,10 @@ def normalize(tf: dict, usage: dict, ttft: float) -> dict:
     legacy = elapsed is not None
     if not legacy:
         elapsed = tf.get("seconds")
-    if (rate is None and type(completion) is int and completion > 0
-            and type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0):
-        rate = (completion if legacy else completion - 1) / elapsed
+    count = completion if legacy else tf.get("predicted_n", completion)
+    if (rate is None and type(count) is int and count > (0 if legacy else 1) and _finite_number(count)
+            and _finite_number(elapsed) and elapsed > 0):
+        rate = (count if legacy else count - 1) / elapsed
     return {"prompt_tokens": usage.get("prompt_tokens", tf.get("prompt_tokens")),
             "completion_tokens": completion, "cached": cached,
             "prefill_s": pick("prefill_seconds", "prefill_s"),
@@ -121,33 +167,47 @@ def normalize(tf: dict, usage: dict, ttft: float) -> dict:
 
 
 def main() -> None:
-    label = sys.argv[1] if len(sys.argv) > 1 else "run"
+    p = client.ArgumentParser(description="Benchmark prefill and decode with thinking disabled.")
+    p.add_argument("label", nargs="?", default="run")
+    p.add_argument("--seed", type=int, metavar="N", help="match sampling and prefill prompts across runs (nonnegative)")
+    args = p.parse_args()
+    seed = args.seed
+    if seed is not None and seed < 0:
+        p.error("--seed must be nonnegative")
     try:
         client.model_id()  # the server and the model are checked and named before anything is timed
+        print(f"== {client._one_line(args.label, limit=None)}")
+        print_sampling(seed)
     except client.ApiError as exc:
         sys.exit(str(exc))
-    seed = int(time.time())
-    print(f"== {label}")
+    prompt_seed = time.time_ns() if seed is None else seed
     for tokens, runs in ([] if os.environ.get("DECODE_ONLY") else SIZES):
-        rs = [run(prose(tokens, seed + i * 7919 + tokens) + "\n\nSummarize the text above in one sentence.", 16)
-              for i in range(runs)]
+        rs = []
+        for i in range(runs):
+            prompt = prose(tokens, prompt_seed) + "\n\nSummarize the text above in one sentence."
+            prompt_seed += 1  # vary the prefix even when the token size or sampling seed is reused
+            rs.append(run(prompt, 16, None if seed is None else _CHAT_TEMPERATURE,
+                          seed=None if seed is None else seed + i))
         missing = [k for k in ("prompt_tokens", "cached", "prefill_s") if any(r[k] is None for r in rs)]
         if missing:
             sys.exit(f"the server's reply carries no {', '.join(missing)}: this script does not know its stats layout")
         check_fresh(rs)
+        if not all(_finite_number(r["prefill_s"]) and r["prefill_s"] > 0 for r in rs):
+            sys.exit("the server's reply carries an invalid prefill duration")
         n = statistics.median(r["prompt_tokens"] for r in rs)
-        done = statistics.median(prefilled(r) for r in rs)
+        tps = statistics.median(prefilled(r) / r["prefill_s"] for r in rs)
         shared = statistics.median(r["cached"] for r in rs)
         pre = statistics.median(r["prefill_s"] for r in rs)
         ttft = statistics.median(r["ttft"] for r in rs)
         each = ", ".join("%.2f" % r["prefill_s"] for r in rs)
-        print(f"prefill {n:>7,.0f} tok: {pre:7.2f} s  {done / pre:6.0f} tok/s  TTFT {ttft:6.2f} s"
+        print(f"prefill {n:>7,.0f} tok: {pre:7.2f} s  {tps:6.0f} tok/s  TTFT {ttft:6.2f} s"
               f"  ({shared:,.0f} cached; {runs} run{'s' if runs > 1 else ''}, each {each} s)")
-    for name, prompt, temp in (("code greedy", "Write a Python quicksort with docstring and tests.", 0),
-                               ("chat sampled", "Explain why the sky is blue in a few paragraphs.", None)):
-        rs = [run(prompt, 256, temp) for _ in range(5)]
-        tps = [r["decode_tps"] for r in rs]
-        if not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in tps):
+    for name, prompt, temp in (("code", "Write a Python quicksort with docstring and tests.",
+                               0 if seed is None else _CODE_TEMPERATURE),
+                               ("chat", "Explain why the sky is blue in a few paragraphs.",
+                               None if seed is None else _CHAT_TEMPERATURE)):
+        tps = [run(prompt, 256, temp, seed=None if seed is None else seed + i)["decode_tps"] for i in range(5)]
+        if not all(_finite_number(v) and v > 0 for v in tps):
             sys.exit("the server's reply carries no decode speed: this script does not know its stats layout")
         print(f"decode {name:12s}: {statistics.median(tps):5.1f} tok/s (median of 5)")
 

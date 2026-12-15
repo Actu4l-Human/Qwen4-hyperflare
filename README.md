@@ -8,7 +8,7 @@ Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `h
 
 ## Quick start
 
-Use a non-root Linux account on the Spark. The launcher requires Bash, Python 3.10+ with Linux pidfds, `/proc` and a working NVIDIA driver. Run commands from this checkout. **Start with a new `.env`** if migrating from TensorFold; see [.env.example](.env.example). Preview the cold path without any downloads, GPU work or state changes:
+Use a non-root Linux account on the Spark. The launcher requires Bash, Linux pidfds, `/proc` and a working NVIDIA driver. Use **Python 3.12** for the launcher and tools: it is the version used in CI and required by the pinned exporter. Python 3.10 is only the launcher's syntax floor, not a supported runtime. Run commands from this checkout. **Start with a new `.env`** if migrating from TensorFold; see [.env.example](.env.example). Preview the cold path without any downloads, GPU work or state changes:
 
 ```bash
 ./start.sh --dry-run
@@ -30,18 +30,23 @@ This bypasses source checkpoint download and export. **You select the weights** 
 
 Use Python 3.12, `uv`, Git, the CUDA toolkit (`nvcc`, CUPTI), Rust/Cargo and the [native build prerequisites](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/docs/model-preparation.md#environment-setup). Allow space for the **43.66 GiB source checkpoint plus** the separate core, export staging, build dependencies and kernel caches. Export runs GPU tuning and graph capture. Use an idle Spark. Don't assume the previous engine's memory or performance figures apply.
 
-One way to keep the exporter and native server on the same revision is to build them together. These commands create isolated tool checkouts under ignored `work/`; run once. The upstream preparation project resolves FlashInfer from its main branch; keep its generated `uv.lock` to reuse the same resolution.
+Build the exporter and native server from the same Hyperflare commit. Use the tested [dependency snapshot](requirements/uv.lock), which resolves the FlashInfer fork to [`03328b4a663864ef233962fa633f28043ef5acdd`](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd), not today's `main`. The following commands create fresh tool checkouts under ignored `work/`, check the recipe patch's SHA-256, and install without re-resolving the locked preparation dependencies. Do not sync the recipe checkout separately: its upstream dependency declarations still point at moving branches.
 
 ```bash
-mkdir -p work
-git clone https://github.com/NVIDIA/hyperflare-inference.git work/hyperflare
-git -C work/hyperflare checkout --detach 15547d84c9c1b04e965df2614c223a0ed7325a37
-git clone https://github.com/local-inference-lab/hyperflare-recipes.git work/recipes
-git -C work/recipes checkout --detach 58c86ad8f931b2b603a00323cc8a009b7f67c981
-git -C work/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch"
-cargo build --release --locked --manifest-path work/hyperflare/flare-cli/Cargo.toml
-uv sync --project work/hyperflare --python 3.12 --extra prepare
-uv pip install --python work/hyperflare/.venv/bin/python --no-deps ./work/recipes
+(
+  set -e
+  mkdir -p work
+  git clone https://github.com/NVIDIA/hyperflare-inference.git work/hyperflare
+  git -C work/hyperflare checkout --detach 15547d84c9c1b04e965df2614c223a0ed7325a37
+  git clone https://github.com/local-inference-lab/hyperflare-recipes.git work/recipes
+  git -C work/recipes checkout --detach 58c86ad8f931b2b603a00323cc8a009b7f67c981
+  printf '%s  %s\n' af98728d3c949900d4bdb342e3e8e754d32bf49cbe482a44b134cd7dad86297a patches/hyperflare-qwen4-ple.patch | sha256sum --check --strict
+  git -C work/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch"
+  cp requirements/uv.lock work/hyperflare/uv.lock
+  cargo build --release --locked --manifest-path work/hyperflare/flare-cli/Cargo.toml
+  uv sync --frozen --project work/hyperflare --python 3.12 --extra prepare
+  uv pip install --python work/hyperflare/.venv/bin/python --no-deps --no-build-isolation ./work/recipes
+)
 ```
 
 The recipe patch handles two differences in this checkpoint: the FP32 embedding-table scale must convert losslessly to BF16, and the gate and up projections of an expert can have distinct NVFP4 weight scales. The export keeps those factors separate and still requires a shared input scale. If you already have `ignition` installed, use the patched recipe environment for this export. Serving a prepared core does not need the patch.
@@ -140,7 +145,9 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_BIN`, `IGNITION_BIN` | `flare`, `ignition` on `PATH`, or paths to the executables. |
 | `STATE_DIR`, `HF_CACHE` | Private `${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare` and Hub home `${HF_HOME:-$HOME/.cache/huggingface}`. Ignition separately manages its core cache, normally `~/.cache/flare/cores`. |
 | `PREPARE`, `FOREGROUND`, `DRY_RUN` | `auto` or `0` (never auto-export); foreground and dry run are each `0` or `1`. |
-| `WAIT_TIMEOUT`, `STOP_TIMEOUT` | 600 seconds for readiness after launch; 30 seconds for graceful shutdown. |
+| `INSPECT_TIMEOUT`, `WAIT_TIMEOUT`, `STOP_TIMEOUT` | 60 seconds for core inspection (1–3600), 600 seconds for readiness and 30 seconds for graceful shutdown. The inspection limit does not apply to export. |
+
+Stop the managed server with `./stop.sh` before preparing a new core. Neither automatic nor standalone preparation starts an export while the server is active. If a replacement core already exists, `./start.sh restart` inspects it before stopping the current service.
 
 Keep loopback for personal use. For remote use prefer an SSH tunnel; a wildcard bind provides **no TLS**, and Hyperflare's health, metrics and worker endpoints remain public even with authentication. The Python client reads `API_URL` and `API_KEY` from its environment, not `.env`; it will not send a key over non-loopback HTTP.
 
@@ -148,7 +155,23 @@ Keep loopback for personal use. For remote use prefer an SSH tunnel; a wildcard 
 
 For a running server, `python3 tools/bench.py` reads Hyperflare's final streaming `timings` and OpenAI `usage` fields. Use `DECODE_ONLY=1 python3 tools/bench.py` to skip the large prefill prompts. Use a Flare build with request timings; older builds may omit them.
 
-`scripts/check-offline.sh` runs shell syntax, Python tests and strict OpenSpec validation. The launcher tests exercise actual local HTTP processes, not CUDA inference. A real export and completion on the target Spark are required to qualify a model/runtime pair.
+For matched sampling, use `python3 tools/bench.py --seed 8321` or `python3 tools/bench_streams.py http://127.0.0.1:8888 --seed 8321`. Both disable thinking and report the requested settings separately from the server's advertised sampling limits. A successful response does not prove the server used the requested temperature. TTFT starts at the request and ends at the first streamed content or reasoning text. Prefill throughput is based on uncached tokens; the streams tool reports the median of individual rates, not the ratio of two medians.
+
+`scripts/check-offline.sh` runs Bash syntax checks and the Python tests, including the standalone benchmark-statistics check. The launcher tests exercise local HTTP processes, not CUDA inference.
+
+The separate `recipe-cpu` CI job applies the patch to a disposable checkout of the pinned recipe. It runs the two embedded numeric tests with CPU PyTorch: lossless BF16 scale conversion (including invalid inputs) and `[up, gate]` expert gain ordering with shared input scales. `scripts/check-recipe.py` extracts only the named tests, their numerical helpers, and the real geometry definitions and prefix they depend on. This avoids loading the recipe's GPU-only imports. It does not test full recipe import, checkpoint loading, graph capture or serving.
+
+### Manual GB10 gate for pin changes
+
+Before promoting a change to the exporter/server commit, recipe commit, lock or patch, keep the previous checkout, tools and both signed cores (including companions and public profiles) intact. Record the candidate and previous source pins, lock and patch digests, and GB10 driver/CUDA versions. Compare the package selections from the frozen lock in two fresh tool checkouts on the same platform before qualifying the candidate.
+
+On an idle GB10, use a separate checkout, private `STATE_DIR` and an empty Ignition `paths.core_cache` in the qualification account's `~/.config/flare/config.toml` so export cannot reuse the previous cores. Use the candidate's matching Ignition and Flare and leave `FLARE_CORE` unset in both the shell and `.env`. Run these steps first with `FLARE_PROFILE=mtp`, then with `FLARE_PROFILE=dflash2`, with `PARALLEL=1` for both:
+
+1. Run `scripts/prepare.sh` and confirm a new signed core was exported. Inspect the primary file and confirm the expected checkpoint, publisher and profile before approving trust.
+2. Start with `PREPARE=0 ./start.sh --foreground` and wait for readiness. Check the model list and a known text completion (including streaming), then run `python3 tools/visioncheck.py` and confirm that the colors match their shapes. Stop the server before switching profiles.
+3. Promote only after both profiles pass export, readiness, text and vision checks. Record the results with the candidate pins; CPU CI and benchmark timings alone are not qualification.
+
+If qualification fails, keep the previous pins. To roll back after deployment, stop the candidate, restore the previous checkout, recipe patch and frozen lock as a set, and start with the previous Flare binary and the corresponding previous signed core (`FLARE_CORE`, or the previous profile's state directory). Set `PREPARE=0` to prevent an unintended re-export. Do not reuse candidate state or cores for rollback.
 
 Hyperflare is a research runtime. TensorFold's Docker build, patch stack, qualification scripts, DFlash2 presets and benchmark results do not carry over. Use the [Hyperflare DFlash2 profile](#single-lane-gb10-performance-profile) described above. Specialist tools that depend on TensorFold-only endpoints or counters may not work. For supported requests see [Hyperflare's API](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/api.md).
 

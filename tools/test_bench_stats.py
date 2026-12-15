@@ -15,7 +15,10 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -62,19 +65,23 @@ KEEPALIVE = b": keepalive\n\n"
 TYPED = b'event: message\ndata: {"choices": [{"index": 0, "delta": {"role": "assistant"}}]}\n\n'
 
 
-def serve(frames, key=None, done=True, models=False):
+def serve(frames, key=None, done=True, models=False, *, flare=None):
     """A fake server writing `frames` as an event stream: `data: {chunk}` + blank line per dict (bytes go as they are,
     for keepalive comments, typed events and cut frames), then `data: [DONE]` unless `done` is False, as a connection
     the server or a proxy cut does; with `key` it answers 401 as the engine does unless that bearer token is sent.
     POST only, as the server is in most of these checks (MODEL then names the model), unless `models`: then it also
-    answers GET /v1/models with one id, `discovered-model`, and records every request as (method, path, bearer, body)."""
+    answers GET /v1/models with one id, `discovered-model`, and optional `flare` metadata. Every request is recorded
+    as (method, path, bearer, body)."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             server.requests.append(("GET", self.path, self.headers.get("Authorization"), None))
             if key and self.headers.get("Authorization") != "Bearer " + key:  # as for a completion
                 return self.reply(401, {"error": {"message": "A valid API key is required", "code": "invalid_api_key"}})
             if models and self.path == "/v1/models":
-                return self.reply(200, {"data": [{"id": "discovered-model"}]})
+                card = {"id": "discovered-model"}
+                if flare is not None:
+                    card["flare"] = flare
+                return self.reply(200, {"data": [card]})
             self.reply(404, {"error": {"message": "unknown path " + self.path}})
 
         def do_POST(self):
@@ -138,6 +145,9 @@ def main() -> int:
     failures += prefill_pass()
     failures += keyed_server()
     failures += model_discovery()
+    failures += single_sampling()
+    failures += single_prefill_median()
+    failures += native_decode_interval()
     return 1 if failures else 0
 
 
@@ -305,6 +315,8 @@ def model_discovery() -> int:
         good = (r.returncode == 0 and listing == ["/v1/models"] and posts and server.requests[0][0] == "GET"
                 and {model for _, model in posts} == {"discovered-model"} and {bearer for bearer, _ in posts} == {None}
                 and "Traceback" not in out)
+        if tool == "bench.py":
+            good = good and all(f"sampling advertised {kind}: unknown" in out for kind in ("defaults", "ranges"))
         print(("ok  " if good else "FAIL") + f" {tool} discovers the model before the first request: "
               + (f"{len(posts)} timed requests, model discovered-model" if good else f"exit {r.returncode} {out[-160:]}"))
         failures += not good
@@ -324,6 +336,104 @@ def model_discovery() -> int:
     print(("ok  " if good else "FAIL") + " bench_streams.py discovers the model once, with or without /v1: "
           + ("model discovered-model" if good else f"exit {r.returncode} {out[-160:]}"))
     return failures + (0 if good else 1)
+
+
+def single_sampling() -> int:
+    """Check sampling receipts and capture all the CLI's prefill and decode bodies."""
+    flare = {"sampling_defaults": {"temperature": 1.0, "top_p": True, "top_k": 10**500, "fixture-extra": 42},
+             "sampling_ranges": {"temperature": {"min": 0.7, "max": 1.0},
+                                 "top_p": {"min": 0, "max": float("inf")}, "top_k": {"min": 20, "max": 1}},
+             "fixture-extra": "fixture-text\x1b[31m"}
+    server = serve(LAYOUTS["Hyperflare"], models=True, flare=flare)
+    path = str(Path(__file__).resolve().with_name("bench.py"))
+    env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "API_URL", "PORT", "DECODE_ONLY")}
+    env["API_URL"] = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def cli(*args, decode_only=False):
+        start = len(server.requests)
+        r = subprocess.run([sys.executable, "-B", path, *args], capture_output=True, text=True, timeout=60,
+                           env={**env, **({"DECODE_ONLY": "1"} if decode_only else {})})
+        requests = server.requests[start:]
+        posts = [json.loads(body) for method, _, _, body in requests if method == "POST"]
+        one_listing = ([(m, route, bearer) for m, route, bearer, _ in requests]
+                       == [("GET", "/v1/models", None)] + [("POST", "/v1/chat/completions", None)] * len(posts))
+        return r, posts, one_listing, requests
+
+    failures = 0
+    try:
+        r, posts, listed, _ = cli("clamped", decode_only=True)
+        lines = r.stdout.splitlines()
+        ok = (r.returncode == 0 and listed and len(posts) == 10 and r.stdout.startswith("== clamped\n")
+              and "sampling advertised defaults: temperature=1.0" in lines
+              and "sampling advertised ranges: temperature=[0.7, 1.0]" in lines
+              and "greedy" not in r.stdout.lower() and "fixture-" not in r.stdout and "\x1b" not in r.stdout
+              and "TTFT" in r.stdout and "content or reasoning" in r.stdout and "inter-token" in r.stdout
+              and all(b.get("temperature") == 0 for b in posts[:5])
+              and all("temperature" not in b for b in posts[5:])
+              and all(not {"seed", "top_p", "top_k"}.intersection(b) for b in posts)
+              and all(b.get("chat_template_kwargs", {}).get("enable_thinking") is False for b in posts))
+        failures += report(ok, "bench.py distinguishes a temperature-zero request from a clamped server range")
+
+        r, posts, listed, _ = cli("--seed", "0", "matched")
+        repeat, repeated_posts, repeated_listing, _ = cli("matched", "--seed", "0")
+        prefill = posts[:4]
+        prefixes = {" ".join(b["messages"][0]["content"].split(maxsplit=16)[:16]) for b in prefill}
+        sent = [(b.get("max_tokens"), b.get("temperature"), b.get("seed")) for b in posts]
+        expected = ([(16, 1.0, 0)] * 4 + [(256, 0.7, i) for i in range(5)] + [(256, 1.0, i) for i in range(5)])
+        prompts = [b["messages"][0]["content"] for b in posts[4:]]
+        ok = (r.returncode == repeat.returncode == 0 and listed and repeated_listing and r.stdout.startswith("== matched\n")
+              and "top_p=0.95" in r.stdout and "top_k=20" in r.stdout and "seed=0" in r.stdout
+              and "prefill and decode" in r.stdout and "clients in the same burst share a seed" in r.stdout
+              and "cold prompt cache" in r.stdout
+              and sent == expected and posts == repeated_posts and len(prefixes) == 4
+              and prompts == (["Write a Python quicksort with docstring and tests."] * 5
+                              + ["Explain why the sky is blue in a few paragraphs."] * 5)
+              and all(type(b.get("seed")) is int and type(b.get("top_k")) is int and b["top_k"] == 20
+                      and b.get("top_p") == 0.95 and b.get("chat_template_kwargs", {}).get("enable_thinking") is False
+                      for b in posts))
+        failures += report(ok, "bench.py sends matched settings and distinct, reproducible prefill prefixes")
+
+        r, _, _, requests = cli("--seed", "-1", decode_only=True)
+        failures += report(r.returncode == 2 and "nonnegative" in r.stderr and not requests,
+                           "bench.py refuses a negative seed before discovery")
+    finally:
+        server.shutdown()
+        server.server_close()
+    return failures
+
+
+def single_prefill_median() -> int:
+    """The single-client summary takes the median of per-request uncached rates."""
+    import bench
+
+    rows = [{"prompt_tokens": 344, "completion_tokens": 16, "cached": 44, "prefill_s": seconds,
+             "decode_tps": 50.0, "decode_s": 0.3, "ttft": seconds} for seconds in (1.0, 3.0)]
+    out = StringIO()
+    with (patch.object(bench, "SIZES", [(8, 2)]), patch.object(sys, "argv", ["bench.py"]),
+          patch.dict(os.environ, {"DECODE_ONLY": ""}), patch.object(bench.client, "model_id", return_value="fixture"),
+          patch.object(bench.client, "model_sampling", return_value={}),
+          patch.object(bench, "run", side_effect=rows + [rows[0]] * 10), redirect_stdout(out)):
+        bench.main()
+    line = next((line for line in out.getvalue().splitlines() if line.startswith("prefill ")), "")
+    # 300 uncached tokens at 1 s and 3 s yield 300 and 100 tok/s, not 300 / 2 = 150 tok/s.
+    return report("2.00 s     200 tok/s" in line and "2 runs, each 1.00, 3.00 s" in line,
+                  "bench.py reports the median of per-request uncached prefill rates", line)
+
+
+def native_decode_interval() -> int:
+    """Compute a missing native rate over the inter-token intervals, not all output tokens."""
+    stats = {"choices": [], "usage": {"completion_tokens": 17},
+             "timings": {"cache_n": 44, "prompt_ms": 2000.0, "predicted_n": 16, "predicted_ms": 300.0}}
+    server = serve([{"choices": [{"index": 0, "delta": {"reasoning": "first token"}}]},
+                    LAYOUTS["Hyperflare"][1], stats])
+    try:
+        bench, _ = against(f"http://127.0.0.1:{server.server_address[1]}")
+        r = bench.run("hello", 16)
+        return report(r["decode_tps"] == 50 and r["decode_s"] == 0.3 and r["completion_tokens"] == 17 and r["ttft"] > 0,
+                      "native reasoning contributes to TTFT and 16 tokens have 15 decode intervals")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def prefill_pass() -> int:

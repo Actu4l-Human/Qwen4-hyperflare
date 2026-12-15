@@ -1,5 +1,8 @@
 """Manage a single local Hyperflare server on Linux. Invoked by start.sh and stop.sh."""
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
 import fcntl
 import ipaddress
 import json
@@ -15,6 +18,7 @@ import socket
 import stat
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 
 from client import ApiError
@@ -23,6 +27,15 @@ from hyperflare_ready import probe
 
 class LaunchError(Exception):
     pass
+
+
+@dataclass(frozen=True, repr=False)
+class ActiveProcess:
+    fd: int
+    pid: int
+    port: int
+    command: list[str]
+    snapshot: bytes
 
 
 def number(value, name, limit):
@@ -39,7 +52,7 @@ def options():
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
-        parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
+        parser.add_argument('--parallel', default=env.get('PARALLEL', '1'), help='maximum concurrent requests (1–8)')
         parser.add_argument('--context', default=env.get('CONTEXT', '262144'), help='shared KV token limit')
         parser.add_argument('--foreground', action='store_true', help='show Flare prompts and stay attached')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
@@ -55,6 +68,7 @@ def options():
     args.trust_store = env.get('FLARE_TRUST_STORE')
     args.context = number(args.context, 'CONTEXT', 1048576)
     args.wait = number(env.get('WAIT_TIMEOUT', '600'), 'WAIT_TIMEOUT', 86400)
+    args.inspect_timeout = number(env.get('INSPECT_TIMEOUT', '60'), 'INSPECT_TIMEOUT', 3600)
     args.port = number(env.get('PORT', '8888'), 'PORT', 65535)
     args.host = env.get('HOST', '127.0.0.1')
     if args.host not in ('127.0.0.1', '0.0.0.0'):
@@ -93,17 +107,28 @@ def resolve_core(args):
     if args.core:
         return args.core
     marker = Path(os.environ['CORE_MARKER'])
-    if not marker.exists():
-        if not args.auto:
-            raise LaunchError('no prepared core; run scripts/prepare.sh or set FLARE_CORE')
-        env = os.environ | {'PARALLEL': str(args.parallel), 'DRY_RUN': '1' if args.dry_run else '0'}
-        subprocess.run(['scripts/prepare.sh'], check=True, env=env)
-        if args.dry_run:
-            return f'<core recorded in {marker}>'
-    path = marker.read_text().strip()
-    if not Path(path).is_absolute() or '\n' in path:
+    try:
+        path = marker.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not Path(path).is_absolute() or '\n' in path or '\r' in path:
         raise LaunchError(f'invalid {marker}; run scripts/prepare.sh')
     return path
+
+
+def prepare_core(args, lock_fd=None):
+    if not args.auto:
+        raise LaunchError('no prepared core; run scripts/prepare.sh or set FLARE_CORE')
+    env = os.environ | {'PARALLEL': str(args.parallel), 'DRY_RUN': str(int(args.dry_run))}
+    if args.dry_run:
+        subprocess.run(['scripts/prepare.sh'], check=True, env=env)
+        return f"<core recorded in {os.environ['CORE_MARKER']}>"
+    env['QWEN4_PREPARE_LOCK_FD'] = str(lock_fd)
+    subprocess.run(['scripts/prepare.sh'], check=True, env=env, pass_fds=(lock_fd,))
+    core = resolve_core(args)
+    if core is None:
+        raise LaunchError('scripts/prepare.sh did not record a prepared core')
+    return core
 
 
 def commands(args, core):
@@ -126,120 +151,238 @@ def commands(args, core):
     return inspect, run
 
 
+def recorded_identity(record, snapshot):
+    invalid = LaunchError(f'invalid service record {record}; no signal sent')
+    try:
+        data = json.loads(snapshot)
+    except (ValueError, RecursionError):
+        raise invalid from None
+    if not isinstance(data, dict):
+        raise invalid
+    pid, nonce, command, port = (data.get(name) for name in ('pid', 'nonce', 'command', 'port'))
+    if (type(pid) is not int or not 0 < pid < 2**31
+            or not isinstance(nonce, str) or not re.fullmatch('[0-9a-f]{48}', nonce)
+            or not isinstance(command, list) or len(command) < 3
+            or any(not isinstance(arg, str) or not arg or '\0' in arg for arg in command)
+            or not Path(command[0]).is_absolute() or command[1] != 'run' or not Path(command[2]).is_absolute()
+            or type(port) is not int or not 0 < port <= 65535):
+        raise invalid
+    return pid, nonce, command, port
+
+
+def discard_record(record, snapshot):
+    # Hold the management lock and never remove a different record.
+    try:
+        if record.read_bytes() == snapshot:
+            record.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def exited(fd, timeout=0):
+    return bool(select.select([fd], [], [], timeout)[0])
+
+
+def matches_command(proc, command):
+    argv = (proc / 'cmdline').read_bytes().removesuffix(b'\0').split(b'\0')
+    # A shebang may prepend an interpreter and its argument. Compare the
+    # original launch arguments without relying on a now-replaced executable.
+    return len(command) <= len(argv) <= len(command) + 2 and all(
+        os.fsencode(arg) == actual for arg, actual in zip(reversed(command), reversed(argv)))
+
+
+@contextmanager
 def owned_process(record):
     """Pin the PID before checking its per-launch nonce, including across PID reuse."""
-    if not record.exists():
-        return None
-    data = json.loads(record.read_text())
-    pid = data['pid']
+    try:
+        snapshot = record.read_bytes()
+    except FileNotFoundError:
+        yield None
+        return
+    pid, nonce, command, port = recorded_identity(record, snapshot)
     try:
         fd = os.pidfd_open(pid)
     except ProcessLookupError:
-        record.unlink()
-        return None
-    if select.select([fd], [], [], 0)[0]:
-        os.close(fd)
-        record.unlink()
-        return None
-    marker = f"QWEN4_LAUNCH_ID={data['nonce']}".encode()
-    proc = Path(f'/proc/{pid}')
-    try:
-        ours = proc.stat().st_uid == os.getuid() and marker in (proc / 'environ').read_bytes().split(b'\0')
-    except (FileNotFoundError, ProcessLookupError):
-        ours = False
-    if not ours:
-        os.close(fd)
-        print('Ignoring stale Flare PID; no signal sent.', file=sys.stderr)
-        record.unlink()
-        return None
-    return fd, data
+        pass
+    else:
+        try:
+            if not exited(fd):
+                marker = f'QWEN4_LAUNCH_ID={nonce}'.encode()
+                proc = Path(f'/proc/{pid}')
+                try:
+                    ours = (proc.stat().st_uid == os.getuid()
+                            and marker in (proc / 'environ').read_bytes().split(b'\0')
+                            and matches_command(proc, command))
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    ours = False
+                if not exited(fd):
+                    if not ours:
+                        raise LaunchError('recorded Flare process identity could not be verified; no signal sent; '
+                                          'state retained')
+                    yield ActiveProcess(fd, pid, port, command, snapshot)
+                    return
+        finally:
+            os.close(fd)
+    discard_record(record, snapshot)
+    yield None
 
 
 def stop(active, record, timeout):
     if not active:
         print('No managed Hyperflare process running.')
         return
-    fd, data = active
     try:
-        signal.pidfd_send_signal(fd, signal.SIGTERM)
-        if not select.select([fd], [], [], timeout)[0]:
-            raise LaunchError(f'Flare still draining after {timeout}s; state retained')
+        signal.pidfd_send_signal(active.fd, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    finally:
-        os.close(fd)
-    record.unlink()
-    print(f"Stopped Hyperflare (PID {data['pid']}); core retained.")
+    if not exited(active.fd, timeout):
+        raise LaunchError(f'Flare still draining after {timeout}s; state retained')
+    discard_record(record, active.snapshot)
+    print(f'Stopped Hyperflare (PID {active.pid}); core retained.')
 
 
-def owns_listener(pid, host, port):
-    """Do not send a bearer token to another service occupying the requested port."""
-    address = f'{int.from_bytes(ipaddress.IPv4Address(host).packed, sys.byteorder):08X}:{port:04X}'
+def listening_sockets(host, port, *, overlapping=False):
+    """Return local IPv4 TCP listeners for this bind address and optional overlaps."""
+    address = f'{int.from_bytes(ipaddress.IPv4Address(host).packed, sys.byteorder):08X}'
+    wanted_port = f'{port:04X}'
     with open('/proc/net/tcp') as table:
-        sockets = {f'socket:[{row[9]}]' for line in table
-                   if (row := line.split())[1] == address and row[3] == '0A'}
-    if not sockets:
-        return False
-    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        next(table)
+        sockets = set()
+        for line in table:
+            row = line.split()
+            bound, local_port = row[1].split(':')
+            if (local_port == wanted_port and row[3] == '0A'
+                    and (address == bound or (overlapping and '00000000' in (address, bound)))):
+                sockets.add(f'socket:[{row[9]}]')
+    return sockets
+
+
+def owns_listeners(pid, sockets):
+    """Do not probe or take down a server if an unknown process also occupies its endpoint."""
+    if sockets:
         try:
-            if os.readlink(fd) in sockets:
-                return True
-        except FileNotFoundError:  # descriptors may close during enumeration
-            continue
+            for fd in Path(f'/proc/{pid}/fd').iterdir():
+                try:
+                    sockets.discard(os.readlink(fd))
+                except FileNotFoundError:  # descriptors may close during enumeration
+                    continue
+                if not sockets:
+                    return True
+        except (FileNotFoundError, ProcessLookupError):  # process may exit during enumeration
+            pass
     return False
 
 
-def ready(pid, args, key, child=None):
+def precheck_port(args, active):
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((args.host, args.port))
+        except OSError as exc:
+            if not (exc.errno == errno.EADDRINUSE and active and args.port == active.port
+                    and owns_listeners(active.pid, listening_sockets(args.host, args.port, overlapping=True))
+                    and not exited(active.fd)):
+                raise
+
+
+def watched_probe(url, model, key, remaining, check_exit):
+    # An accepted socket can outlive the listener PID. Watch the pidfd without
+    # shortening the chat deadline for a live server or joining a stalled probe.
+    done = Event()
+    error = None
+
+    def request():
+        nonlocal error
+        try:
+            probe(url, model, key, remaining)
+        except BaseException as exc:
+            error = exc
+        finally:
+            done.set()
+
+    Thread(target=request, daemon=True).start()
+    while not done.wait(0.1):
+        check_exit()
+    check_exit()
+    if error is not None:
+        raise error
+
+
+def ready(fd, pid, args, key, child=None):
     url = f'http://127.0.0.1:{args.port}'
     deadline = time.monotonic() + args.wait
     last = 'not listening'
-    while (remaining := deadline - time.monotonic()) > 0:
-        if child and child.poll() is not None:
-            raise LaunchError(f'Flare exited with status {child.returncode}')
-        if owns_listener(pid, args.host, args.port):
+
+    def check_exit(timeout=0):
+        if exited(fd, timeout):
+            if child is not None:
+                status = child.poll()
+                raise LaunchError(f'Flare exited with status {status}')
+            raise LaunchError(f'Flare (PID {pid}) exited while waiting for readiness')
+
+    while time.monotonic() < deadline:
+        check_exit()
+        try:
+            listening = owns_listeners(pid, listening_sockets(args.host, args.port))
+        except OSError:
+            check_exit()
+            raise
+        check_exit()
+        remaining = deadline - time.monotonic()
+        if listening and remaining > 0:
             try:
-                probe(url, args.model, key, remaining)
+                watched_probe(url, args.model, key, remaining, check_exit)
             except ApiError as exc:
                 last = str(exc)
             else:
                 print(f'Hyperflare ready: {url}/v1  model={args.model}  PID={pid}', flush=True)
                 return
-        time.sleep(min(0.25, remaining))
+        check_exit(max(0, min(0.25, deadline - time.monotonic())))
+    check_exit()
     raise LaunchError(f'readiness timeout: {last}')
 
 
-def start(args, state, record, active):
+def start(args, state, record, active, lock_fd):
     key = read_key(args.key_file)
     binary = shutil.which(os.environ['FLARE_BIN'])
     if not binary:
         raise LaunchError('flare not installed; add it to PATH or set FLARE_BIN')
     os.environ['FLARE_BIN'] = os.path.abspath(binary)
     core = resolve_core(args)
+    if core is None and active:
+        raise LaunchError('no prepared core for these settings; stop the managed Hyperflare process before '
+                          'running scripts/prepare.sh, or set FLARE_CORE')
+    reuse = active and args.mode != 'restart'
+    if not reuse:
+        precheck_port(args, active)
+    if core is None:
+        core = prepare_core(args, lock_fd)
     if not Path(core).is_file():
         raise LaunchError(f'missing core {core}; run scripts/prepare.sh or correct FLARE_CORE')
     inspect, run = commands(args, core)
+    if reuse:
+        if run != active.command:
+            raise LaunchError('different serving settings; use ./start.sh restart')
+        try:
+            ready(active.fd, active.pid, args, key)
+        finally:
+            if exited(active.fd):
+                discard_record(record, active.snapshot)
+        return None
     env = os.environ.copy()
     for name in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'API_KEY', 'SECOND_API_KEY', 'TENSORFOLD_API_KEY'):
         env.pop(name, None)
-    if active and args.mode != 'restart':
-        fd, data = active
-        try:
-            if run != data['command']:
-                raise LaunchError('different serving settings; use ./start.sh restart')
-            ready(data['pid'], args, key)
-        finally:
-            os.close(fd)
-        return None
     # Inspect the signature and companions before taking down a working server.
-    report = json.loads(subprocess.check_output(inspect, env=env))
-    capacity = report.get('model', {}).get('max_active')
+    try:
+        report = json.loads(subprocess.check_output(inspect, env=env, timeout=args.inspect_timeout))
+    except subprocess.TimeoutExpired:
+        raise LaunchError(f'Flare inspect timed out after {args.inspect_timeout}s') from None
+    model = report.get('model') if isinstance(report, dict) else None
+    capacity = model.get('max_active') if isinstance(model, dict) else None
     if type(capacity) is not int or capacity < args.parallel:
         raise LaunchError(f'core does not advertise capacity for {args.parallel} requests; '
                           'lower PARALLEL or re-export with scripts/prepare.sh')
-    if not active or args.port != active[1]['port']:
-        with socket.socket() as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((args.host, args.port))
+    precheck_port(args, active)
     if active:
         stop(active, record, args.stop_timeout)
     nonce = secrets.token_hex(24)
@@ -252,15 +395,30 @@ def start(args, state, record, active):
         with log.open('ab') as output:
             child = subprocess.Popen(run, env=env, stdin=subprocess.DEVNULL, stdout=output,
                                      stderr=subprocess.STDOUT, start_new_session=True)
+    snapshot = json.dumps(dict(pid=child.pid, nonce=nonce, command=run, port=args.port)).encode()
+    recorded = False
     try:
         temp = record.with_suffix('.tmp')
-        temp.write_text(json.dumps(dict(pid=child.pid, nonce=nonce, command=run, port=args.port)))
+        temp.write_bytes(snapshot)
         temp.replace(record)
-        ready(child.pid, args, key, child)
-    except (OSError, LaunchError, KeyboardInterrupt):
-        child.terminate()
-        child.wait(timeout=args.stop_timeout)
-        record.unlink(missing_ok=True)
+        recorded = True
+        fd = os.pidfd_open(child.pid)
+        try:
+            ready(fd, child.pid, args, key, child)
+        finally:
+            os.close(fd)
+    except BaseException as startup_error:
+        try:
+            child.terminate()
+            child.wait(timeout=args.stop_timeout)
+            discard_record(record, snapshot)
+        except subprocess.TimeoutExpired:
+            recovery = 'state retained' if recorded else 'could not record recovery state'
+            raise LaunchError(f'{str(startup_error) or "startup interrupted"}; Flare (PID {child.pid}) still draining '
+                              f'after {args.stop_timeout}s; {recovery}') from None
+        except (OSError, KeyboardInterrupt) as cleanup_error:
+            raise LaunchError(f'{str(startup_error) or "startup interrupted"}; '
+                              f'cleanup failed: {str(cleanup_error) or "interrupted"}') from None
         raise
     return child if args.foreground else None
 
@@ -274,22 +432,25 @@ def main():
         if stopping:
             print(f'Stop the managed Flare process recorded in {record}')
         else:
-            for cmd in commands(args, resolve_core(args)):
+            core = resolve_core(args) or prepare_core(args)
+            for cmd in commands(args, core):
                 print(shlex.join(cmd))
         return 0
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
+    info = state.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise LaunchError('STATE_DIR must be private and owned by you (chmod 700)')
-    with (state / 'start.lock').open('a') as lock:
+    # Share the existing preparation lock; auto-prepare inherits this descriptor.
+    with (state / 'prepare.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise LaunchError('another start or stop is already running') from None
-        active = owned_process(record)
-        if stopping:
-            stop(active, record, args.stop_timeout)
-            return 0
-        child = start(args, state, record, active)
+            raise LaunchError('another start, stop or prepare is already running') from None
+        with owned_process(record) as active:
+            if stopping:
+                stop(active, record, args.stop_timeout)
+                return 0
+            child = start(args, state, record, active, lock.fileno())
     if child:
         try:
             return child.wait()

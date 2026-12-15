@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Decode and prefill speeds against a server, using tools/bench.py for requests and stats.
 
-Usage: bench_streams.py URL [--streams 1,2] [--sizes 5000,10000,...] [--tokens 256]
+Usage: bench_streams.py URL [--streams 1,2] [--sizes 5000,10000,...] [--tokens 256] [--seed N]
 URL is the server's base address, with or without /v1, as tools/client.py checks it: HTTP(S), no user info, and
 API_KEY is sent over plain HTTP only to loopback, directly (no proxy) and never after a redirect.
 Decode: --streams counts clients, not active server lanes. Aggregate output tok/s includes queueing and prefill;
 mean server decode tok/s and median client TTFT are separate. Each column is the median across --reps bursts.
-Prefill: fresh prose each run (nothing resumed from the prompt cache but the chat template's opening, a few dozen tokens every prompt shares and
-the row shows as "cached"), prompt tokens the server prefilled (prompt minus cached) / its prefill seconds.
+Prefill: distinct prose per request, allowing the chat template's shared opening to be cached. Reusing --seed
+against the same server requires a cold prompt cache. Each column is a separate median across requests;
+each rate uses that request's uncached tokens divided by its server prefill seconds.
 """
 import argparse
 import math
@@ -29,7 +30,7 @@ PROSE = "Explain why the sky is blue in a few paragraphs."
 CODE = "Write a Python quicksort with docstring and tests."
 
 
-def decode(prompt, clients, tokens):
+def decode(prompt, clients, tokens, *, seed=None):
     """Release the clients together; measure through the last reply, not through thread teardown."""
     start = None
 
@@ -41,7 +42,7 @@ def decode(prompt, clients, tokens):
 
     def one(_):
         gate.wait()
-        result = B.run(prompt, tokens, 0)
+        result = B.run(prompt, tokens, 0) if seed is None else B.run(prompt, tokens, 0.7, seed=seed)
         return now(), result
 
     try:
@@ -66,6 +67,36 @@ def decode(prompt, clients, tokens):
             "decode_tps": statistics.mean(rates), "ttft": statistics.median(ttfts)}
 
 
+def _prefill_medians(rows):
+    B.check_fresh(rows)
+    uncached, rates = [], []
+    for row in rows:
+        elapsed, ttft = row.get('prefill_s'), row.get('ttft')
+        if type(elapsed) not in (int, float) or not 0 < elapsed <= sys.float_info.max:
+            sys.exit('prefill: missing or invalid server timing')
+        if type(ttft) not in (int, float) or not 0 <= ttft <= sys.float_info.max:
+            sys.exit('prefill: missing or invalid client TTFT')
+        tokens = B.prefilled(row)
+        if not tokens:
+            sys.exit('prefill: no uncached prompt tokens')
+        try:
+            rate = tokens / elapsed
+        except OverflowError:
+            sys.exit('prefill: invalid uncached rate')
+        if not math.isfinite(rate):
+            sys.exit('prefill: invalid uncached rate')
+        uncached.append(tokens)
+        rates.append(rate)
+    return (statistics.median(row['prompt_tokens'] for row in rows),
+            statistics.median(row['prefill_s'] for row in rows), statistics.median(rates),
+            statistics.median(row['ttft'] for row in rows), statistics.median(uncached),
+            statistics.median(row['cached'] for row in rows))
+
+
+def _format_count(count):
+    return f'{count:,}'.removesuffix('.0')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("url")
@@ -76,6 +107,8 @@ def main():
     p.add_argument("--tokens", type=int, default=256, help="reply tokens a decode request asks for (at least 2)")
     p.add_argument("--sizes", default="5000,10000,20000,40000")
     p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--seed", type=int, metavar="N",
+                   help="replay prefill prose and use matched sampling with seed N + repetition index per workload")
     p.add_argument('--ratchet', choices=('tune', 'heldout', 'prefill', 'prefill-heldout'),
                    help='emit fixed-work single-stream JSONL trials (diagnostic unless --local-trial is given)')
     p.add_argument('--profile', help='label for the effective server profile in ratchet results')
@@ -85,6 +118,11 @@ def main():
     p.add_argument('--sampled', action='store_true',
                    help='ratchet trials at the served sampling defaults (temperature 1.0, top_p 0.95, top_k 20), fixed seed')
     a = p.parse_args()
+    if a.seed is not None:
+        if a.seed < 0:
+            p.error('--seed must be nonnegative')
+        if a.ratchet:
+            p.error('--seed cannot be used with --ratchet; ratchet trials use their own fixed seed')
     if a.ratchet:
         if not a.profile or not a.build or a.tokens < 2 or a.reps < 1 or a.decode_only or a.prefill_only:
             p.error('--ratchet requires --profile, --build, at least two tokens and one repetition, and no phase selector')
@@ -117,30 +155,39 @@ def main():
         client.model_id()
     except client.ApiError as exc:
         sys.exit(str(exc))  # one line, exit 1: as bench.run reports a failed request
+    B.print_sampling(a.seed)
     if not a.prefill_only:
         for name, prompt in (("prose", PROSE), ("code", CODE)):
-            decode(prompt, 1, 16)    # warm up
+            if a.seed is None:
+                decode(prompt, 1, 16)  # warm up
+            else:
+                decode(prompt, 1, 16, seed=a.seed)
             for s in streams:
-                bursts = [decode(prompt, s, a.tokens) for _ in range(a.reps)]
+                if a.seed is None:
+                    bursts = [decode(prompt, s, a.tokens) for _ in range(a.reps)]
+                else:
+                    bursts = [decode(prompt, s, a.tokens, seed=a.seed + k) for k in range(a.reps)]
                 m = {key: statistics.median(r[key] for r in bursts) for key in bursts[0]}
                 print(f"decode {name:5s} {s} client{'s' if s > 1 else ''}: {m['aggregate_tps']:6.1f} tok/s aggregate"
                       f" (queueing and prefill included), {m['decode_tps']:5.1f} decode tok/s per request,"
                       f" TTFT {m['ttft'] * 1000:5.0f} ms, {m['output']:g} output tokens, {m['wall']:.3f} s wall"
                       f" (medians of {a.reps} bursts)", flush=True)
     if not a.decode_only:
-        seed = int(time.time())
+        prose_seed = time.time_ns() if a.seed is None else a.seed
         for n in sizes:
-          rr=[]
-          for k in range(a.reps):
-            r = B.run(B.prose(n, seed + n + k*7919) + "\n\nSummarize the text above in one sentence.", 16)
-            rr.append(r)
-          B.check_fresh(rr)
-          if any(type(row['prefill_s']) not in (int, float) or not math.isfinite(row['prefill_s'])
-                 or row['prefill_s'] <= 0 for row in rr):
-            sys.exit('prefill: missing or invalid server timing')
-          r=sorted(rr,key=lambda x:x["prefill_s"])[len(rr)//2]
-          print(f"prefill {r['prompt_tokens']:>7,} tok: {r['prefill_s']:7.2f} s  {B.prefilled(r) / r['prefill_s']:6.0f} tok/s"
-                f"  TTFT {r['ttft']:6.2f} s  ({r['cached']} cached)", flush=True)
+            samples = []
+            for k in range(a.reps):
+                prompt = B.prose(n, prose_seed) + "\n\nSummarize the text above in one sentence."
+                prose_seed += 1
+                if a.seed is None:
+                    samples.append(B.run(prompt, 16))
+                else:
+                    samples.append(B.run(prompt, 16, 1.0, seed=a.seed + k))
+            total, elapsed, rate, ttft, uncached, cached = _prefill_medians(samples)
+            rate_text = f'{rate:.2f}'.rstrip('0').rstrip('.')
+            print(f"prefill {_format_count(total):>7} tok: {elapsed:7.2f} s  {rate_text:>6} tok/s"
+                  f"  TTFT {ttft:6.2f} s  ({_format_count(cached)} cached), {_format_count(uncached)} uncached tok"
+                  f" (medians of {a.reps} request{'s' if a.reps > 1 else ''})", flush=True)
 
 
 if __name__ == "__main__":

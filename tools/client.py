@@ -356,10 +356,13 @@ def _open(path: str, body=None, timeout: float | _Deadline = 3600, *, url=None, 
     else:
         headers = _headers(url)
     try:
-        data = None if body is None else json.dumps(body).encode()
-    except TypeError:
-        # The standard encoder handles ordinary requests, but has no numeric Decimal encoding.
-        data = "".join(json_chunks(body)).encode()
+        try:
+            data = None if body is None else json.dumps(body, allow_nan=False).encode()
+        except TypeError:
+            # The standard encoder handles ordinary requests, but has no numeric Decimal encoding.
+            data = "".join(json_chunks(body)).encode()
+    except (TypeError, ValueError, RecursionError):
+        raise ApiError(f"{path}: request body must be finite JSON") from None
     req = urllib.request.Request(url + path, data, headers, method="GET" if body is None else "POST")
     req.deadline = deadline = timeout if isinstance(timeout, _Deadline) else _Deadline(timeout)
     destination = 'API_URL' if status_only else url
@@ -428,12 +431,13 @@ def post_json(path: str, body: dict, timeout: float = 3600):
 
 _MODEL = None       # the last model discovered
 _MODEL_URL = None   # the server that listed it: a discovery is never reused for another endpoint
+_MODEL_SAMPLING = {}
 
 
 def model_id() -> str:
     """MODEL, else the first id the server API_URL names lists at /v1/models. The listing is asked once per
     endpoint, outside any timed request: call this before the first measurement."""
-    global _MODEL, _MODEL_URL
+    global _MODEL, _MODEL_URL, _MODEL_SAMPLING
     url = endpoint()
     override = os.environ.get("MODEL")
     if override:
@@ -441,13 +445,24 @@ def model_id() -> str:
     if _MODEL is None or (_MODEL_URL is not None and _MODEL_URL != url):
         listing = get_json("/v1/models")
         try:
-            name = listing["data"][0]["id"]
+            card = listing["data"][0]
+            name = card["id"]
         except (KeyError, IndexError, TypeError):
             raise ApiError("/v1/models lists no model") from None
         if not isinstance(name, str) or not name.strip() or not name.isprintable():
             raise ApiError("/v1/models lists no usable model")
-        _MODEL, _MODEL_URL = name, url
+        flare = card.get("flare")
+        sampling = ({key: flare[key] for key in ("sampling_defaults", "sampling_ranges") if key in flare}
+                    if isinstance(flare, dict) else {})
+        _MODEL, _MODEL_URL, _MODEL_SAMPLING = name, url, sampling
     return _MODEL
+
+
+def model_sampling() -> dict:
+    """Sampling metadata from model_id()'s discovery for this endpoint, without another request."""
+    if not _MODEL_SAMPLING or os.environ.get("MODEL") or _MODEL_URL != endpoint():
+        return {}
+    return _MODEL_SAMPLING.copy()
 
 
 def count_tokens(text: str):

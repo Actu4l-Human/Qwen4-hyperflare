@@ -8,17 +8,22 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # Only the external executable is substituted. Use a real listener, PID and signals.
 SERVER = '''#!/usr/bin/env python3
-import http.server, json, os, sys
+import http.server, json, os, signal, sys, time
 from pathlib import Path
 
 a = sys.argv[1:]
 if a[0] == 'inspect':
+    if started := os.getenv('INSPECT_STARTED'):
+        Path(started).touch()
+    if delay := os.getenv('INSPECT_DELAY'):
+        time.sleep(float(delay))
     print(json.dumps({'model': {'max_active': 1}}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert a[0] == 'run'
@@ -26,6 +31,15 @@ assert 'HF_TOKEN' not in os.environ
 arg = lambda flag: a[a.index(flag) + 1]
 model = arg('--served-model-name')
 key = Path(arg('--api-key-file')).read_text().strip() if '--api-key-file' in a else ''
+if delay := os.getenv('START_DELAY'):
+    time.sleep(float(delay))
+if 'EXIT_BEFORE_LISTEN' in os.environ:
+    sys.exit(17)
+if release := os.getenv('DRAIN_RELEASE'):
+    def drain(*_):
+        if Path(release).exists():
+            sys.exit(0)
+    signal.signal(signal.SIGTERM, drain)
 class Handler(http.server.BaseHTTPRequestHandler):
     def send(self, data, status=200):
         self.send_response(status)
@@ -33,6 +47,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode())
     def do_GET(self):
         if self.path == '/health':
+            if (trigger := os.getenv('EXIT_DURING_PROBE')) and Path(trigger).exists():
+                if replacement := os.getenv('REPLACE_DURING_PROBE'):
+                    Path(os.environ['STATE_DIR'], 'service.json').write_text(replacement)
+                # Keep the accepted socket open after the listener PID dies to exercise
+                # process monitoring rather than prompt HTTP disconnect handling.
+                if os.fork():
+                    os._exit(17)
+                self.server.socket.close()
+                self.connection.settimeout(5)
+                try:
+                    self.connection.recv(1)
+                except TimeoutError:
+                    pass
+                os._exit(0)
             self.send({'status': 'sleeping' if model == 'asleep' else 'ok'})
         elif key and self.headers.get('Authorization') != 'Bearer ' + key:
             self.send({'error': {'message': 'Unauthorized'}}, 401)
@@ -41,9 +69,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.send({}, 404)
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if key and self.headers.get('Authorization') != 'Bearer ' + key:
             return self.send({}, 401)
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.path == '/v1/chat/completions' and body['model'] == model
         self.send({'model': model, 'choices': [{'index':0, 'finish_reason':'stop',
                    'message':{'role':'assistant','content':'OK'}}]})
@@ -73,11 +101,42 @@ class Lifecycle(unittest.TestCase):
                         STATE_DIR=str(self.state), FLARE_CORE=str(self.core),
                         FLARE_BIN=str(binary), WAIT_TIMEOUT='4', STOP_TIMEOUT='2')
 
-    def invoke(self, *args, stop=False, ok=True, **env):
-        result = subprocess.run([self.root / ('stop.sh' if stop else 'start.sh'), *args],
-                                env=self.env | env, capture_output=True, text=True, timeout=10)
+    @property
+    def record(self):
+        return self.state / 'service.json'
+
+    def invoke(self, *args, stop=False, prepare=False, ok=True, errors=(), **env):
+        script = 'scripts/prepare.sh' if prepare else 'stop.sh' if stop else 'start.sh'
+        result = subprocess.run([self.root / script, *args], env=self.env | env,
+                                capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        for error in errors:
+            self.assertIn(error, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
         return result.stdout
+
+    def configure_prepare(self):
+        # Standalone preparation tests exercise the real pinned-view verifier. Here
+        # substitute that boundary so these cases exercise locking and export intent.
+        (self.root / 'scripts/qwen4_view.py').write_text('print("Verified fixture checkpoint")\n')
+        activity = self.root / 'prepare-activity'
+        ignition = self.root / 'ignition'
+        ignition.write_text('''#!/bin/sh
+set -eu
+printf 'export\\n' >> "$ACTIVITY"
+mkdir -p "$ENTRY"
+printf 'core data' > "$ENTRY/model.safetensors"
+printf 'Exported cache entry: %s\\n' "$ENTRY"
+''')
+        ignition.chmod(0o700)
+        self.env.update(IGNITION_BIN=str(ignition), ACTIVITY=str(activity), ENTRY=str(self.root / 'export'))
+        return activity
+
+    def wait_for_inspection(self, marker, startup):
+        deadline = time.monotonic() + 4
+        while not marker.exists() and startup.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists())
 
     def test_dry_run_is_inert_and_preserves_paths_and_overrides(self):
         out = self.invoke('--parallel', '2', DRY_RUN='1', PARALLEL='1', HF_TOKEN='private-test-value')
@@ -162,6 +221,172 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(record.exists())
         self.assertTrue(self.core.exists())
 
+    def test_cold_start_prepares_once_and_reuses_its_export(self):
+        activity = self.configure_prepare()
+        self.env['FLARE_CORE'] = ''
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        self.invoke()
+        self.assertEqual(activity.read_text(), 'export\n')
+        self.assertEqual(self.record.read_text(), original)
+
+    def test_live_server_blocks_missing_profile_export_and_standalone_prepare(self):
+        activity = self.configure_prepare()
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        alternate = dict(FLARE_CORE='', FLARE_PROFILE='dflash2')
+        self.invoke(ok=False, errors=('prepare',), **alternate)
+        self.invoke('restart', ok=False, errors=('prepare',), **alternate)
+        self.invoke(prepare=True, ok=False, errors=('managed',), **alternate)
+        self.assertFalse(activity.exists())
+        self.assertEqual(self.record.read_text(), original)
+        self.invoke()
+
+    def test_standalone_prepare_cannot_export_during_startup(self):
+        activity = self.configure_prepare()
+        inspecting = self.root / 'inspecting'
+        self.addCleanup(self.invoke, stop=True)
+        with subprocess.Popen([self.root / 'start.sh'], env=self.env | {
+            'INSPECT_STARTED': str(inspecting), 'INSPECT_DELAY': '2',
+        }, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as startup:
+            self.wait_for_inspection(inspecting, startup)
+            self.invoke(prepare=True, ok=False, errors=('already running',))
+            out, err = startup.communicate(timeout=6)
+            self.assertEqual(startup.returncode, 0, out + err)
+        self.assertFalse(activity.exists())
+
+    def test_restart_inspection_timeout_preserves_original_service(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        self.invoke('restart', ok=False, errors=('inspect', 'timed out'),
+                    INSPECT_DELAY='2', INSPECT_TIMEOUT='1', WAIT_TIMEOUT='4')
+        self.assertEqual(self.record.read_text(), original)
+        self.invoke()
+
+    def test_restart_rechecks_occupancy_before_stopping_original_service(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        inspecting = self.root / 'inspecting'
+        with subprocess.Popen([self.root / 'start.sh', 'restart'], env=self.env | {
+            'PORT': str(port), 'INSPECT_STARTED': str(inspecting), 'INSPECT_DELAY': '2',
+        }, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as startup:
+            self.wait_for_inspection(inspecting, startup)
+            with socket.socket() as listener:
+                listener.bind(('127.0.0.1', port))
+                listener.listen()
+                out, err = startup.communicate(timeout=6)
+                self.assertNotEqual(startup.returncode, 0, out + err)
+        self.assertEqual(self.record.read_text(), original)
+        self.invoke()
+
+    def test_wildcard_restart_refuses_a_foreign_listener_on_the_same_port(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        key = self.root / 'key'
+        key.write_text('test-only-secret\n')
+        key.chmod(0o600)
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.2', int(self.env['PORT'])))
+            listener.listen()
+            self.invoke('restart', ok=False, HOST='0.0.0.0', FLARE_API_KEY_FILE=str(key))
+        self.assertEqual(self.record.read_text(), original)
+        self.invoke()
+
+    def test_stop_uses_only_its_essential_configuration(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        for invalid_state in ('relative', ''):
+            self.invoke(stop=True, ok=False, errors=('STATE_DIR',), STATE_DIR=invalid_state)
+        self.invoke(stop=True, ok=False, errors=('STOP_TIMEOUT',), STOP_TIMEOUT='0')
+        self.invoke(stop=True, ok=False, errors=('DRY_RUN',), DRY_RUN='maybe')
+        self.assertEqual(self.record.read_text(), original)
+        (self.root / '.env').write_text('FLARE_PROFILE=unknown\nOLD_LAUNCH_SETTING=value\nSTOP_TIMEOUT=2\n')
+        self.invoke(stop=True, HF_CACHE='relative', PARALLEL='0', MODEL_ID='obsolete',
+                    HOST='invalid', PORT='invalid', PREPARE='invalid', WAIT_TIMEOUT='invalid')
+        self.assertFalse(self.record.exists())
+
+    def test_invalid_records_fail_without_signalling_the_original_server(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        data = json.loads(original)
+        try:
+            for bad in ([], {k: v for k, v in data.items() if k != 'pid'},
+                        *(data | {'pid': pid} for pid in (True, str(data['pid']), 1.5, -1, 2**40)),
+                        data | {'nonce': []}, data | {'nonce': 'not-a-launch-id'},
+                        data | {'command': 'flare run'}, data | {'command': [1]},
+                        data | {'port': False}):
+                with self.subTest(record=bad):
+                    content = json.dumps(bad)
+                    self.record.write_text(content)
+                    self.invoke(stop=True, ok=False, errors=('invalid', 'service.json'))
+                    self.assertEqual(self.record.read_text(), content)
+        finally:
+            self.record.write_text(original)
+        self.invoke()
+
+    def test_reuse_waits_for_a_delayed_listener(self):
+        self.state.mkdir(mode=0o700)
+        run = shlex.split(self.invoke('--dry-run').splitlines()[-1])
+        nonce = '1' * 48
+        env = self.env | {'QWEN4_LAUNCH_ID': nonce, 'START_DELAY': '0.7'}
+        with subprocess.Popen(run, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+            try:
+                self.record.write_text(json.dumps(dict(pid=server.pid, nonce=nonce, command=run,
+                                                       port=int(self.env['PORT']))))
+                self.assertIn('Hyperflare ready', self.invoke())
+                self.assertEqual(json.loads(self.record.read_text())['pid'], server.pid)
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+                server.wait(timeout=3)
+
+    def test_new_process_exit_before_listening_reports_status_and_clears_state(self):
+        self.invoke(ok=False, errors=('exited with status 17',), EXIT_BEFORE_LISTEN='1')
+        self.assertFalse(self.record.exists())
+
+    def test_reuse_detects_process_exit_during_an_inflight_probe(self):
+        trigger = self.root / 'exit-during-probe'
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke(EXIT_DURING_PROBE=str(trigger))
+        trigger.touch()
+        started = time.monotonic()
+        self.invoke(ok=False, errors=('exited',), WAIT_TIMEOUT='8')
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertFalse(self.record.exists())
+
+    def test_reuse_exit_does_not_remove_a_different_record(self):
+        trigger = self.root / 'exit-during-probe'
+        replacement = '{"separate": "record"}'
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke(EXIT_DURING_PROBE=str(trigger), REPLACE_DURING_PROBE=replacement)
+        self.addCleanup(self.record.write_text, self.record.read_text())
+        trigger.touch()
+        self.invoke(ok=False, errors=('exited',))
+        self.assertEqual(self.record.read_text(), replacement)
+
+    def test_startup_failure_with_slow_drain_keeps_error_and_recovery_record(self):
+        release = self.root / 'release-drain'
+        self.addCleanup(self.invoke, stop=True)
+        self.addCleanup(release.touch)
+        self.invoke(ok=False, errors=('readiness timeout', 'still draining'), SERVED_NAME='asleep',
+                    WAIT_TIMEOUT='1', STOP_TIMEOUT='1', DRAIN_RELEASE=str(release))
+        pid = json.loads(self.record.read_text())['pid']
+        with socket.create_connection(('127.0.0.1', int(self.env['PORT'])), timeout=1):
+            os.kill(pid, 0)
+        release.touch()
+        self.invoke(stop=True)
+        self.assertFalse(self.record.exists())
+
     def test_cached_core_and_foreign_pid_protection(self):
         self.state.mkdir(mode=0o700)
         (self.state / 'core.path').write_text(str(self.core) + '\n')
@@ -170,12 +395,15 @@ class Lifecycle(unittest.TestCase):
         self.invoke(PREPARE='0')
         record = self.state / 'service.json'
         original = record.read_text()
-        other = subprocess.Popen(['sleep', '15'])
+        data = json.loads(original)
+        # A descendant may inherit the nonce without being the serving command.
+        other = subprocess.Popen(['sleep', '15'], env=self.env | {'QWEN4_LAUNCH_ID': data['nonce']})
         try:
-            record.write_text(json.dumps(dict(json.loads(original), pid=other.pid)))
-            self.invoke(stop=True)
+            foreign = json.dumps(dict(data, pid=other.pid))
+            record.write_text(foreign)
+            self.invoke(stop=True, ok=False, errors=('no signal sent',))
             self.assertIsNone(other.poll())
-            self.assertFalse(record.exists())
+            self.assertEqual(record.read_text(), foreign)
         finally:
             record.write_text(original)
             other.terminate()
@@ -197,9 +425,11 @@ class Lifecycle(unittest.TestCase):
                 self.invoke(stop=True)
                 process.wait(timeout=5)
 
-    def test_occupied_port_cannot_answer_for_new_process(self):
+    def test_occupied_port_blocks_cold_preparation_before_export(self):
+        activity = self.configure_prepare()
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', int(self.env['PORT'])))
             listener.listen()
-            self.invoke(ok=False)
-        self.assertFalse((self.state / 'service.json').exists())
+            self.invoke(ok=False, FLARE_CORE='')
+        self.assertFalse(activity.exists())
+        self.assertFalse(self.record.exists())
