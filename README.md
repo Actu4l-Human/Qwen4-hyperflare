@@ -103,7 +103,7 @@ The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/
 
 DFlash2 keeps the 19.1 GiB embedding table in RAM. GPU prefix reuse remains enabled; host and disk prefix retention are disabled. Use `mtp` for a smaller memory footprint. For all managed directory exports, Linux read-ahead overlaps loading the embedding table with Flare's full weight verification. Explicit `FLARE_CORE` paths and packed cores skip this optimization.
 
-**Quality is workload-dependent.** Each profile passed the red-circle/blue-square vision smoke test. On a separate 22-case sample of the local math, structured-output, long-context and image graders, single-lane `dflash2` passed 12 and `dflash2-mxfp8` passed 14. Both missed some long-context totals, OCR and diagram questions. This small sampled run does not establish quality equivalence. For multi-turn use, keep prior messages intact: changing only the end of one large message did not reliably reuse its prefix, while appending chat turns did.
+For multi-turn use, keep prior messages intact: changing only the end of one large message did not reliably reuse its prefix, while appending chat turns did. See [quality and retrieval checks](#quality-and-retrieval-checks) for the limits of the tested profiles.
 
 ## Concurrent requests on one GB10
 
@@ -119,61 +119,75 @@ The batch profile uses Flare's full packed verification catalog. The seven-row l
 
 Each DFlash2 profile records its single-lane core in `$STATE_DIR/core-<profile>.path` and the latest batch core in `$STATE_DIR/core-<profile>-batch.path`. Switching back to `PARALLEL=1` selects the original single-lane export. MTP still uses `core.path`. Set `PREPARE=0` to fail instead of automatically exporting a missing core.
 
+## Benchmarks: Hyperflare vs TensorFold
+
 ### Choosing a profile on DGX Spark
 
-On one GB10 with a shared 262,144-token KV budget, the faster target conversion helped generation but cost some prompt throughput. Use the original precision for long input and short answers, and try MXFP8 for sustained generation. No change to the target checkpoint on disk is needed.
+**`dflash2-mxfp8` was fastest for generation; `dflash2` was fastest for long prompts.** Compared with the historical TensorFold baseline, MXFP8 decoded code 27.3% faster and chat 7.2% faster. At 219,980 input tokens, original-precision DFlash2 delivered the first token 32.77 seconds sooner than TensorFold in a single trial.
 
-| Measurement | `dflash2` | `dflash2-mxfp8` |
-|---|---:|---:|
-| Single lane: code decode, tokens/s | 89.45 | 104.70 |
-| Single lane: chat decode, tokens/s | 63.97 | 68.78 |
-| Single lane: 25,182-token prefill, tokens/s | 6,078 | 5,858 |
-| Single lane: 219,980-token time to first token | 39.91 s | 41.55 s |
-| Eight lanes: eight distinct mixed prompts, aggregate tokens/s | 210.07 | 217.34 |
-| Eight lanes: repeated code prompt, aggregate tokens/s | 354.4 | 402.2 |
-| Eight lanes: repeated prose prompt, aggregate tokens/s | 288.9 | 290.7 |
+The 2026-12-15 rerun used [commit `47fd0e2`](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/47fd0e2fdc834906478b990f1d851af6bee1cdc7), one NVIDIA GB10 (driver 580.196.07), [Hyperflare `15547d84`](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37), the same Qwen4-35B-A3B-Unbound-NVFP4 checkpoint and a shared 262,144-token KV budget. Vision was enabled and thinking was disabled. **TensorFold v1.4.2 (build `74b1eb92f852`) was not rerun.** We reused the signed Hyperflare cores, so these results measure native serving, not fresh exports or the effect of the Python dependency changes.
 
-Single-lane results use the matched workloads described below: five decode trials, three 25K prompts and one 220K prompt per profile. On six other coding prompts and six other prose prompts per profile, total generated intervals divided by total decode time improved from 94.0 to 106.2 and 52.1 to 57.5 tokens/s respectively. Seeds do not guarantee identical sampled text.
+### Generation speed
 
-Batch figures are medians of three bursts of eight clients, each capped at 160 output tokens. The mixed test sent four different coding tasks and four different prose tasks per burst. The repeated-prompt test shares the prompt and seed across clients; its aggregate rate is **not** a single user's decode rate. To repeat that test, run this against a fresh eight-lane server for each profile:
+Output tokens/s on **one active lane**. Decode is the median server rate over five requests. Two-client throughput is the median of three bursts and includes prefill and queueing. Percentages in parentheses compare each Hyperflare profile with its own previous run, not with TensorFold.
+
+| Workload | TensorFold MTP (historical) | `mtp` | `dflash2` | `dflash2-mxfp8` |
+|---|---:|---:|---:|---:|
+| Code decode | 85.99 | 83.33 (+9.79%) | 96.66 (+8.05%) | 109.43 (+4.52%) |
+| Chat decode | 63.35 | 60.55 (−7.18%) | 63.42 (−0.86%) | 67.88 (−1.30%) |
+| Code, two-client throughput | 86.31 | 84.78 | 96.82 | 110.31 |
+| Prose, two-client throughput | 64.54 | 61.03 | 62.55 | 72.78 |
+
+We matched prompt hashes, input token counts, workloads and requested seeds across 52 requests per profile. Decode trials used a 256-token cap, top-p 0.95, top-k 20 and temperatures of 0.7 for code and bursts or 1.0 for single-client chat. Results vary even with matched seeds: the five MXFP8 code trials ranged from 92.37 to 120.99 tokens/s.
+
+### Prompt processing and time to first token
+
+Each cell shows **uncached input tokens/s / seconds to first token** on one lane. Higher throughput and shorter waits are better. The first four rows are medians of three fresh synthetic prompts each; the two longest prompts were measured once each.
+
+| Input tokens | TensorFold MTP (historical) | `mtp` | `dflash2` | `dflash2-mxfp8` |
+|---:|---:|---:|---:|---:|
+| 6,322 | 3,726 / 1.70 | 4,972 / 1.28 | 5,533 / 1.15 | 5,297 / 1.20 |
+| 12,618 | 3,692 / 3.42 | 5,435 / 2.33 | 6,058 / 2.10 | 5,781 / 2.19 |
+| 25,182 | 3,626 / 6.95 | 5,523 / 4.59 | 6,105 / 4.15 | 5,904 / 4.28 |
+| 50,315 | 3,572 / 14.11 | 5,500 / 9.20 | 6,113 / 8.29 | 5,855 / 8.64 |
+| 117,876 | 3,377 / 34.95 | 5,314 / 22.31 | 5,871 / 20.20 | 5,628 / 21.07 |
+| 219,980 | 3,044 / 72.34 | 4,953 / 44.67 | 5,598 / 39.56 | 5,386 / 41.11 |
+
+The comparison used [bench.py](tools/bench.py) and [bench_streams.py](tools/bench_streams.py) with extra long prompts. The default `bench.py` command alone does not reproduce the full comparison.
+
+### Eight-lane throughput
+
+**Aggregate output tokens/s across clients**, not individual stream speed. Each result is the median of three bursts with a 160-token cap per client. The code and prose tests repeat a prompt and seed across clients. The mixed test uses distinct coding and prose tasks in equal numbers.
+
+| Clients | DFlash2 code | MXFP8 code | DFlash2 prose | MXFP8 prose | DFlash2 mixed | MXFP8 mixed |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 90.9 | 105.6 | 64.1 | 70.1 | — | — |
+| 2 | 147.9 | 161.4 | 103.1 | 122.3 | — | — |
+| 4 | 245.5 | 253.5 | 178.5 | 194.7 | 137.49 | 147.98 |
+| 8 | 357.5 | 396.3 | 291.0 | 294.5 | 204.57 | 221.65 |
+
+With eight clients, MXFP8 repeated-code throughput fell 1.47% from the previous run, while distinct mixed-prompt throughput rose 1.98%. To reproduce the repeated-prompt test, run this against a fresh eight-lane server for each profile:
 
 ```bash
 python3 tools/bench_streams.py http://127.0.0.1:8888 --streams 1,2,4,8 --sizes 8000,32000 --tokens 160 --reps 3 --seed 9001
 ```
 
-## Benchmarks: Hyperflare vs TensorFold
+### Cold startup
 
-In the earlier single-lane comparison on one DGX Spark GB10, **Hyperflare with DFlash2 decoded code 7.1% faster than TensorFold**. Chat decode was effectively tied. Both Hyperflare profiles processed prompts faster than TensorFold at every length tested. At 219,980 input tokens, DFlash2 delivered the first token **33 seconds sooner** than TensorFold in a single run. These historical results predate the optional MXFP8 target conversion.
+Read-ahead reduced median time to readiness by **44.2%**, from 40.07 to 22.35 seconds. Full weight verification took 31.55 seconds without read-ahead and 12.65 seconds with it. The four launches used the same signed DFlash2 core in off/on/on/off order, with 0% of the embedding table resident in the page cache before each launch.
 
-We ran each configuration separately with the same Qwen4-35B-A3B-Unbound-NVFP4 checkpoint, one active inference lane, a 262,144-token KV budget, vision enabled and thinking disabled. TensorFold v1.4.2 (build `74b1eb92f852`) used embedded MTP. Hyperflare [15547d84](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37) used either the default MTP profile or the [adaptive DFlash2 profile](#single-lane-gb10-performance-profile). The DFlash2 results include the RAM-resident embedding table, so the comparison measures the whole profile, not just the drafter.
+### Quality and retrieval checks
 
-### Generation speed
+All five configurations passed the vision smoke test. Each eight-lane profile also returned 16/16 short labels and 8/8 distinct labels from concurrent long prompts totaling 157,742 input tokens, without returning another request's label.
 
-Output tokens per second, higher is better. **Decode** measures server generation only. **Two-client throughput** counts total tokens over elapsed time, including prefill and queueing on the single lane.
+| Cases passed out of 22 | Previous | Rerun |
+|---|---:|---:|
+| DFlash2, one lane | 12 | 16 |
+| MXFP8, one lane | 14 | 15 |
+| DFlash2, eight lanes | 16 | 14 |
+| MXFP8, eight lanes | 15 | 13 |
 
-| Workload | TensorFold MTP | Hyperflare MTP | Hyperflare DFlash2 |
-|---|---:|---:|---:|
-| Code decode | 85.99 | 79.56 | 92.11 |
-| Chat decode | 63.35 | 62.44 | 62.95 |
-| Code, two-client throughput | 86.31 | 83.65 | 93.17 |
-| Prose, two-client throughput | 64.54 | 63.15 | 63.11 |
-
-Decode results are medians of five requests per workload. Two-client results are medians of three bursts. We matched prompts and seeds across configurations, capped replies at 256 tokens and used top-p 0.95 and top-k 20. Temperature was 0.7 for code and bursts, and 1.0 for single-client chat.
-
-### Prompt processing and time to first token
-
-Each cell shows **prefill throughput (input tokens/s) / time to first token (seconds)**. Higher throughput and shorter waits are better. Prefill counts only uncached tokens; time to first token is measured at the client.
-
-| Input tokens | Runs per profile | TensorFold MTP | Hyperflare MTP | Hyperflare DFlash2 |
-|---:|---:|---:|---:|---:|
-| 6,322 | 3 | 3,726 / 1.70 | 5,029 / 1.26 | 5,498 / 1.16 |
-| 12,618 | 3 | 3,692 / 3.42 | 5,398 / 2.35 | 6,059 / 2.10 |
-| 25,182 | 3 | 3,626 / 6.95 | 5,518 / 4.59 | 6,134 / 4.12 |
-| 50,315 | 3 | 3,572 / 14.11 | 5,496 / 9.20 | 6,129 / 8.25 |
-| 117,876 | 1 | 3,377 / 34.95 | 5,316 / 22.29 | 5,907 / 20.08 |
-| 219,980 | 1 | 3,044 / 72.34 | 4,996 / 44.30 | 5,630 / 39.34 |
-
-The first four rows report medians for fresh synthetic prompts. The two longest prompts were measured once each. These are speed measurements, not a comparison of response quality. The comparison used [bench.py](tools/bench.py) and [bench_streams.py](tools/bench_streams.py) with the sampling settings above and extra long prompts; the default `bench.py` command alone does not reproduce the full comparison.
+The [local quality cases](tools/quality_cases.py) and [applied tasks](tools/applied_cases.py) cover math, structured output, long context and images. All four configurations missed the 64K ledger, both rainfall tasks, OCR, chart and route-diagram cases. This small sample does not establish quality equivalence.
 
 ## Configuration
 
