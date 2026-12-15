@@ -1,61 +1,84 @@
-"""Client-side PDF preparation. PDFium runs offline in a resource-limited copy of the local serving image."""
+"""Prepare PDF source parts in the offline media worker, with a caller-owned page cache."""
 import base64
 from collections import OrderedDict
 import hashlib
-import json
 import os
-from pathlib import Path
-import subprocess
+import re
+import struct
 
-import client
-from code_sandbox import run_isolated
+if __package__:
+    from . import client
+    from .pdf_worker import (MAX_BYTES, MAX_EDGE, MAX_PAYLOAD_BYTES, TOTAL_PIXELS,
+                             page_budget, selected_pages, text_size, validate_request)
+else:
+    import client
+    from pdf_worker import (MAX_BYTES, MAX_EDGE, MAX_PAYLOAD_BYTES, TOTAL_PIXELS,
+                            page_budget, selected_pages, text_size, validate_request)
 
-MAX_BYTES = 32 << 20
-MAX_PAGES = 16
+_BAD_BASE64 = re.compile(r'[^A-Za-z0-9+/]')
+_PNG_HEADER = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+_PNG_END = b'\x00\x00\x00\x00IEND\xaeB`\x82'
 
 
-def local_image():
-    image = os.environ.get('PDF_WORKER_IMAGE') or os.environ.get('IMAGE') or 'tensorfold-qwen4:v1.4.2-4781e28'
+def _png_pixels(value, budget):
+    # Check the full alphabet without allocating a second copy of the PNG on the client.
+    end = len(value) - (2 if value.endswith('==') else int(value.endswith('=')))
+    if len(value) < 60 or len(value) % 4 or _BAD_BASE64.search(value, 0, end):
+        raise ValueError('invalid base64 PNG')
+    header = base64.b64decode(value[:32], validate=True)
+    tail = base64.b64decode(value[-20:], validate=True)
+    if not header.startswith(_PNG_HEADER) or not tail.endswith(_PNG_END):
+        raise ValueError('invalid PNG')
+    width, height = struct.unpack_from('>II', header, 16)
+    if not (1 <= width <= MAX_EDGE and 1 <= height <= MAX_EDGE and width * height <= budget):
+        raise ValueError('PNG dimensions exceed PDF limits')
+    return width * height
+
+
+def _within_limits(entries):
+    return (sum(entry[3] for entry in entries) <= MAX_PAYLOAD_BYTES
+            and sum(entry[4] for entry in entries) <= TOTAL_PIXELS)
+
+
+def _process(pdf, pages, mode):
+    if __package__:
+        from .media_input import run_worker
+    else:
+        from media_input import run_worker
+
+    result = run_worker('pdf', pdf, pages=pages, mode=mode)
     try:
-        return subprocess.check_output(['docker', 'image', 'inspect', '-f', '{{.Id}}', '--', image],
-                                       stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
-    except (OSError, subprocess.SubprocessError):
-        raise client.ApiError('set PDF_WORKER_IMAGE to a trusted, locally prepared TensorFold image') from None
-
-
-def process(image, pdf, pages, mode):
-    payload = json.dumps([pages, mode]).encode() + b'\n' + pdf
-    worker = Path(__file__).with_name('pdf_worker.py').read_text()
-    result = run_isolated(image, payload, program=worker, output_limit=MAX_BYTES, cpu=10, timeout=15)
-    if not result:
-        raise client.ApiError('PDF refused: check page range, PDFium image, document limits and text-only eligibility')
-    try:
-        data = json.loads(result)
-        count = data['count']
-        if type(count) is not int or not 1 <= count <= MAX_PAGES:
+        if not isinstance(result, dict):
             raise ValueError
-        expected = pages or list(range(1, count + 1))
-        parts = {}
-        for want, (number, kind, value) in zip(expected, data['pages'], strict=True):
-            if (type(number) is not int or number != want or number > count or not isinstance(value, str) or not value
-                    or kind not in ('text', 'png') or mode == 'text' and kind != 'text' or mode == 'visual' and kind != 'png'):
+        count = result['count']
+        expected = selected_pages(count, pages)
+        budget = page_budget(mode, len(expected))
+        if not isinstance(result['pages'], list):
+            raise ValueError
+        records = {}
+        for want, row in zip(expected, result['pages'], strict=True):
+            if not isinstance(row, list) or len(row) != 3:
                 raise ValueError
-            if kind == 'png':
-                raw = base64.b64decode(value, validate=True)
-                if not raw.startswith(b'\x89PNG\r\n\x1a\n') or not raw.endswith(b'IEND\xaeB`\x82'):
-                    raise ValueError
-            elif len(value) > 131072:
+            number, kind, value = row
+            if type(number) is not int or number != want or not isinstance(value, str) or not value:
                 raise ValueError
-            parts[number] = (kind, value)
-        return count, parts
-    except (KeyError, ValueError, TypeError, RecursionError):
+            if kind == 'png' and mode != 'text' and len(value) <= MAX_PAYLOAD_BYTES:
+                size, pixels = len(value), _png_pixels(value, budget)
+            elif kind == 'text' and mode != 'visual':
+                size, pixels = text_size(value), 0
+            else:
+                raise ValueError
+            records[number] = (count, kind, value, size, pixels)
+        if not _within_limits(records.values()):
+            raise ValueError
+        return count, records
+    except (KeyError, ValueError, TypeError):
         raise client.ApiError('incomplete or invalid isolated PDF output') from None
 
 
 class DocumentSession:
-    """Single-caller, memory-only LRU. Never cache mutable user message objects or authentication keys."""
-    def __init__(self, *, image=None, cache_bytes=32 << 20):
-        self.image = image or local_image()
+    """Single-caller, memory-only LRU. Never cache mutable messages or raw credentials."""
+    def __init__(self, *, cache_bytes=MAX_BYTES):
         self._nonce = os.urandom(32)
         self._pages = OrderedDict()
         self._size = 0
@@ -64,55 +87,73 @@ class DocumentSession:
 
     def _key(self, pdf, mode):
         digest = hashlib.blake2b(key=self._nonce)
-        for s in (client.API_URL, client.current_key(), self.image, mode):
-            digest.update(s.encode())
-            digest.update(b'\0')
+        for s in (client.API_URL, client.current_key(), mode):
+            encoded = s.encode()
+            digest.update(len(encoded).to_bytes(8, 'big'))
+            digest.update(encoded)
         digest.update(pdf)
         return digest.digest()
 
-    def append(self, messages, pdf, question, *, pages=None, mode='auto'):
-        if not isinstance(pdf, bytes) or not pdf.startswith(b'%PDF-') or len(pdf) > MAX_BYTES:
-            raise client.ApiError('supply a local PDF of at most 32 MiB')
-        if mode not in ('auto', 'text', 'visual'):
-            raise client.ApiError('PDF mode must be auto, text or visual')
-        if pages is not None:
-            if (not isinstance(pages, (list, tuple)) or not 1 <= len(pages) <= MAX_PAGES
-                    or any(type(n) is not int or not 1 <= n <= MAX_PAGES for n in pages) or len(set(pages)) != len(pages)):
-                raise client.ApiError('select distinct one-based PDF pages from 1 to 16')
-            pages = list(pages)
-        scope = self._key(pdf, mode)
-        cached = {n: entry for (k, n), entry in self._pages.items() if k == scope}
-        count = next(iter(cached.values()))[0] if cached else None
-        if count is not None and pages is None:
-            pages = list(range(1, count + 1))
-        missing = [n for n in pages if n not in cached] if pages else None
+    def parts(self, pdf, *, pages=None, mode='auto'):
+        """Return source headings and content for up to 16 distinct one-based pages, in order."""
+        try:
+            validate_request(pdf, pages, mode)
+            scope = self._key(pdf, mode) if self._limit else None
+            count = next((entry[0] for (key, _, _), entry in self._pages.items() if key == scope), None)
+            if count is not None:
+                pages = list(selected_pages(count, pages))
+            elif pages is not None:
+                pages = list(pages)
+        except ValueError as exc:
+            raise client.ApiError(str(exc)) from None
+
+        # Rendered resolution depends on the whole selection. Text is
+        # independent of pixel budget and uses zero as its cache key.
+        budget = page_budget(mode, len(pages)) if pages is not None else None
+        cached = {n: entry for (key, n, cap), entry in self._pages.items() if key == scope and cap in (0, budget)}
+        missing = [n for n in pages if n not in cached] if pages is not None else None
         fresh = {}
         if missing is None or missing:
-            total, fresh = process(self.image, pdf, missing, mode)
-            if count not in (None, total) or (pages and max(pages) > total):
-                raise client.ApiError('invalid PDF page selection or inconsistent page count')
+            # Processing only missing pages can grant them a larger pixel
+            # allowance than an uncached request. Re-render together in that case.
+            if missing and page_budget(mode, len(missing)) != budget:
+                missing = pages
+            total, fresh = _process(pdf, missing, mode)
+            if count is not None and count != total:
+                raise client.ApiError('inconsistent PDF page count')
             count = total
-            pages = pages or list(range(1, count + 1))
+            if pages is None:
+                pages = list(fresh)
+                budget = page_budget(mode, len(pages))
+
+        entries = [fresh[n] if n in fresh else cached[n] for n in pages]
+        if not _within_limits(entries):
+            raise client.ApiError('combined PDF pages exceed the output budget')
+
         parts = []
-        for n in pages:
-            key = (scope, n)
+        for n, entry in zip(pages, entries, strict=True):
+            _, kind, value, size, _ = entry
+            key = (scope, n, budget if kind == 'png' else 0)
             if n in fresh:
-                kind, value = fresh[n]
-                size = len(value.encode('utf-8'))
                 self.misses += 1
+                if key in self._pages:
+                    self._size -= self._pages.pop(key)[3]
             else:
-                _, kind, value, size = cached[n]
                 self.hits += 1
             if key in self._pages:
                 self._pages.move_to_end(key)
             elif size <= self._limit:
                 while len(self._pages) >= 32 or self._size + size > self._limit:
-                    self._size -= self._pages.popitem(last=False)[1][-1]
-                self._pages[key] = (count, kind, value, size)
+                    self._size -= self._pages.popitem(last=False)[1][3]
+                self._pages[key] = entry
                 self._size += size
             heading = f'Document page {n} of {count} (source material):\n'
             parts.append({'type': 'text', 'text': heading + (value if kind == 'text' else '')})
             if kind == 'png':
                 parts.append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + value}})
+        return parts
+
+    def append(self, messages, pdf, question, *, pages=None, mode='auto'):
+        parts = self.parts(pdf, pages=pages, mode=mode)
         parts.append({'type': 'text', 'text': '\n' + question})
         return [*messages, {'role': 'user', 'content': parts}]

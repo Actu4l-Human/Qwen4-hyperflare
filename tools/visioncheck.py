@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Probe image input by sending a PNG with a red circle and a blue square.
 
-Use a vision-enabled core. --tokens additionally requires a server with /tokenize (not Hyperflare).
+Use a vision-enabled core. --tokens checks the native chat usage report.
 Usage: tools/visioncheck.py [--tokens] (API_URL / PORT / MODEL as in client.py).
 """
 import argparse
@@ -58,8 +58,11 @@ def main() -> int:
     if args.tokens:
         messages = [{'role': 'user', 'content': [image_part(png(shape='white', width=32, height=32)),
                                                  {'type': 'text', 'text': 'Describe.'}]}]
-        result = client.post_json('/tokenize', {'model': client.model_id(), 'messages': messages}, timeout=120)
-        count = result.get('tokens', []).count(248056)
+        reply = client.chat(messages, max_tokens=4, timeout=120)
+        details = reply.usage.get('prompt_tokens_details') or {}
+        count = (details.get('multimodal_tokens') or {}).get('image')
+        if type(count) is not int:
+            raise client.ApiError('the server did not report image token usage')
         print(f'visioncheck: 32×32 PNG occupied {count} image tokens (expected 64)')
         return client.PASS if count == 64 else client.FAIL
 

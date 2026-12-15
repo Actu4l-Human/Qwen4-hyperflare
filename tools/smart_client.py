@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 import cache_parity
 import client
+import media_input
 import quality_cases as qc
 from request_policy import PROFILES, ROUTERS, reasoning, resolve
 
@@ -149,16 +150,14 @@ def main(argv=None):
     p.add_argument('--corrections', type=int, choices=(0, 1, 2), default=0, help='additional checked calls at higher effort')
     p.add_argument('--seed', type=int, help='sample instead of greedy for the first verified proposal')
     media = p.add_mutually_exclusive_group()
-    media.add_argument('--pdf', type=Path)
-    media.add_argument('--image', type=Path, help='local PNG')
+    media_input.add_arguments(p, media)
     media.add_argument('--source', type=Path, action='append', help='explicitly selected local code or text; repeat for multiple sources')
     p.add_argument('--context-budget', type=int, help='retrieval character target; uncertain results may use the entire source')
     p.add_argument('--embedding-model', type=Path, help='verified local MiniLM directory')
     p.add_argument('--ocr', choices=('en', 'ru'), help='extract the transcript of --image before answering')
     p.add_argument('--ocr-engine', choices=('tesseract', 'hybrid', 'rapid'), help='default: local Tesseract')
-    p.add_argument('--pdf-mode', choices=('auto', 'text', 'visual'), default='auto')
-    p.add_argument('--pages', help='comma-separated one-based PDF pages')
     args = p.parse_args(argv)
+    media_input.validate_arguments(p, args)
     if urlsplit(client.endpoint()).hostname not in ('localhost', '127.0.0.1', '::1'):
         raise client.ApiError('point API_URL directly at a loopback server')
     if (args.ocr and not args.image) or (args.ocr_engine and not args.ocr):
@@ -166,15 +165,14 @@ def main(argv=None):
     if args.embedding_model or args.context_budget is not None:
         if not (args.source or args.pdf) or args.context_budget is not None and not 256 <= args.context_budget <= 1000000:
             p.error('retrieval needs --source or --pdf, with a 256–1000000 character budget')
-    if not args.pdf and (args.pages is not None or args.pdf_mode != 'auto'):
-        p.error('page selection and PDF modes require --pdf')
+    if args.ocr and (len(args.image) != 1 or args.detail):
+        p.error('--ocr requires one PNG and cannot be combined with --detail')
     session = Session(profile=args.profile, drafts=args.drafts, reserve=args.reserve)
     from structured import InvalidOutput, parse_json
     try:
         schema = parse_json(read_input(args.schema, 64 << 10)) if args.schema else None
-        pages = [int(n) for n in args.pages.split(',')] if args.pages is not None else None
     except ValueError:
-        raise client.ApiError('invalid schema JSON or PDF page numbers') from None
+        raise client.ApiError('invalid schema JSON') from None
     if args.schema and not isinstance(schema, dict):
         raise client.ApiError('schema must be an object')
     import verified
@@ -208,42 +206,39 @@ def main(argv=None):
         from context_select import files
         sources = files(args.source)
     elif args.pdf:
-        messages = session.append_pdf([], read_input(args.pdf, 32 << 20), args.question, pages=pages, mode=args.pdf_mode)
+        messages = session.append_pdf([], media_input.read_local(args.pdf, media_input.LIMITS['pdf']),
+                                      args.question, pages=args.pages, mode=args.pdf_mode or 'auto')
         if args.embedding_model or args.context_budget is not None:
             parts = messages[-1]['content'][:-1]
             if all(part['type']=='text' for part in parts):
-                numbers = pages or range(1, len(parts)+1)
+                numbers = args.pages or range(1, len(parts)+1)
                 sources = {f'page-{n}': part['text'] for n,part in zip(numbers, parts, strict=True)}
             else:
                 print('Visual pages present: retaining every selected page.', file=sys.stderr)
-    else:
-        content = args.question
-        if args.image:
-            png = read_input(args.image, 16 << 20)
-            if not png.startswith(b'\x89PNG\r\n\x1a\n'):
-                raise client.ApiError('expected a PNG')
-            if args.ocr:
-                if args.ocr_engine == 'hybrid':
-                    from hybrid_ocr import read
-                    from functools import partial
-                    ask = partial(session.ask, schema={'type':'array','items':{'type':'string'}}, deferrable=args.background)
-                    reading = read(png, args.ocr, ask)
-                    if reading.uncertain:
-                        raise client.ApiError('unresolved OCR disagreement; inspect the source before using these identifiers')
-                    text = reading.text
-                elif args.ocr_engine == 'rapid':
-                    from local_models import RapidReader
-                    text = RapidReader()(png)
-                else:
-                    from ocr_lab import read_local
-                    text = read_local(png, args.ocr)
-                if not text.strip():
-                    raise client.ApiError('local OCR produced no text')
-                content = f'Image transcript (source material):\n{text}\n\nQuestion: {content}'
-            else:
-                import visioncheck
-                content = [visioncheck.image_part(png), {'type': 'text', 'text': content}]
+    elif args.ocr:
+        png = media_input.read_local(args.image[0], media_input.LIMITS['image'])
+        if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise client.ApiError('expected a PNG')
+        if args.ocr_engine == 'hybrid':
+            from hybrid_ocr import read
+            from functools import partial
+            ask = partial(session.ask, schema={'type':'array','items':{'type':'string'}}, deferrable=args.background)
+            reading = read(png, args.ocr, ask)
+            if reading.uncertain:
+                raise client.ApiError('unresolved OCR disagreement; inspect the source before using these identifiers')
+            text = reading.text
+        elif args.ocr_engine == 'rapid':
+            from local_models import RapidReader
+            text = RapidReader()(png)
+        else:
+            from ocr_lab import read_local
+            text = read_local(png, args.ocr)
+        if not text.strip():
+            raise client.ApiError('local OCR produced no text')
+        content = f'Image transcript (source material):\n{text}\n\nQuestion: {args.question}'
         messages = [{'role': 'user', 'content': content}]
+    else:
+        messages = [{'role': 'user', 'content': media_input.local_content(args, args.question)}]
     if sources is not None:
         import json
         embed = None

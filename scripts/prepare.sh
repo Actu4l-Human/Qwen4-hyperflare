@@ -11,9 +11,9 @@ view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
 export_cmd=("$IGNITION_BIN" export "$view" --gpus 0 --max-concurrency "$PARALLEL")
 if [[ $FLARE_PROFILE != mtp ]]; then
   if (( PARALLEL > 1 )); then
+    (( DFLASH_IMAGE_SLOTS <= PARALLEL )) || die 'DFLASH_IMAGE_SLOTS cannot exceed PARALLEL for a batch export'
     CORE_MARKER=$BATCH_CORE_MARKER
-    # Share one vision slot rather than reserving an encoder buffer per text lane.
-    export_cmd+=(--image-concurrency 1)
+    export_cmd+=(--image-concurrency "$DFLASH_IMAGE_SLOTS")
   fi
   # Target projection conversion changes logits; keep it opt-in.
   scope=draft

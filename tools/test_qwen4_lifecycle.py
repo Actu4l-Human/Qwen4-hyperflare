@@ -191,6 +191,23 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         out = self.invoke('--dry-run', '--parallel', '1', PARALLEL='4', **env)
         self.assertEqual(shlex.split(out.splitlines()[-1])[2], str(self.core))
 
+    def test_image_slot_selection_never_silently_reuses_a_different_batch_core(self):
+        self.state.mkdir(mode=0o700)
+        (self.root / '.env').write_text('DFLASH_IMAGE_SLOTS=4\n')
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='1')
+        batch = self.root / 'one-vision-slot.safetensors'
+        media = self.root / 'four-vision-slots.safetensors'
+        (self.state / 'core-dflash2-mxfp8.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-mxfp8-batch.path').write_text(str(batch) + '\n')
+        self.invoke('--dry-run', '--parallel', '8', ok=False, **env)
+        (self.state / 'core-dflash2-mxfp8-batch-images4.path').write_text(str(media) + '\n')
+        for lanes, override, expected in [('8', {}, media), ('8', {'DFLASH_IMAGE_SLOTS': '1'}, batch),
+                                           ('1', {}, self.core)]:
+            with self.subTest(lanes=lanes, override=override):
+                out = self.invoke('--dry-run', '--parallel', lanes, **env, **override)
+                inspect, run = map(shlex.split, out.splitlines())
+                self.assertEqual((inspect[2], run[2]), (str(expected), str(expected)))
+
     def test_dflash_batch_cold_launch_checks_capacity_before_replacing_single_core(self):
         self.state.mkdir(mode=0o700)
         single = self.state / 'core-dflash2.path'

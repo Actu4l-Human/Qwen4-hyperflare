@@ -21,6 +21,16 @@ jobs:
           python-version: '3.12'
       - name: Check native launch, core preparation and clients
         run: scripts/check-offline.sh
+      - name: Install optional media decoders
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements/media.txt
+          python -m pip check
+      - name: Exercise isolated image, video and PDF conversion
+        working-directory: tools
+        run: |
+          python -B -c 'import av, pypdfium2, PIL, ctypes; ctypes.CDLL("libseccomp.so.2")'
+          python -B -m unittest test_media_input test_video_worker test_pdf_worker \
+            test_document_input test_media_gateway test_media_cases test_bench_media test_pdfcheck
 
   recipe-cpu:
     runs-on: ubuntu-24.04
@@ -40,7 +50,8 @@ jobs:
         run: |
           recipe_dir=$(mktemp -d "$RUNNER_TEMP/qwen4-recipes.XXXXXXXX")
           git -C "$recipe_dir" init -q
-          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 58c86ad8f931b2b603a00323cc8a009b7f67c981
+          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 5a1ca6bee48c90defa069d3fa1f6174e891640fc
           git -C "$recipe_dir" checkout --detach FETCH_HEAD
-          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-ple.patch"
+          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
+            "$PWD/patches/hyperflare-qwen4-kv-tail.patch"
           python -B scripts/check-recipe.py "$recipe_dir"

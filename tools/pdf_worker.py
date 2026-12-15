@@ -1,143 +1,200 @@
-"""Fixed stdin worker for document_input. Run only inside the isolated TensorFold image."""
+"""Bounded in-memory PDF preparation. Call only from the restricted media worker."""
 import base64
+import codecs
+from contextlib import closing
 import ctypes as c
-import json
+from io import BytesIO
 import math
-import os
 import re
-import struct
-import sys
-import zlib
 
-P, I, F, U = c.c_void_p, c.c_int, c.c_float, c.c_uint
+if __package__:
+    from .vision_budget import fit
+else:
+    from vision_budget import fit
 
+MAX_BYTES = 32 << 20
+MAX_PAYLOAD_BYTES = MAX_BYTES - 4096  # leave room for page metadata in the worker JSON
+MAX_PAGES = 16
+MAX_DOCUMENT_PAGES = 512
+MAX_TEXT_CHARS = 65536
+MAX_EDGE = 2048
+AUTO_PIXELS = 1024 * 1024
+VISUAL_PIXELS = 4_000_000
+TOTAL_PIXELS = 12_000_000
 
-def bindings():
-    lib = c.CDLL('/opt/tensorfold/native/lib/libpdfium.so')
-    for name, result, args in (
-        ('FPDF_InitLibrary', None, []), ('FPDF_LoadMemDocument', P, [P, I, P]), ('FPDF_GetPageCount', I, [P]),
-        ('FPDF_LoadPage', P, [P, I]), ('FPDF_ClosePage', None, [P]), ('FPDF_CloseDocument', None, [P]),
-        ('FPDFPage_CountObjects', I, [P]), ('FPDFPage_GetObject', P, [P, I]), ('FPDFPageObj_GetType', I, [P]),
-        ('FPDFPage_GetRotation', I, [P]), ('FPDFPage_GetAnnotCount', I, [P]), ('FPDFTextObj_GetTextRenderMode', I, [P]),
-        ('FPDFPageObj_GetBounds', I, [P]*5), ('FPDFPageObj_GetFillColor', I, [P]*5), ('FPDFPageObj_GetMatrix', I, [P, P]),
-        ('FPDFText_LoadPage', P, [P]), ('FPDFText_CountChars', I, [P]), ('FPDFText_GetText', I, [P, I, I, P]),
-        ('FPDFText_ClosePage', None, [P]), ('FPDF_GetPageWidthF', F, [P]), ('FPDF_GetPageHeightF', F, [P]),
-        ('FPDFBitmap_Create', P, [I]*3), ('FPDFBitmap_Destroy', None, [P]), ('FPDFBitmap_GetBuffer', P, [P]),
-        ('FPDFBitmap_GetStride', I, [P]), ('FPDFBitmap_FillRect', I, [P, I, I, I, I, U]),
-        ('FPDF_RenderPageBitmap', None, [P, P, I, I, I, I, I, I])):
-        fn = getattr(lib, name)
-        fn.restype, fn.argtypes = result, args
-    lib.FPDF_InitLibrary()
-    return lib
+_EOF = re.compile(rb'(?:^|[\r\n])%%EOF[\x00\t\n\f\r ]*\Z')
+_COMPLEX_TEXT = re.compile(r'\ufffd|[\x00-\x09\x0b-\x1f]| {3,}|\|')
 
 
-def simple_text(lib, page):
-    """Conservative fast path: upright black text in reading order, one object per line, no graphics."""
-    count = lib.FPDFPage_CountObjects(page)
-    if not 0 < count <= 2048 or lib.FPDFPage_GetRotation(page) or lib.FPDFPage_GetAnnotCount(page):
+def preload():
+    global pdfium, r, _system_fonts
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as r
+    from PIL import Image
+
+    if pdfium.PYPDFIUM_INFO.api_tag != (5, 15, 2) or {'V8', 'XFA'}.intersection(pdfium.PDFIUM_INFO.flags):
+        raise ValueError('requires pypdfium2 5.15.2 without V8 or XFA')
+    # Disable lazy filesystem lookup. PDFium still uses embedded fonts and built-in substitutes.
+    system_fonts = r.FPDF_SYSFONTINFO(version=1)
+    r.FPDF_SetSystemFontInfo(system_fonts)
+    _system_fonts = system_fonts
+    Image.preinit()  # Pillow's first PNG save otherwise imports plugins inside the sandbox.
+    codecs.lookup('utf-16-le')
+
+
+def validate_request(data, pages, mode):
+    if not isinstance(data, bytes) or not data.startswith(b'%PDF-') or len(data) > MAX_BYTES:
+        raise ValueError('supply a local PDF of at most 32 MiB')
+    if mode not in ('auto', 'text', 'visual'):
+        raise ValueError('PDF mode must be auto, text or visual')
+    if pages is not None and (not isinstance(pages, (list, tuple)) or not 1 <= len(pages) <= MAX_PAGES
+                              or any(type(n) is not int or not 1 <= n <= MAX_DOCUMENT_PAGES for n in pages)
+                              or len(set(pages)) != len(pages)):
+        raise ValueError('select at most 16 distinct one-based PDF pages from 1 to 512')
+
+
+def selected_pages(count, pages):
+    if type(count) is not int or not 1 <= count <= MAX_DOCUMENT_PAGES:
+        raise ValueError('PDF must have between 1 and 512 pages')
+    if pages is None:
+        if count > MAX_PAGES:
+            raise ValueError('select up to 16 pages explicitly for PDFs with more than 16 pages')
+        return range(1, count + 1)
+    if max(pages) > count:
+        raise ValueError('PDF page selection exceeds the document page count')
+    return pages
+
+
+def page_budget(mode, selected_count):
+    if mode == 'text':
+        return 0
+    return min(VISUAL_PIXELS if mode == 'visual' else AUTO_PIXELS, TOTAL_PIXELS // selected_count)
+
+
+def text_size(text):
+    # Extracted text can contain newlines, but no other JSON-escaped control characters.
+    if not 0 < len(text) <= MAX_TEXT_CHARS or _COMPLEX_TEXT.search(text):
+        raise ValueError('invalid extracted text')
+    utf8_size = len(text) if text.isascii() else len(text.encode('utf-8'))
+    return utf8_size + text.count('\n') + text.count('"') + text.count('\\')
+
+
+def _simple_text(page):
+    """Only upright black text, one nonoverlapping object per line, without clipping or graphics."""
+    count = r.FPDFPage_CountObjects(page)
+    if (not 0 < count <= 2048 or r.FPDFPage_GetRotation(page) != 0
+            or r.FPDFPage_GetAnnotCount(page) != 0 or r.FPDFPage_HasTransparency(page)):
         return None
-    bottom = lib.FPDF_GetPageHeightF(page)
-    right = lib.FPDF_GetPageWidthF(page)
+    left, bottom, right, top = page.get_bbox()
+    line_top = top
+    matrix = r.FS_MATRIX()
+    x, y, end, high = (c.c_float() for _ in range(4))
+    red, green, blue, alpha = (c.c_uint() for _ in range(4))
+    active = r.FPDF_BOOL()
+    font_bytes = c.c_size_t()
     for i in range(count):
-        obj = lib.FPDFPage_GetObject(page, i)
-        if not obj or lib.FPDFPageObj_GetType(obj) != 1 or lib.FPDFTextObj_GetTextRenderMode(obj) != 0:
+        obj = r.FPDFPage_GetObject(page, i)
+        if (not obj or r.FPDFPageObj_GetType(obj) != r.FPDF_PAGEOBJ_TEXT
+                or r.FPDFTextObj_GetTextRenderMode(obj) != r.FPDF_TEXTRENDERMODE_FILL
+                or not r.FPDFPageObj_GetIsActive(obj, active) or not active.value
+                or r.FPDFPageObj_CountMarks(obj) != 0 or r.FPDFPageObj_HasTransparency(obj)
+                or r.FPDFClipPath_CountPaths(r.FPDFPageObj_GetClipPath(obj)) > 0):
             return None
-        matrix = (F * 6)()
-        if not lib.FPDFPageObj_GetMatrix(obj, matrix) or matrix[0] <= 0 or matrix[3] <= 0 or matrix[1] or matrix[2]:
+        font = r.FPDFTextObj_GetFont(obj)
+        # Type 3 character programs can paint arbitrary graphics despite a black text fill.
+        if not font or not r.FPDFFont_GetFontData(font, None, 0, font_bytes) or not font_bytes.value:
             return None
-        box, ink = [F() for _ in range(4)], [U() for _ in range(4)]
-        if not lib.FPDFPageObj_GetBounds(obj, *map(c.byref, box)) or not lib.FPDFPageObj_GetFillColor(obj, *map(c.byref, ink)):
+        if (not r.FPDFPageObj_GetMatrix(obj, matrix) or not 0 < matrix.a < math.inf
+                or not 0 < matrix.d < math.inf or matrix.b or matrix.c):
             return None
-        x, y, end, top = [v.value for v in box]
-        if not (0 <= x < end <= right and 0 <= y < top <= bottom) or [v.value for v in ink] != [0, 0, 0, 255]:
+        if (not r.FPDFPageObj_GetBounds(obj, x, y, end, high)
+                or not (left <= x.value < end.value <= right and bottom <= y.value < high.value <= line_top)
+                or not r.FPDFPageObj_GetFillColor(obj, red, green, blue, alpha)
+                or red.value or green.value or blue.value or alpha.value != 255):
             return None
-        bottom = y
-    tp = lib.FPDFText_LoadPage(page)
-    if not tp:
-        return None
-    try:
-        n = lib.FPDFText_CountChars(tp)
-        if not 0 < n <= 65536:
+        # An uncolored tiling pattern can report opaque black yet still change the glyphs.
+        pattern = r.FPDFPageObj_GetRenderedFillPattern(page.pdf, obj)
+        if pattern:
+            r.FPDFBitmap_Destroy(pattern)
             return None
-        buffer = (c.c_ushort * (2*n + 1))()
-        length = lib.FPDFText_GetText(tp, 0, n, buffer)
-        if not 1 < length <= len(buffer):
+        line_top = y.value
+
+    with closing(page.get_textpage()) as text_page:
+        args = (text_page, left, top, right, bottom)
+        length = r.FPDFText_GetBoundedText(*args, None, 0)
+        if not 0 < length <= MAX_TEXT_CHARS:
             return None
-        text = bytes(buffer)[:2*(length - 1)].decode('utf-16-le', 'replace').replace('\r\n', '\n').strip()
-        if not text or re.search(r'\ufffd|[\x00-\x09\x0b-\x1f]| {3,}|\|', text):
+        buffer = (c.c_ushort * length)()
+        if r.FPDFText_GetBoundedText(*args, buffer, length) != length:
             return None
-        return text
-    finally:
-        lib.FPDFText_ClosePage(tp)
+        text = codecs.decode(buffer, 'utf-16-le', 'replace').replace('\r\n', '\n').strip()
+        if text and not _COMPLEX_TEXT.search(text) and text.count('\n') == count - 1:
+            return text
+    return None
 
 
-def render(lib, page, pages):
-    width, height = lib.FPDF_GetPageWidthF(page), lib.FPDF_GetPageHeightF(page)
-    if not (1 <= width <= 32768 and 1 <= height <= 32768):
-        raise ValueError('page dimensions')
-    scale = min(2.0, 2048 / max(width, height), math.sqrt(15_000_000 / pages / width / height))
-    w, h = max(1, round(width * scale)), max(1, round(height * scale))
-    bmp = lib.FPDFBitmap_Create(w, h, 0)
-    if not bmp:
-        raise ValueError('bitmap allocation')
-    try:
-        lib.FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xffffffff)
-        lib.FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, 1)
-        stride, ptr = lib.FPDFBitmap_GetStride(bmp), lib.FPDFBitmap_GetBuffer(bmp)
-        if not ptr or stride < w*4:
-            raise ValueError('bitmap layout')
-        # PDFium supplies BGRx. Convert one scanline at a time, preserving chart colours.
-        raw = bytearray((3*w+1)*h)
-        for i in range(h):
-            line = c.string_at(ptr + i*stride, 4*w)
-            start = (3*w+1)*i + 1
-            for j in range(3):
-                raw[start+j:start+3*w:3] = line[2-j::4]
-    finally:
-        lib.FPDFBitmap_Destroy(bmp)
-
-    def chunk(tag, data):
-        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
-    header = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
-    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(raw, 3)) + chunk(b'IEND', b'')
-    return base64.b64encode(png).decode('ascii')
+def _render(page, width, height, pixel_budget, mode, remaining):
+    scale = MAX_EDGE / max(width, height)
+    w, h = fit(width, height, pixel_budget, max_scale=min(2.0, scale) if mode == 'auto' else scale)
+    with closing(pdfium.PdfBitmap.new_native(w, h, r.FPDFBitmap_BGR, rev_byteorder=True)) as bitmap:
+        bitmap.fill_rect((255, 255, 255, 255), 0, 0, w, h)
+        args = (bitmap, page, 0, 0, w, h, 0,
+                r.FPDF_ANNOT | r.FPDF_REVERSE_BYTE_ORDER | r.FPDF_RENDER_LIMITEDIMAGECACHE)
+        r.FPDF_RenderPageBitmap(*args)
+        if page.formenv:
+            r.FPDF_FFLDraw(page.formenv, *args)
+        with BytesIO() as output, closing(bitmap.to_pil()) as image:
+            image.save(output, format='PNG', compress_level=3)
+            if 4 * ((output.tell() + 2) // 3) > remaining:
+                raise ValueError('PDF page output exceeds the 32 MiB limit')
+            return base64.b64encode(output.getbuffer()).decode('ascii')
 
 
-def main():
-    os.environ.clear()
-    selection, mode = json.loads(sys.stdin.buffer.readline(512))
-    pdf = sys.stdin.buffer.read((32 << 20) + 1)
-    if not pdf.startswith(b'%PDF-') or len(pdf) > 32 << 20:
-        raise ValueError('invalid PDF input')
-    lib = bindings()
-    doc = lib.FPDF_LoadMemDocument(pdf, len(pdf), None)
-    if not doc:
+def process(data: bytes, *, pages=None, mode='auto') -> dict:
+    validate_request(data, pages, mode)
+    if not _EOF.search(data, max(0, len(data) - 1024)):
+        raise ValueError('PDF is truncated or missing its end marker')
+    # Own the native handle even when the page tree is empty; keep its source bytes in this frame.
+    handle = r.FPDF_LoadMemDocument64(data, len(data), None)
+    if not handle:
+        if r.FPDF_GetLastError() in (r.FPDF_ERR_PASSWORD, r.FPDF_ERR_SECURITY):
+            raise ValueError('encrypted PDFs are not supported')
         raise ValueError('PDF could not be opened')
     try:
-        count = lib.FPDF_GetPageCount(doc)
-        if not 1 <= count <= 16:
-            raise ValueError('page count')
-        output = []
-        for number in selection or range(1, count + 1):
-            if not 1 <= number <= count:
-                raise ValueError('page selection')
-            page = lib.FPDF_LoadPage(doc, number - 1)
-            if not page:
-                raise ValueError('could not load page')
-            try:
-                text = simple_text(lib, page) if mode != 'visual' else None
-                if text:
-                    output.append([number, 'text', text])
-                elif mode == 'text':
-                    raise ValueError('not simple text')
-                else:
-                    output.append([number, 'png', render(lib, page, count)])
-            finally:
-                lib.FPDF_ClosePage(page)
-        json.dump({'count': count, 'pages': output}, sys.stdout)
-    finally:
-        lib.FPDF_CloseDocument(doc)
-
-
-if __name__ == '__main__':
-    main()
+        with pdfium.PdfDocument(handle) as doc:
+            # No password is supplied. Also reject PDFs which open with the empty password.
+            if r.FPDF_GetSecurityHandlerRevision(doc) != -1:
+                raise ValueError('encrypted PDFs are not supported')
+            if not r.FPDF_DocumentHasValidCrossReferenceTable(doc):
+                raise ValueError('PDF has a damaged cross-reference table')
+            formtype = doc.get_formtype()
+            if formtype == r.FORMTYPE_ACRO_FORM:
+                # Render widget appearances, not actions or JavaScript. All callbacks are null.
+                doc.init_forms(r.FPDF_FORMFILLINFO(version=2, xfa_disabled=True))
+            elif formtype != r.FORMTYPE_NONE:
+                raise ValueError('unsupported PDF form type')
+            count = len(doc)
+            selection = selected_pages(count, pages)
+            pixel_budget = page_budget(mode, len(selection))
+            remaining = MAX_PAYLOAD_BYTES
+            output = []
+            for n in selection:
+                with closing(doc.get_page(n - 1)) as page:
+                    width, height = page.get_size()
+                    if not (1 <= width <= 32768 and 1 <= height <= 32768):
+                        raise ValueError('PDF page dimensions are out of bounds')
+                    text = _simple_text(page) if mode != 'visual' else None
+                    if text is not None:
+                        remaining -= text_size(text)
+                        if remaining < 0:
+                            raise ValueError('PDF page output exceeds the 32 MiB limit')
+                        output.append([n, 'text', text])
+                    elif mode == 'text':
+                        raise ValueError('selected PDF pages are not simple text')
+                    else:
+                        png = _render(page, width, height, pixel_budget, mode, remaining)
+                        remaining -= len(png)
+                        output.append([n, 'png', png])
+            return {'count': count, 'pages': output}
+    except pdfium.PdfiumError:
+        raise ValueError('PDF could not be opened or rendered') from None

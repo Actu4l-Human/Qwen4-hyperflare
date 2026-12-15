@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-"""Probe PDF input by sending generated documents with Helvetica 48 pt codes, one a page.
+"""Check two synthetic PDF pages on Hyperflare, converted locally or via the optional gateway.
 
-Start the recipe with VISION=1 PDF=1 before running this check.
-Usage: tools/pdfcheck.py [--pages-limit N] [--off]     (API_URL / PORT / MODEL / API_KEY as in client.py;
-       thinking off, greedy, 200 reply tokens). The document is written here, standard library only: page i
-       (counting from 1) carries only `CODE {word}-{40+i}` in Helvetica at 48 pt, words AMBER, BIRCH, CEDAR, ...
-Checks, each printed PASS or FAIL:
-  1. codes:   a two-page PDF as a file part (file_data data URL) answers "List every CODE value in the
-              document." with both codes, AMBER-41 and BIRCH-42.
-  2. pages:   a PDF of --pages-limit + 1 pages gets HTTP 400 naming "at most N pages".
-  3. urls:    a file part with a remote file_url gets HTTP 400 naming "URLs are not accepted".
-With --off, the server runs without PDF input: only check 1 is sent and passes when it is refused with HTTP 400
-naming "--vision-pdf".
-Exit 0 all pass, 1 any fails, 2 could not run.
+Use --mode visual to exercise rasterization, or --gateway with API_URL pointed at the bridge.
 """
 import argparse
 import base64
 import re
 import sys
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
 import client  # noqa: E402
@@ -89,75 +79,31 @@ def part(pages: int) -> dict:
                                                   + base64.b64encode(pdf(pages)).decode()}}
 
 
-def _pdf_part_with_url(url: str) -> dict:
-    return {'type': 'file', 'file': {'filename': 't.pdf', 'file_url': url}}
-
-
 ASK = [{'type': 'text', 'text': 'List every CODE value in the document.'}]
 
 
-def refused(reply_error: client.ApiError, status: int, *words: str) -> bool:
-    """True when a refusal is HTTP `status` and its message names every one of `words`."""
-    text = str(reply_error)
-    return f'HTTP {status}' in text and all(word in text for word in words)
-
-
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument('--pages-limit', type=int, default=16, help='the page limit the server enforces (default 16)')
-    p.add_argument('--off', action='store_true', help='the server runs without PDF input: check 1 must be refused')
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--gateway', action='store_true', help='send inline PDF to a running media gateway')
+    p.add_argument('--mode', choices=('auto', 'text', 'visual'), default='auto')
     a = p.parse_args()
-    if a.pages_limit < 1:
-        p.error('--pages-limit must be at least 1')
-    client.model_id()
-    results = []
-
-    if a.off:
-        try:
-            client.chat([{'role': 'user', 'content': [part(2)] + ASK}], max_tokens=200, timeout=600)
-        except client.ApiError as exc:
-            ok = refused(exc, 400, '--vision-pdf')
-            results.append((ok, f'off: a two-page PDF is refused: {exc}' if ok
-                              else f'off: the refusal does not name --vision-pdf with HTTP 400: {exc}'))
-        else:
-            results.append((False, 'off: the server accepted a PDF without --vision-pdf'))
+    if not client._is_loopback(urlsplit(client.endpoint()).hostname):
+        raise client.ApiError('use a loopback endpoint')
+    if a.gateway:
+        attachment = part(2)
+        attachment['file']['mode'] = a.mode
+        parts = [attachment]
     else:
-        try:
-            reply = client.chat([{'role': 'user', 'content': [part(2)] + ASK}], max_tokens=200, timeout=600)
-        except client.ApiError as exc:
-            results.append((False, f'codes: a two-page PDF was refused: {exc}'))
-        else:
-            text = reply.content.strip()
-            missing = missing_codes(text, 2)
-            print(f'reply ({reply.prompt_tokens} prompt tokens): {text}')
-            results.append((not missing, 'codes: the reply lists both codes' if not missing
-                            else f'codes: the reply lacks {missing}'))
-
-        try:
-            client.chat([{'role': 'user', 'content': [part(a.pages_limit + 1)] + ASK}], max_tokens=200, timeout=600)
-        except client.ApiError as exc:
-            want = f'at most {a.pages_limit} pages'
-            ok = refused(exc, 400, want)
-            results.append((ok, f'pages: {a.pages_limit + 1} pages are refused: {exc}' if ok
-                              else f'pages: the refusal is not HTTP 400 naming "{want}": {exc}'))
-        else:
-            results.append((False, f'pages: the server accepted a {a.pages_limit + 1}-page PDF'))
-
-        try:
-            client.chat([{'role': 'user', 'content': [_pdf_part_with_url('https://example.com/a.pdf')] + ASK}],
-                        max_tokens=200, timeout=600)
-        except client.ApiError as exc:
-            ok = refused(exc, 400, 'URLs are not accepted')
-            results.append((ok, f'urls: a remote file_url is refused: {exc}' if ok
-                              else f'urls: the refusal is not HTTP 400 naming "URLs are not accepted": {exc}'))
-        else:
-            results.append((False, 'urls: the server accepted a remote file_url'))
-
-    for ok, why in results:
-        print(('PASS ' if ok else 'FAIL ') + why, flush=True)
-    passed = sum(ok for ok, _ in results)
-    print(f'pdfcheck: {passed}/{len(results)} passed', flush=True)
-    return client.PASS if passed == len(results) else client.FAIL
+        from document_input import DocumentSession
+        parts = DocumentSession().parts(pdf(2), mode=a.mode)
+    reply = client.chat([{'role': 'user', 'content': [*parts, *ASK]}], max_tokens=96,
+                        temperature=.7, seed=4312, timeout=120)
+    missing = missing_codes(reply.content, 2)
+    if missing or reply.finish_reason != 'stop':
+        print('pdfcheck: FAIL: missing code values or incomplete reply')
+        return client.FAIL
+    print(f'pdfcheck: PASS: recovered both page codes ({reply.prompt_tokens} prompt tokens)')
+    return client.PASS
 
 
 if __name__ == "__main__":

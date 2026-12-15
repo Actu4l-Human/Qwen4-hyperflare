@@ -6,7 +6,7 @@ set, is sent as a bearer token. A redirect is never followed and no proxy is eve
 server API_URL names, directly, and over plain HTTP only when that is loopback.
 MODEL overrides the model id, which is otherwise the first id of /v1/models.
 
-As a command:   tools/client.py [--stream] [--think] [--max-tokens N] [--temperature T] "message"
+As a command:   tools/client.py [--stream] [--think] [--image FILE | --video FILE | --pdf FILE] "message"
 prints the reply (and, on stderr, the prompt/cached/reply token counts and the server's timings).
 
 Thinking is off unless asked (chat_template_kwargs {"enable_thinking": false}). Errors are one line on stderr, never
@@ -849,14 +849,19 @@ def run(main) -> None:
 
 
 def _cli() -> int:
+    import media_input
+
     p = ArgumentParser(description="One chat request to the served model (thinking off unless --think).")
     p.add_argument("message")
     p.add_argument("--stream", action="store_true", help="stream the reply")
     p.add_argument("--think", action="store_true", help="enable thinking")
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--temperature", type=float, default=0.0)
+    media_input.add_arguments(p)
     a = p.parse_args()
-    r = chat([{"role": "user", "content": a.message}], a.max_tokens, a.think, a.temperature, a.stream)
+    media_input.validate_arguments(p, a)
+    content = media_input.local_content(a, a.message)
+    r = chat([{"role": "user", "content": content}], a.max_tokens, a.think, a.temperature, a.stream)
     if r.reasoning:
         print("[reasoning] " + model_output(r.reasoning).strip())
     print(model_output(r.content))
@@ -874,4 +879,6 @@ def _cli() -> int:
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
+    # Media helpers import client; share this process's endpoint, credentials and ApiError.
+    sys.modules['client'] = sys.modules[__name__]
     run(_cli)

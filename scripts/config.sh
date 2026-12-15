@@ -13,7 +13,7 @@ if [[ -f .env ]]; then
       *)
         [[ ${1:-} != stop ]] || continue
         case $_key in
-          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
+          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|DFLASH_IMAGE_SLOTS|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
           *) die "unsupported .env option $_key; see .env.example for Hyperflare settings" ;;
         esac ;;
     esac
@@ -42,8 +42,15 @@ export FLARE_PROFILE=${FLARE_PROFILE:-mtp}
 case $FLARE_PROFILE in
   mtp) export CORE_MARKER="$STATE_DIR/core.path" ;;
   dflash2|dflash2-mxfp8)
+    export DFLASH_IMAGE_SLOTS=${DFLASH_IMAGE_SLOTS:-1}
+    [[ $DFLASH_IMAGE_SLOTS =~ ^[1-8]$ ]] || die 'DFLASH_IMAGE_SLOTS must be 1–8'
     export CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE.path"
-    export BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch.path" ;;
+    # A different encoder capacity needs its own export. Preserve the original
+    # marker so an existing one-slot core remains available without rebuilding.
+    export BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch.path"
+    if [[ $DFLASH_IMAGE_SLOTS != 1 ]]; then
+      BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch-images$DFLASH_IMAGE_SLOTS.path"
+    fi ;;
   *) die 'FLARE_PROFILE must be mtp, dflash2 or dflash2-mxfp8' ;;
 esac
 [[ $HF_CACHE == /* ]] || die 'HF_CACHE must be an absolute path'

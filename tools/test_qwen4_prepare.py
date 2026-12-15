@@ -220,6 +220,21 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertIn('core-dflash2-mxfp8-batch.path', batch.stdout)
         self.assertFalse(self.activity.exists())
 
+    def test_image_slots_select_a_distinct_batch_export_and_cannot_exceed_capacity(self):
+        for profile in ('dflash2', 'dflash2-mxfp8'):
+            with self.subTest(profile=profile):
+                result = self.prepare(DRY_RUN='1', FLARE_PROFILE=profile, PARALLEL='8', DFLASH_IMAGE_SLOTS='4')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('--image-concurrency 4', result.stdout)
+                self.assertIn(f'core-{profile}-batch-images4.path', result.stdout)
+        for invalid in ('0', '-1', '3', '9', '1/2', 'four'):
+            with self.subTest(slots=invalid):
+                result = self.prepare(FLARE_PROFILE='dflash2', PARALLEL='2', DFLASH_IMAGE_SLOTS=invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('DFLASH_IMAGE_SLOTS', result.stderr)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.activity.exists())
+
     def test_rejects_obsolete_flags_before_creating_state(self):
         result = self.prepare("--rebuild")
         self.assertNotEqual(result.returncode, 0)
