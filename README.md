@@ -30,7 +30,7 @@ This bypasses source checkpoint download and export. **You select the weights** 
 
 Use Python 3.12, `uv`, Git, the CUDA toolkit (`nvcc`, CUPTI), Rust/Cargo and the [native build prerequisites](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/docs/model-preparation.md#environment-setup). Allow space for the **43.66 GiB source checkpoint plus** the separate core, export staging, build dependencies and kernel caches. Export runs GPU tuning and graph capture. Use an idle Spark. Don't assume the previous engine's memory or performance figures apply.
 
-Build the exporter and native server from the same Hyperflare commit. Use the tested [dependency snapshot](requirements/uv.lock), which resolves the FlashInfer fork to [`03328b4a663864ef233962fa633f28043ef5acdd`](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd), not today's `main`. The following commands create fresh tool checkouts under ignored `work/`, check the recipe patch's SHA-256, and install without re-resolving the locked preparation dependencies. Do not sync the recipe checkout separately: its upstream dependency declarations still point at moving branches.
+Build the exporter and native server from the same Hyperflare commit. Use the [dependency snapshot](requirements/uv.lock), which resolves the FlashInfer fork to [`03328b4a663864ef233962fa633f28043ef5acdd`](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd), not today's `main`. The commands below create fresh tool checkouts under ignored `work/`. Do not sync the recipe checkout separately: its upstream dependency declarations still point at moving branches.
 
 ```bash
 (
@@ -42,9 +42,19 @@ Build the exporter and native server from the same Hyperflare commit. Use the te
   git -C work/recipes checkout --detach 58c86ad8f931b2b603a00323cc8a009b7f67c981
   printf '%s  %s\n' af98728d3c949900d4bdb342e3e8e754d32bf49cbe482a44b134cd7dad86297a patches/hyperflare-qwen4-ple.patch | sha256sum --check --strict
   git -C work/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch"
-  cp requirements/uv.lock work/hyperflare/uv.lock
   cargo build --release --locked --manifest-path work/hyperflare/flare-cli/Cargo.toml
-  uv sync --frozen --project work/hyperflare --python 3.12 --extra prepare
+)
+```
+
+**New and existing installations:** run this next block once on the pinned Hyperflare checkout, with the recipe patch already applied. It upgrades [Pillow to 13.0.0](https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html) and removes [Accelerate](https://github.com/advisories/GHSA-4j2p-28q2-5m79), which Qwen4 preparation does not need. PyTorch and TorchVision remain pinned directly. Updating the lock alone is not sufficient: upstream also pulls in Accelerate through the Transformers `torch` extra.
+
+```bash
+(
+  set -e
+  printf '%s  %s\n' fcc6aabe3d0f7197bd26dad811872e908e0a6536a8c9ecced7926a2cac511871 patches/hyperflare-prepare-deps.patch | sha256sum --check --strict
+  git -C work/hyperflare apply "$PWD/patches/hyperflare-prepare-deps.patch"
+  cp requirements/uv.lock work/hyperflare/uv.lock
+  uv sync --locked --project work/hyperflare --python 3.12 --extra prepare
   uv pip install --python work/hyperflare/.venv/bin/python --no-deps --no-build-isolation ./work/recipes
 )
 ```

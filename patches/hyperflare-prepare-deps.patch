@@ -1,0 +1,23 @@
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -21,7 +21,8 @@ prepare = [
+     "cryptography>=46,<52",
+     "torch==2.14.1+cu132",
+     "torchvision==0.29.1+cu132",
+-    "transformers[torch,vision,chat_template]==5.23.0",
++    # Torch is pinned above. The Transformers torch extra also installs Accelerate.
++    "transformers[vision,chat_template]==5.23.0",
+     "flashinfer-python[b12x]",
+     "nvidia-cutlass-dsl[cu13]==4.8.1",
+     "cuda-python==13.3.1",
+@@ -29,8 +30,7 @@ prepare = [
+     "safetensors==0.8.0",
+     "tokenizers==0.23.2",
+     "huggingface-hub==1.33.0",
+-    "accelerate==1.14.0",
+-    "Pillow==12.3.0",
++    "Pillow==13.0.0",
+     "flare-heliopause",
+     "protobuf>=7.36.2,<8",
+     "rich>=13",
