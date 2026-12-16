@@ -3,4 +3,4 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh stop
-exec python3 -EBs tools/qwen4_service.py stop "$@"
+exec "$launcher_python" -EBs tools/qwen4_service.py stop "$@"

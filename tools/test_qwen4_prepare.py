@@ -119,6 +119,20 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertEqual(self.activity.read_text(), "download\nexport\n")
         self.assertEqual(self.marker.read_text(), f"{self.core}\n")
 
+    def test_exporter_sibling_hf_works_without_activating_its_environment(self):
+        shutil.rmtree(self.snapshot)
+        result = self.prepare(PATH=os.defpath)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.activity.read_text(), "download\nexport\n")
+
+    def test_offline_missing_checkpoint_never_invokes_downloader(self):
+        shutil.rmtree(self.snapshot)
+        result = self.prepare(HF_HUB_OFFLINE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HF_HUB_OFFLINE", result.stderr)
+        self.assertFalse(self.activity.exists())
+        self.assertFalse(self.marker.exists())
+
     def test_tampered_present_asset_prevents_download_even_if_another_is_missing(self):
         processor = self.snapshot / "preprocessor_config.json"
         original = processor.read_bytes()

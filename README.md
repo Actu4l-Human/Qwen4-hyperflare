@@ -6,86 +6,29 @@ Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `h
 
 [Benchmarks: Hyperflare vs. TensorFold](#benchmarks-hyperflare-vs-tensorfold) · [DFlash2 setup](#single-lane-gb10-performance-profile) · [Images, video and PDFs](#images-video-and-pdfs) · [Experiment results](BENCHMARKS.md)
 
-**Upgrading to [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.5)?** Re-export each profile you use with the matching [recipe update](https://github.com/local-inference-lab/hyperflare-recipes/pull/345). Older cores can still load, but they lack the [new speculative decoding path for structured output and strict tools](https://github.com/NVIDIA/hyperflare-inference/pull/1008). Stop the old server first. Use separate tool checkouts and a private `STATE_DIR`, unset `FLARE_CORE` in the shell and `.env`, and keep the old tools, state, cores and companions for rollback. Check for `FLARE_BIN` and `IGNITION_BIN` overrides before switching.
-
 ## Quick start
 
-Use a non-root Linux account on the Spark. The launcher requires Bash, Linux pidfds, `/proc` and a working NVIDIA driver. Use **Python 3.12** for the launcher and tools: it is the version used in CI and required by the pinned exporter. Python 3.10 is only the launcher's syntax floor, not a supported runtime. Run commands from this checkout. **Start with a new `.env`** if migrating from TensorFold; see [.env.example](.env.example). Preview the cold path without any downloads, GPU work or state changes:
+On an **idle DGX Spark** with Ubuntu arm64, a working NVIDIA driver, Bash, Git and Python 3.12, open a terminal as your normal user. Allow **at least 120 GiB free** for the 43.66 GiB source checkpoint, one compiled core, build dependencies, staging and caches. Additional profiles need more space. The first run needs internet access and can take over an hour.
 
 ```bash
-./start.sh --dry-run
+git clone https://github.com/Actu4l-Human/Qwen4-hyperflare.git
+cd Qwen4-hyperflare
+install -m 600 .env.example .env
+# Optional: edit .env to change the profile, port or storage locations.
+./start.sh
 ```
 
-### Already have a signed Qwen4 core?
+The defaults serve one request at a time on `127.0.0.1:8888`. You don't need to copy another Spark's `.env`, paths, references, keys or model files. `./start.sh --dry-run` previews the plan without installing, downloading or starting anything.
 
-Install a compatible [Flare CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/QUICKSTART.md) on `PATH`. Use a single-GPU GB10 export of the intended checkpoint. For a core signed elsewhere, supply the publisher's **public** profile, not their signing key.
+**What to expect on first use:**
 
-```bash
-export FLARE_CORE=/data/qwen4/model.safetensors
-# export FLARE_PUBLISHER_KEYS=/data/qwen4/publisher.json
-./start.sh --foreground
-```
-
-This bypasses source checkpoint download and export. **You select the weights** with `FLARE_CORE`: check `flare inspect "$FLARE_CORE" --plain` and the publisher before using it. A serving alias alone doesn't establish checkpoint provenance. Do not pass a raw model shard.
-
-### Prepare from the pinned checkpoint
-
-Use Python 3.12, `uv`, Git, the CUDA toolkit (`nvcc`, CUPTI), Rust/Cargo and the [native build prerequisites](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2185b16318098862e7cdcdc34799d68de8/docs/model-preparation.md#environment-setup). Allow space for the **43.66 GiB source checkpoint plus** the separate core, export staging, build dependencies and kernel caches. Export runs GPU tuning and graph capture. Use an idle Spark. Don't assume the previous engine's memory or performance figures apply.
-
-Build the exporter and native server from the same Hyperflare commit. Use the [dependency snapshot](requirements/uv.lock), which resolves the FlashInfer fork to [`03328b4a663864ef233962fa633f28043ef5acdd`](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd), not today's `main`. The commands below create fresh tool checkouts under ignored `work/`. Do not sync the recipe checkout separately: its upstream dependency declarations still point at moving branches.
-
-```bash
-(
-  set -e
-  mkdir -p work/v0.7.5
-  git clone https://github.com/NVIDIA/hyperflare-inference.git work/v0.7.5/hyperflare
-  git -C work/v0.7.5/hyperflare checkout --detach 395a4a2185b16318098862e7cdcdc34799d68de8
-  git clone https://github.com/local-inference-lab/hyperflare-recipes.git work/v0.7.5/recipes
-  git -C work/v0.7.5/recipes checkout --detach 8b3f1bccb15081df973e6d62da1f382de5937c57
-  printf '%s  %s\n' af98728d3c949900d4bdb342e3e8e754d32bf49cbe482a44b134cd7dad86297a patches/hyperflare-qwen4-ple.patch | sha256sum --check --strict
-  printf '%s  %s\n' 73714a33b7b83214d75a2c88f9913ced859745980a265761549c05e5dcd16736 patches/hyperflare-qwen4-kv-tail.patch | sha256sum --check --strict
-  git -C work/v0.7.5/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
-    "$PWD/patches/hyperflare-qwen4-kv-tail.patch"
-  # Upstream source manifests say 0.0.0 until the release packaging step.
-  python3 work/v0.7.5/hyperflare/scripts/set_release_version.py 0.7.5
-  cargo build --release --locked --manifest-path work/v0.7.5/hyperflare/flare-cli/Cargo.toml --bin flare
-)
-```
-
-**New and existing installations:** run this next block once on the pinned Hyperflare checkout, with both recipe patches already applied. It upgrades [Pillow to 13.0.0](https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html) and removes [Accelerate](https://github.com/advisories/GHSA-4j2p-28q2-5m79), which Qwen4 preparation does not need. PyTorch and TorchVision remain pinned directly. Updating the lock alone is not sufficient: upstream also pulls in Accelerate through the Transformers `torch` extra.
-
-```bash
-(
-  set -e
-  printf '%s  %s\n' fcc6aabe3d0f7197bd26dad811872e908e0a6536a8c9ecced7926a2cac511871 patches/hyperflare-prepare-deps.patch | sha256sum --check --strict
-  git -C work/v0.7.5/hyperflare apply "$PWD/patches/hyperflare-prepare-deps.patch"
-  cp requirements/uv.lock work/v0.7.5/hyperflare/uv.lock
-  uv sync --locked --project work/v0.7.5/hyperflare --python 3.12 --extra prepare
-  uv pip install --python work/v0.7.5/hyperflare/.venv/bin/python --no-deps --no-build-isolation \
-    --reinstall-package hyperflare-recipes ./work/v0.7.5/recipes
-)
-```
-
-The first patch handles two differences in this checkpoint: the FP32 embedding-table scale must convert losslessly to BF16, and the gate and up projections of an expert can have distinct NVFP4 weight scales. The export keeps those factors separate and still requires a shared input scale. The second patch prevents the new four-query sparse attention kernel from reading unused values beyond the live context. Those values can be non-finite even when the stored attention weights are zero. The new recipe changes prefill arithmetic, so matching the original target **weights** does not guarantee identical output. Use the patched recipe environment for export; serving the prepared core does not import the recipe.
-
-In each shell, put the built tools on `PATH`. The preparation environment includes the `hf` downloader. If needed, supply `HF_TOKEN` through protected credential storage for downloads only.
-
-```bash
-export PATH="$PWD/work/v0.7.5/hyperflare/flare-cli/target/release:$PWD/work/v0.7.5/hyperflare/.venv/bin:$PATH"
-export STATE_DIR="$PWD/work/v0.7.5/state"
-flare --version  # flare 0.7.5
-ignition export --help
-scripts/prepare.sh
-./start.sh --foreground
-```
-
-Preparation checks the [pinned revision](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/2925ce097da1f7840a408eb57cc64f5460ef07f2) and uses a separate view of its ModelOpt shards and compatible tokenizer. No Python from the model repository is run. The source files stay unchanged. Ignition prepares vision and embedded MTP, quantizing the checkpoint's BF16 draft experts to NVFP4 for the core. A successful export records the absolute primary file in `$STATE_DIR/core.path`. Ordinary starts reuse it. If there is no record and `FLARE_CORE` is unset, start runs preparation automatically unless `PREPARE=0`.
+1. The launcher installs the verified Flare 0.7.5 binary and builds the pinned exporter under `work/spark-0.7.5/`. If Ubuntu build packages or the CUDA 13 toolkit are missing, it shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
+3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
 ### First use and requests
 
-Flare verifies the core and weights. **Review the signing fingerprint, publisher namespace and terms in the foreground terminal.** Approve only if you trust them. The launcher never pre-approves a key. For a default local export, Ignition creates a development signing key and public profile under `~/.config/flare/`; keep the private key secret. See [publisher trust](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/signing.md).
-
-Wait for `Hyperflare ready` after the health, model and chat checks. In a second terminal:
+Wait for `Hyperflare ready` after the health, model and chat checks. In a second terminal in the same checkout:
 
 ```bash
 curl -fsS http://127.0.0.1:8888/v1/models
@@ -95,7 +38,27 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-Unbound-NVFP4","messages":[{"role":"user","content":"Hello"}],"max_tokens":128}'
 ```
 
-Use Ctrl-C to finish the foreground run. Once trusted, `./start.sh` starts in the background with output appended to `$STATE_DIR/flare.log`. Start again to probe an existing matching process, `./start.sh restart` to apply new settings, or `./stop.sh` to send SIGTERM and retain the core. Restart inspects a replacement before stopping the previous process but cannot restore it if GPU loading fails. Stay with the same user and state directory. Treat logs, cache files and keys as private.
+Use `./stop.sh` from either terminal, or Ctrl-C on a foreground run. After approval, `./start.sh` reuses the signed core and runs in the background. Run it again to check the same server, `./start.sh restart` to apply new serving settings, or `./start.sh --foreground` to see live logs. No activation script or shell exports are needed. Restart checks a replacement before stopping the old process but cannot restore it if GPU loading fails.
+
+Keep the same account and `STATE_DIR` for all three scripts. Its default is `~/.local/state/qwen4-hyperflare` unless `XDG_STATE_HOME` is set. It holds the service record, `flare.log`, managed core and kernel caches, public profile, private development signing key and [trust store](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.5/docs/signing.md). Keep this directory private. **Do not copy the signing key to another machine.** The source checkpoint lives under `HF_CACHE` (normally `~/.cache/huggingface`).
+
+### Prepare from the pinned checkpoint
+
+Use `scripts/prepare.sh` directly only to prepare without serving or to re-export. Stop the server first. Set the profile and concurrency in [.env](.env.example) before starting. A new profile with no record is prepared automatically unless `PREPARE=0`; `FLARE_CORE` bypasses preparation entirely. MTP stores the absolute path of the exported `model.safetensors` in `$STATE_DIR/core.path`.
+
+The [installer](tools/qwen4_setup.py) fetches [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/commit/395a4a2185b16318098862e7cdcdc34799d68de8) and the [matching recipes](https://github.com/local-inference-lab/hyperflare-recipes/commit/8b3f1bccb15081df973e6d62da1f382de5937c57) by commit, checks the patch and lock hashes, and uses [verified ARM64 archives](tools/qwen4_assets.py) for Flare, uv and Rust. The [locked preparation environment](requirements/uv.lock) includes `hf` and pins the [FlashInfer fork](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd). No global Python package, Rust toolchain or shell profile is changed. For an authenticated download, supply `HF_TOKEN` through protected credential storage; it is not required for the public checkpoint.
+
+- [Preparation dependencies](patches/hyperflare-prepare-deps.patch): verify hashes for isolated ARM64 build dependencies, use Pillow 13 and remove the unused Accelerate dependency, including the Transformers `torch` extra.
+- [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch): require lossless FP32-to-BF16 conversion of the embedding scale and preserve separate NVFP4 expert gate/up scales with a shared input scale.
+- [Sparse attention](patches/hyperflare-qwen4-kv-tail.patch): prevent reads of unused, potentially non-finite KV entries past the live context.
+
+Preparation checks the [pinned checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/2925ce097da1f7840a408eb57cc64f5460ef07f2) and creates a separate view of its ModelOpt shards and compatible tokenizer. It never runs model-repository Python or rewrites the original files. Ignition prepares vision and, for MTP, quantizes the BF16 draft experts to NVFP4. To work offline after setup, set `HF_HUB_OFFLINE=1`; missing tools or checkpoint files then require an online run.
+
+### Already have a signed Qwen4 core?
+
+Set `FLARE_CORE` in `.env` to the absolute primary file of a single-GPU GB10 export, not a raw model shard. Keep the companions in place. If signed elsewhere, set `FLARE_PUBLISHER_KEYS` to the publisher's **public** profile. `./start.sh` can install just the native CLI and skip the exporter and checkpoint. Confirm the signer and model before accepting: the served name alone does not identify the weights.
+
+**Upgrading an older installation?** Stop it using its original settings. Keep the old tools, signed cores, companions and state for rollback. To use automatic setup, remove `FLARE_BIN`, `IGNITION_BIN` and `FLARE_CORE` overrides from both `.env` and the shell and select a fresh private `STATE_DIR`. Re-export each profile for the [new speculative structured output and strict tool support](https://github.com/NVIDIA/hyperflare-inference/pull/1008). To keep an existing manual installation instead, specify both executables and its original `STATE_DIR` in `.env` rather than relying on a previous shell's `PATH`.
 
 ## Images, video and PDFs
 
@@ -104,8 +67,9 @@ Flare's [native API](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2
 On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. With Flare running:
 
 ```bash
-uv venv --python 3.12 work/media
-uv pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
+uv=work/spark-0.7.5/exporter/uv/uv  # or set uv to your own executable
+"$uv" venv --python 3.12 work/media
+"$uv" pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
 py=work/media/bin/python
 "$py" tools/client.py --image chart.png --detail high 'Which bar is largest?'
 "$py" tools/client.py --image before.jpg --image after.webp 'What changed?'
@@ -164,7 +128,7 @@ scripts/prepare.sh
 ./start.sh --foreground
 ```
 
-The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into Ignition's `paths.hub_cache` (normally `~/.cache/huggingface/hub`, independent of `HF_CACHE`). Both profiles use seven draft positions, MXFP8 draft projections, an NVFP4 draft head and adaptive verification (alpha 1.5, up to seven verification rows for one active lane). Only `dflash2-mxfp8` also converts eligible BF16 **target** projections, including the vocabulary head. The source checkpoint stays unchanged. The target still verifies proposals, but conversion can change answers. Test your prompts before switching.
+The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into `$HF_CACHE/hub` for managed preparation. A custom `IGNITION_BIN` uses its own `paths.hub_cache`. Both profiles use seven draft positions, MXFP8 draft projections, an NVFP4 draft head and adaptive verification (alpha 1.5, up to seven verification rows for one active lane). Only `dflash2-mxfp8` also converts eligible BF16 **target** projections, including the vocabulary head. The source checkpoint stays unchanged. The target still verifies proposals, but conversion can change answers. Test your prompts before switching.
 
 DFlash2 keeps the 19.1 GiB embedding table in RAM. GPU prefix reuse remains enabled; host and disk prefix retention are disabled. Use `mtp` for a smaller memory footprint. For all managed directory exports, Linux read-ahead overlaps loading the embedding table with Flare's full weight verification. Explicit `FLARE_CORE` paths and packed cores skip this optimization.
 
@@ -326,10 +290,11 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `CONTEXT`, `--context` | 262144 **shared** KV tokens (`--kv-cache-limit`), not a per-request allocation. Actual capacity depends on the prepared core and free memory. |
 | `FLARE_CORE`, `--core` | Explicit primary `.safetensors` path instead of the local export record. |
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
-| `FLARE_TRUST_STORE` | Optional absolute path to a private Flare trust store. Does not grant new approvals. |
+| `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |
 | `FLARE_PROFILE` | `mtp` (default), `dflash2` (original target precision), or `dflash2-mxfp8` (opt-in target conversion). |
-| `FLARE_BIN`, `IGNITION_BIN` | `flare`, `ignition` on `PATH`, or paths to the executables. |
-| `STATE_DIR`, `HF_CACHE` | Private `${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare` and Hub home `${HF_HOME:-$HOME/.cache/huggingface}`. Ignition separately manages its core cache, normally `~/.cache/flare/cores`. |
+| `FLARE_BIN`, `IGNITION_BIN` | Unset: use pinned project-local tools. Set an absolute path or a command name to use your own executable instead. A custom exporter needs `hf` beside it or on `PATH` for downloads. |
+| `STATE_DIR`, `HF_CACHE` | Private `${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare` and Hub home `${HF_HOME:-$HOME/.cache/huggingface}`. A custom exporter uses its own Flare configuration for cores and signing. |
+| `CUDA_HOME`, `HF_HUB_OFFLINE` | Toolkit root (normally `/usr/local/cuda`); `HF_HUB_OFFLINE=1` prevents tool and model downloads. |
 | `PREPARE`, `FOREGROUND`, `DRY_RUN` | `auto` or `0` (never auto-export); foreground and dry run are each `0` or `1`. |
 | `INSPECT_TIMEOUT`, `WAIT_TIMEOUT`, `STOP_TIMEOUT` | 60 seconds for core inspection (1–3600), 600 seconds for readiness and 30 seconds for graceful shutdown. The inspection limit does not apply to export. |
 
@@ -352,15 +317,16 @@ The separate `recipe-cpu` CI job applies both patches to a disposable checkout o
 On the patched recipe checkout with the prepared environment and `pytest` available, run the device tests on an idle GB10. The 2,048-row reference case also checks unused FP8 value-cache positions. CPU checks alone do not exercise it.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 FLARE_RUN_CUDA_TESTS=1 work/v0.7.5/hyperflare/.venv/bin/python -m pytest -q \
-  work/v0.7.5/recipes/tests/components/test_sm121_fp8_sparse_attn_cuda.py \
-  work/v0.7.5/recipes/tests/recipes/test_qwen38_gdn_recovery_cuda.py \
-  work/v0.7.5/recipes/tests/components/test_grammar_delivery_wiring.py
+tools=work/spark-0.7.5/exporter
+CUDA_VISIBLE_DEVICES=0 FLARE_RUN_CUDA_TESTS=1 "$tools/venv/bin/python" -m pytest -q \
+  "$tools/recipes/tests/components/test_sm121_fp8_sparse_attn_cuda.py" \
+  "$tools/recipes/tests/recipes/test_qwen38_gdn_recovery_cuda.py" \
+  "$tools/recipes/tests/components/test_grammar_delivery_wiring.py"
 ```
 
 Before promoting a change to the exporter/server commit, recipe commit, lock or patch, keep the previous checkout, tools and both signed cores (including companions and public profiles) intact. Record the candidate and previous source pins, lock and patch digests, and GB10 driver/CUDA versions. Compare the package selections from the frozen lock in two fresh tool checkouts on the same platform before qualifying the candidate.
 
-On an idle GB10, use a separate checkout, private `STATE_DIR` and an empty Ignition `paths.core_cache` in the qualification account's `~/.config/flare/config.toml` so export cannot reuse the previous cores. Use the candidate's matching Ignition and Flare and leave `FLARE_CORE` unset in both the shell and `.env`. Run these steps first with `FLARE_PROFILE=mtp`, then with `FLARE_PROFILE=dflash2`, with `PARALLEL=1` for both:
+On an idle GB10, use a separate checkout and a fresh private `STATE_DIR` so managed export cannot reuse previous cores. For a manual installation, also configure an empty Ignition `paths.core_cache`. Use the candidate's matching Ignition and Flare and leave `FLARE_CORE` unset in both the shell and `.env`. Run these steps first with `FLARE_PROFILE=mtp`, then with `FLARE_PROFILE=dflash2`, with `PARALLEL=1` for both:
 
 1. Run `scripts/prepare.sh` and confirm a new signed core was exported. Inspect the primary file and confirm the expected checkpoint, publisher and profile before approving trust.
 2. Start with `PREPARE=0 ./start.sh --foreground` and wait for readiness. Check the model list and a known text completion (including streaming), then run `python3 tools/visioncheck.py` and confirm that the colors match their shapes. Stop the server before switching profiles.

@@ -5,6 +5,7 @@ import select
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -24,12 +25,25 @@ if a[0] == 'inspect':
         Path(started).touch()
     if delay := os.getenv('INSPECT_DELAY'):
         time.sleep(float(delay))
-    print(json.dumps({'model': {'max_active': 1}, 'engram_tables': 1,
-                      'core': {'signatures_verified': True}}))
+    core = {'signatures_verified': True}
+    if os.getenv('REVIEW'):
+        core['publisher'] = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
+    print(json.dumps({'model': {'max_active': 1}, 'engram_tables': 1, 'core': core}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert a[0] == 'run'
 assert 'HF_TOKEN' not in os.environ
 arg = lambda flag: a[a.index(flag) + 1]
+if os.getenv('REVIEW'):
+    import tomllib
+    trust = Path(arg('--trust-store'))
+    signer = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
+    if not trust.exists() or signer not in tomllib.loads(trust.read_text())['trusted']:
+        assert sys.stdin.isatty() and sys.stderr.isatty()
+        assert '--dangerously-approve-key' not in a and '--dangerously-accept-publisher' not in a
+        print('REVIEW FIXTURE', file=sys.stderr, flush=True)
+        if input() != 'fixture':
+            sys.exit(17)
+        trust.write_text('[[trusted]]\\nnamespace = "fixture"\\nfingerprint = "' + 'a' * 64 + '"\\n')
 model = arg('--served-model-name')
 key = Path(arg('--api-key-file')).read_text().strip() if '--api-key-file' in a else ''
 if delay := os.getenv('START_DELAY'):
@@ -311,6 +325,105 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.invoke()
         self.assertEqual(activity.read_text(), 'export\n')
         self.assertEqual(self.record.read_text(), original)
+
+    def test_clean_clone_installs_once_and_stops_from_another_shell(self):
+        # Substitute the network/build step only, not the scripts or the serving process.
+        self.configure_prepare()
+        (self.root / 'tools/qwen4_setup.py').write_text('''import os, shutil, sys
+from pathlib import Path
+assert "HF_TOKEN" not in os.environ
+tools = Path(os.environ["QWEN4_TOOLS"])
+if sys.argv[1] == "runtime":
+    source, target = "flare", tools / "flare/flare"
+else:
+    source, target = "ignition", tools / "exporter/venv/bin/ignition"
+if not target.exists():
+    target.parent.mkdir(parents=True)
+    shutil.copy2(source, target)
+    with open("installed", "a") as log:
+        print(source, file=log)
+''')
+        (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nHF_TOKEN=fixture-only\n')
+        self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
+        self.env['PATH'] = os.defpath
+        self.state = self.root / '.local/state/qwen4-hyperflare'
+        self.assertIn('0.7.5', self.invoke('--dry-run'))
+        self.assertFalse((self.root / 'work').exists())
+        self.assertFalse(self.state.exists())
+        self.addCleanup(self.invoke, stop=True)
+        self.assertIn('Hyperflare ready', self.invoke())
+        process = self.record.read_bytes()
+        self.invoke()
+        self.assertEqual(self.record.read_bytes(), process)
+        self.env = dict(HOME=str(self.root), PATH=os.defpath)
+        self.invoke(stop=True)
+        self.assertFalse(self.record.exists())
+        self.assertIn('Hyperflare ready', self.invoke(HF_HUB_OFFLINE='1'))
+        self.assertEqual((self.root / 'installed').read_text(), 'flare\nignition\n')
+        self.assertEqual((self.root / 'prepare-activity').read_text(), 'export\n')
+
+    def test_first_use_needs_a_terminal_and_matches_both_identity_fields(self):
+        trust = self.root / 'trust.toml'
+        trust.write_text('[[trusted]]\nnamespace="other"\nfingerprint="' + 'a' * 64 + '"\n'
+                         '[[trusted]]\nnamespace="fixture"\nfingerprint="' + 'b' * 64 + '"\n')
+        self.env.update(FLARE_TRUST_STORE=str(trust), REVIEW='1')
+        self.invoke(ok=False, errors=('interactive terminal',))
+        self.assertFalse(self.record.exists())
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        self.addCleanup(self.invoke, stop=True)
+        with subprocess.Popen([self.root / 'start.sh'], env=self.env | {'WAIT_TIMEOUT': '1'},
+                              stdin=slave, stderr=slave, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                output = b''
+                while b'REVIEW FIXTURE' not in output:
+                    self.assertTrue(select.select([master], [], [], 5)[0], output)
+                    output += os.read(master, 4096)
+                # Reading the terms can take longer than the readiness timeout.
+                self.assertFalse(select.select([process.stdout], [], [], 1.2)[0])
+                os.write(master, b'fixture\n')
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                self.assertIn('Hyperflare ready', process.stdout.readline())
+                self.invoke(stop=True)
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                process.wait(timeout=5)
+        self.assertIn('Hyperflare ready', self.invoke())
+
+    def test_managed_publisher_does_not_hide_a_manual_export_signer(self):
+        self.state.mkdir(mode=0o700)
+        profile = self.state / 'development-publisher.json'
+        profile.write_text('[]')
+        marker = self.state / 'core.path'
+        marker.write_text(str(self.core))
+        self.env['FLARE_CORE'] = ''
+        for line in self.invoke('--dry-run').splitlines():
+            self.assertNotIn('--publisher-keys', shlex.split(line))
+        marker.write_text(str(self.state / 'cores/model.safetensors'))
+        for line in self.invoke('--dry-run').splitlines():
+            cmd = shlex.split(line)
+            self.assertEqual(cmd[cmd.index('--publisher-keys') + 1], str(profile))
+        other = self.root / 'manual.json'
+        for line in self.invoke('--dry-run', FLARE_PUBLISHER_KEYS=str(other)).splitlines():
+            cmd = shlex.split(line)
+            self.assertEqual(cmd[cmd.index('--publisher-keys') + 1], str(other))
+
+    @unittest.skipUnless(Path('/usr/bin/python3.12').is_file(), 'needs Ubuntu system Python 3.12')
+    def test_start_and_stop_are_independent_of_an_activated_python(self):
+        wrong = self.root / 'python3'
+        wrong.write_text('#!/bin/sh\nexit 71\n')
+        wrong.chmod(0o700)
+        path = f'{self.root}:{os.defpath}'
+        self.assertIn('--verify-weights', self.invoke('--dry-run', PATH=path))
+        self.assertIn('No managed', self.invoke(stop=True, PATH=path))
+        self.assertFalse(self.state.exists())
+
+    def test_bad_explicit_executables_do_not_trigger_automatic_installs(self):
+        self.invoke(ok=False, FLARE_BIN='/missing/runtime', errors=('FLARE_BIN',))
+        self.invoke(prepare=True, ok=False, IGNITION_BIN='/missing/ignition', errors=('IGNITION_BIN',))
+        self.assertFalse((self.root / 'work').exists())
 
     def test_live_server_blocks_missing_profile_export_and_standalone_prepare(self):
         activity = self.configure_prepare()

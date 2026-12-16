@@ -13,7 +13,7 @@ if [[ -f .env ]]; then
       *)
         [[ ${1:-} != stop ]] || continue
         case $_key in
-          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|DFLASH_IMAGE_SLOTS|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
+          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|DFLASH_IMAGE_SLOTS|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
           *) die "unsupported .env option $_key; see .env.example for Hyperflare settings" ;;
         esac ;;
     esac
@@ -27,6 +27,9 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
+# Prefer the Spark OS interpreter even inside a different activated environment.
+launcher_python=python3
+if [[ -x /usr/bin/python3.12 ]]; then launcher_python=/usr/bin/python3.12; fi
 export STATE_DIR=${STATE_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare}
 export DRY_RUN=${DRY_RUN-0}
 [[ $STATE_DIR == /* ]] || die 'STATE_DIR must be an absolute path'
@@ -36,7 +39,14 @@ export DRY_RUN=${DRY_RUN-0}
 export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound-NVFP4
 export PINNED_REVISION=2925ce097da1f7840a408eb57cc64f5460ef07f2
 export HF_CACHE=${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}
-export IGNITION_BIN=${IGNITION_BIN:-ignition} FLARE_BIN=${FLARE_BIN:-flare}
+# Don't pick up a different release or an unpatched exporter from another shell.
+export QWEN4_TOOLS="$PWD/work/spark-0.7.5"
+case ${HF_HUB_OFFLINE:-0} in
+  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) export HF_HUB_OFFLINE=1 ;;
+  0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) export HF_HUB_OFFLINE=0 ;;
+  *) die 'HF_HUB_OFFLINE must be 0 or 1' ;;
+esac
+[[ -z ${CUDA_HOME:-} || $CUDA_HOME == /* ]] || die 'CUDA_HOME must be an absolute path'
 export PARALLEL=${PARALLEL:-1}
 export FLARE_PROFILE=${FLARE_PROFILE:-mtp}
 case $FLARE_PROFILE in

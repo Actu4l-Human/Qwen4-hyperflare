@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import select
@@ -20,6 +21,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 import time
+import tomllib
 
 from client import ApiError
 from hyperflare_ready import probe
@@ -64,7 +66,11 @@ def options():
     args.parallel = number(args.parallel, 'PARALLEL', 8)
     args.dflash = env['FLARE_PROFILE'] != 'mtp'
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.dflash and args.parallel > 1 else env['CORE_MARKER'])
+    args.managed = not env.get('FLARE_BIN')
+    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / 'flare/flare')
     args.trust_store = env.get('FLARE_TRUST_STORE')
+    if args.managed and not args.trust_store:
+        args.trust_store = str(Path(env['STATE_DIR']) / 'trust.toml')
     args.context = number(args.context, 'CONTEXT', 1048576)
     args.wait = number(env.get('WAIT_TIMEOUT', '600'), 'WAIT_TIMEOUT', 86400)
     args.inspect_timeout = number(env.get('INSPECT_TIMEOUT', '60'), 'INSPECT_TIMEOUT', 3600)
@@ -130,10 +136,13 @@ def prepare_core(args, lock_fd=None):
 
 
 def commands(args, core):
-    binary = os.environ['FLARE_BIN']
+    binary = args.binary
     common = [core, '--tensor-parallel', '1']
+    local_profile = Path(os.environ['STATE_DIR']) / 'development-publisher.json'
     if args.publisher:
         common.extend(['--publisher-keys', args.publisher])
+    elif local_profile.is_file() and Path(core).is_relative_to((local_profile.parent / 'cores').resolve()):
+        common.extend(['--publisher-keys', str(local_profile)])
     if args.trust_store:
         common.extend(['--trust-store', args.trust_store])
     inspect = [binary, 'inspect', *common, '--json']
@@ -148,6 +157,8 @@ def commands(args, core):
             run.extend(['--mtp-max-verification-token-budget', '7'])
         run.extend(['--mtp-adaptive-verification-alpha', '1.5',
                     '--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
+    if os.environ['HF_HUB_OFFLINE'] == '1':
+        run.append('--offline')
     if args.key_file:
         run.extend(['--api-key-file', args.key_file])
     return inspect, run
@@ -371,12 +382,21 @@ def _prefetch_table(core, done):
         return
 
 
+def _needs_review(store, publisher):
+    """Choose the terminal, not trust: only Flare authenticates and accepts a signer."""
+    if not publisher:
+        return False
+    try:
+        with store.open('rb') as stream:
+            trusted = tomllib.load(stream).get('trusted', [])
+    except FileNotFoundError:
+        return True
+    return not any(entry.get('fingerprint') == publisher['fingerprint']
+                   and entry.get('namespace') == publisher['namespace'] for entry in trusted)
+
+
 def start(args, state, record, active, lock_fd):
     key = read_key(args.key_file)
-    binary = shutil.which(os.environ['FLARE_BIN'])
-    if not binary:
-        raise LaunchError('flare not installed; add it to PATH or set FLARE_BIN')
-    os.environ['FLARE_BIN'] = os.path.abspath(binary)
     core = resolve_core(args)
     if core is None and active:
         raise LaunchError('no prepared core for these settings; stop the managed Hyperflare process before '
@@ -384,10 +404,19 @@ def start(args, state, record, active, lock_fd):
     reuse = active and args.mode != 'restart'
     if not reuse:
         precheck_port(args, active)
+    if core is not None and not Path(core).is_file():
+        raise LaunchError(f'missing core {core}; run scripts/prepare.sh or correct FLARE_CORE')
+    if core is None and not args.auto:
+        raise LaunchError('no prepared core; run scripts/prepare.sh or set FLARE_CORE')
+    if args.managed and not reuse:
+        setup_env = {k: os.environ[k] for k in ('QWEN4_TOOLS', 'HF_HUB_OFFLINE')}
+        subprocess.run([sys.executable, '-EBs', 'tools/qwen4_setup.py', 'runtime'], check=True, env=setup_env)
+    binary = shutil.which(args.binary)
+    if not binary:
+        raise LaunchError(f'FLARE_BIN not found: {args.binary}')
+    args.binary = os.path.abspath(binary)
     if core is None:
         core = prepare_core(args, lock_fd)
-    if not Path(core).is_file():
-        raise LaunchError(f'missing core {core}; run scripts/prepare.sh or correct FLARE_CORE')
     inspect, run = commands(args, core)
     if reuse:
         if run != active.command:
@@ -411,6 +440,18 @@ def start(args, state, record, active, lock_fd):
     if type(capacity) is not int or capacity < args.parallel:
         raise LaunchError(f'core does not advertise capacity for {args.parallel} requests; '
                           'lower PARALLEL or re-export with scripts/prepare.sh')
+    metadata = report.get('core')
+    publisher = metadata.get('publisher') if isinstance(metadata, dict) else None
+    # Native Linux Flare resolves its default from the account, not an overridden HOME.
+    store = (Path(args.trust_store) if args.trust_store else
+             Path(pwd.getpwuid(os.getuid()).pw_dir) / '.config/flare/trust.toml')
+    review = _needs_review(store, publisher)
+    if review:
+        if not (sys.stdin.isatty() and sys.stderr.isatty()):
+            raise LaunchError('first use requires publisher and terms review; run ./start.sh in an interactive terminal')
+        print('First use: review the publisher and terms in Flare. This run stays in the foreground.',
+              file=sys.stderr, flush=True)
+        args.foreground = True
     precheck_port(args, active)
     if active:
         stop(active, record, args.stop_timeout)
@@ -420,7 +461,7 @@ def start(args, state, record, active, lock_fd):
     if args.foreground:
         child = subprocess.Popen(run, env=env)
     else:
-        print(f'Hyperflare log: {log}. For first-use publisher review, run ./start.sh --foreground.', flush=True)
+        print(f'Hyperflare log: {log}', flush=True)
         with log.open('ab') as output:
             child = subprocess.Popen(run, env=env, stdin=subprocess.DEVNULL, stdout=output,
                                      stderr=subprocess.STDOUT, start_new_session=True)
@@ -434,7 +475,10 @@ def start(args, state, record, active, lock_fd):
         fd = os.pidfd_open(child.pid)
         done = Event()
         try:
-            metadata = report.get('core')
+            # Human review can outlast WAIT_TIMEOUT. Flare persists approval only
+            # after verification, or exits on refusal. Neither case is a timeout.
+            while review and not exited(fd, 0.25) and _needs_review(store, publisher):
+                pass
             if (not args.core and report.get('engram_tables') == 1
                     and isinstance(metadata, dict) and metadata.get('signatures_verified') is True):
                 Thread(target=_prefetch_table, args=(core, done), daemon=True).start()
@@ -455,7 +499,7 @@ def start(args, state, record, active, lock_fd):
             raise LaunchError(f'{str(startup_error) or "startup interrupted"}; '
                               f'cleanup failed: {str(cleanup_error) or "interrupted"}') from None
         raise
-    return child if args.foreground else None
+    return (child, snapshot) if args.foreground else None
 
 
 def main():
@@ -467,9 +511,14 @@ def main():
         if stopping:
             print(f'Stop the managed Flare process recorded in {record}')
         else:
+            if args.managed and not Path(args.binary).is_file():
+                print(f'Would install the verified Flare 0.7.5 runtime at {args.binary}')
             core = resolve_core(args) or prepare_core(args)
             for cmd in commands(args, core):
                 print(shlex.join(cmd))
+        return 0
+    if stopping and not state.exists():
+        stop(None, record, args.stop_timeout)
         return 0
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = state.stat()
@@ -485,14 +534,20 @@ def main():
             if stopping:
                 stop(active, record, args.stop_timeout)
                 return 0
-            child = start(args, state, record, active, lock.fileno())
-    if child:
-        try:
-            return child.wait()
-        except KeyboardInterrupt:
-            child.terminate()
-            child.wait(timeout=args.stop_timeout)
-            return 130
+            foreground = start(args, state, record, active, lock.fileno())
+        if foreground:
+            child, snapshot = foreground
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
+                return child.wait()
+            except KeyboardInterrupt:
+                child.terminate()
+                child.wait(timeout=args.stop_timeout)
+                return 130
+            finally:
+                if child.poll() is not None:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    discard_record(record, snapshot)
     return 0
 
 
