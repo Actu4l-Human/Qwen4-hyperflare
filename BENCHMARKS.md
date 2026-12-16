@@ -4,7 +4,7 @@
 
 ## Recipe upgrade results
 
-For new exports use the [updated SM121 recipe](https://github.com/local-inference-lab/hyperflare-recipes/commit/5a1ca6bee48c90defa069d3fa1f6174e891640fc) with **both** repository patches. The [README](README.md#prepare-from-the-pinned-checkpoint) pins all three components. Existing signed cores continue to use their captured kernels. All earlier tuning panels below used [the previous recipe](https://github.com/local-inference-lab/hyperflare-recipes/commit/58c86ad8f931b2b603a00323cc8a009b7f67c981) unless marked otherwise.
+The December 15 upgrade trials used the [SM121 recipe](https://github.com/local-inference-lab/hyperflare-recipes/commit/5a1ca6bee48c90defa069d3fa1f6174e891640fc) with **both** repository patches. The [current setup](README.md#prepare-from-the-pinned-checkpoint) uses a newer recipe for Hyperflare 0.7.5. Existing signed cores continue to use their captured kernels. All earlier tuning panels below used [the previous recipe](https://github.com/local-inference-lab/hyperflare-recipes/commit/58c86ad8f931b2b603a00323cc8a009b7f67c981) unless marked otherwise.
 
 **19:06–20:07 UTC.** Fresh signed MTP, DFlash2 and MXFP8 DFlash2 exports, no prior core-cache reuse. Same GB10, same pinned Unbound and DFlash2 snapshots, 4,096-token chunks, 262,144 KV tokens, original runtime and identical 80-request [serving panel](#matched-serving-controls). DFlash2 used seven proposals and a seven-row serving cap. The original-precision DFlash2 control is the fresh export from the corrected draft comparison. The two percentages below compare medians of the same six uncached prefill lengths, not peak rates.
 

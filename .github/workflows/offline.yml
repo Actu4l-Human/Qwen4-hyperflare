@@ -50,7 +50,7 @@ jobs:
         run: |
           recipe_dir=$(mktemp -d "$RUNNER_TEMP/qwen4-recipes.XXXXXXXX")
           git -C "$recipe_dir" init -q
-          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 5a1ca6bee48c90defa069d3fa1f6174e891640fc
+          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 8b3f1bccb15081df973e6d62da1f382de5937c57
           git -C "$recipe_dir" checkout --detach FETCH_HEAD
           git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
             "$PWD/patches/hyperflare-qwen4-kv-tail.patch"

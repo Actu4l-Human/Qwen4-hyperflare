@@ -2,11 +2,11 @@
 
 Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `http://127.0.0.1:8888/v1`. This variant of Actu4l-Human/Qwen4 replaces its TensorFold Docker build with [Hyperflare](https://github.com/NVIDIA/hyperflare-inference). No Docker, Zig, TensorFold or TensorFlow installation is needed.
 
-**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/5a1ca6bee48c90defa069d3fa1f6174e891640fc/docs/models/qwen38.md) and the two patches below. `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
+**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/8b3f1bccb15081df973e6d62da1f382de5937c57/docs/models/qwen38.md) and the two patches below. `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
 
 [Benchmarks: Hyperflare vs. TensorFold](#benchmarks-hyperflare-vs-tensorfold) · [DFlash2 setup](#single-lane-gb10-performance-profile) · [Images, video and PDFs](#images-video-and-pdfs) · [Experiment results](BENCHMARKS.md)
 
-**Upgrading an existing installation?** The new GB10 recipe improved median cold prefill by about 10% in [matched single-lane trials](BENCHMARKS.md#recipe-upgrade-results). Decode results were mixed. The new kernels are captured at **export time**. Updating the client or restarting an old core does not upgrade the core. Use a separate tool checkout and private `STATE_DIR`, apply both patches, and prepare again with `FLARE_CORE` unset. Keep the old core, its companions, state and tools until your own checks pass. The optional media clients also work with the earlier vision-enabled cores.
+**Upgrading to [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.5)?** Re-export each profile you use with the matching [recipe update](https://github.com/local-inference-lab/hyperflare-recipes/pull/345). Older cores can still load, but they lack the [new speculative decoding path for structured output and strict tools](https://github.com/NVIDIA/hyperflare-inference/pull/1008). Stop the old server first. Use separate tool checkouts and a private `STATE_DIR`, unset `FLARE_CORE` in the shell and `.env`, and keep the old tools, state, cores and companions for rollback. Check for `FLARE_BIN` and `IGNITION_BIN` overrides before switching.
 
 ## Quick start
 
@@ -30,23 +30,25 @@ This bypasses source checkpoint download and export. **You select the weights** 
 
 ### Prepare from the pinned checkpoint
 
-Use Python 3.12, `uv`, Git, the CUDA toolkit (`nvcc`, CUPTI), Rust/Cargo and the [native build prerequisites](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/docs/model-preparation.md#environment-setup). Allow space for the **43.66 GiB source checkpoint plus** the separate core, export staging, build dependencies and kernel caches. Export runs GPU tuning and graph capture. Use an idle Spark. Don't assume the previous engine's memory or performance figures apply.
+Use Python 3.12, `uv`, Git, the CUDA toolkit (`nvcc`, CUPTI), Rust/Cargo and the [native build prerequisites](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2185b16318098862e7cdcdc34799d68de8/docs/model-preparation.md#environment-setup). Allow space for the **43.66 GiB source checkpoint plus** the separate core, export staging, build dependencies and kernel caches. Export runs GPU tuning and graph capture. Use an idle Spark. Don't assume the previous engine's memory or performance figures apply.
 
 Build the exporter and native server from the same Hyperflare commit. Use the [dependency snapshot](requirements/uv.lock), which resolves the FlashInfer fork to [`03328b4a663864ef233962fa633f28043ef5acdd`](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd), not today's `main`. The commands below create fresh tool checkouts under ignored `work/`. Do not sync the recipe checkout separately: its upstream dependency declarations still point at moving branches.
 
 ```bash
 (
   set -e
-  mkdir -p work
-  git clone https://github.com/NVIDIA/hyperflare-inference.git work/hyperflare
-  git -C work/hyperflare checkout --detach 15547d84c9c1b04e965df2614c223a0ed7325a37
-  git clone https://github.com/local-inference-lab/hyperflare-recipes.git work/recipes
-  git -C work/recipes checkout --detach 5a1ca6bee48c90defa069d3fa1f6174e891640fc
+  mkdir -p work/v0.7.5
+  git clone https://github.com/NVIDIA/hyperflare-inference.git work/v0.7.5/hyperflare
+  git -C work/v0.7.5/hyperflare checkout --detach 395a4a2185b16318098862e7cdcdc34799d68de8
+  git clone https://github.com/local-inference-lab/hyperflare-recipes.git work/v0.7.5/recipes
+  git -C work/v0.7.5/recipes checkout --detach 8b3f1bccb15081df973e6d62da1f382de5937c57
   printf '%s  %s\n' af98728d3c949900d4bdb342e3e8e754d32bf49cbe482a44b134cd7dad86297a patches/hyperflare-qwen4-ple.patch | sha256sum --check --strict
   printf '%s  %s\n' 73714a33b7b83214d75a2c88f9913ced859745980a265761549c05e5dcd16736 patches/hyperflare-qwen4-kv-tail.patch | sha256sum --check --strict
-  git -C work/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
+  git -C work/v0.7.5/recipes apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
     "$PWD/patches/hyperflare-qwen4-kv-tail.patch"
-  cargo build --release --locked --manifest-path work/hyperflare/flare-cli/Cargo.toml
+  # Upstream source manifests say 0.0.0 until the release packaging step.
+  python3 work/v0.7.5/hyperflare/scripts/set_release_version.py 0.7.5
+  cargo build --release --locked --manifest-path work/v0.7.5/hyperflare/flare-cli/Cargo.toml --bin flare
 )
 ```
 
@@ -56,11 +58,11 @@ Build the exporter and native server from the same Hyperflare commit. Use the [d
 (
   set -e
   printf '%s  %s\n' fcc6aabe3d0f7197bd26dad811872e908e0a6536a8c9ecced7926a2cac511871 patches/hyperflare-prepare-deps.patch | sha256sum --check --strict
-  git -C work/hyperflare apply "$PWD/patches/hyperflare-prepare-deps.patch"
-  cp requirements/uv.lock work/hyperflare/uv.lock
-  uv sync --locked --project work/hyperflare --python 3.12 --extra prepare
-  uv pip install --python work/hyperflare/.venv/bin/python --no-deps --no-build-isolation \
-    --reinstall-package hyperflare-recipes ./work/recipes
+  git -C work/v0.7.5/hyperflare apply "$PWD/patches/hyperflare-prepare-deps.patch"
+  cp requirements/uv.lock work/v0.7.5/hyperflare/uv.lock
+  uv sync --locked --project work/v0.7.5/hyperflare --python 3.12 --extra prepare
+  uv pip install --python work/v0.7.5/hyperflare/.venv/bin/python --no-deps --no-build-isolation \
+    --reinstall-package hyperflare-recipes ./work/v0.7.5/recipes
 )
 ```
 
@@ -69,8 +71,9 @@ The first patch handles two differences in this checkpoint: the FP32 embedding-t
 In each shell, put the built tools on `PATH`. The preparation environment includes the `hf` downloader. If needed, supply `HF_TOKEN` through protected credential storage for downloads only.
 
 ```bash
-export PATH="$PWD/work/hyperflare/flare-cli/target/release:$PWD/work/hyperflare/.venv/bin:$PATH"
-flare --version
+export PATH="$PWD/work/v0.7.5/hyperflare/flare-cli/target/release:$PWD/work/v0.7.5/hyperflare/.venv/bin:$PATH"
+export STATE_DIR="$PWD/work/v0.7.5/state"
+flare --version  # flare 0.7.5
 ignition export --help
 scripts/prepare.sh
 ./start.sh --foreground
@@ -96,7 +99,7 @@ Use Ctrl-C to finish the foreground run. Once trusted, `./start.sh` starts in th
 
 ## Images, video and PDFs
 
-Flare's [native API](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/docs/api.md#L500-L510) accepts inline still images. The optional **local** client or gateway converts video to time-labelled stills and PDFs to page-labelled text or images. No new model, export, container or remote media service is required. Text-only clients and native `image_url` requests to port 8888 do not need the decoder packages.
+Flare's [native API](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2185b16318098862e7cdcdc34799d68de8/docs/api.md#L585-L598) accepts inline still images. The optional **local** client or gateway converts video to time-labelled stills and PDFs to page-labelled text or images. The new `/v1/videos` endpoint is for video generation on other cores, not Qwen4 video input. Text-only clients and native `image_url` requests to port 8888 do not need the decoder packages.
 
 On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. With Flare running:
 
@@ -199,12 +202,13 @@ Each additional vision buffer costs about 80 MiB. These cores have separate `cor
 
 ### Choosing a profile on DGX Spark
 
-- **Long prompts:** `dflash2` led at all six input lengths. At 219,980 tokens, it processed 103.3% more input tokens per second than TensorFold. The first token arrived in 35.82 s, versus 39.56 s in the previous Hyperflare full run and 72.34 s on TensorFold.
-- **Single-client generation:** `dflash2-mxfp8` led on both code and chat. It generated code 24.1% faster and chat 8.2% faster than TensorFold, though its code rate was 2.5% below its previous full run.
+- **Structured output:** The largest 0.7.5 gain was [strict JSON on MXFP8](#strict-json-and-tool-calls). Median request time fell from 1.51 s to 0.57 s. Ordinary code and chat results varied by seed.
+- **Long prompts:** `dflash2` led at four of six input lengths. At 219,980 tokens, the first token arrived in 36.05 s, versus 35.82 s in the previous Hyperflare run and 72.34 s on TensorFold.
+- **Single-client generation:** `dflash2-mxfp8` led on both code and chat in the five-request test. It generated code 16.8% faster and chat 12.4% faster than historical TensorFold. Use `mtp` for lower memory use.
 
-The 2026-12-15–16 UTC rerun used [commit `529366a`](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/529366aa6ad6cb959b492bfcbf774060a2275596), one NVIDIA GB10 (driver 580.196.07), [Hyperflare `15547d84`](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37) and Qwen4-35B-A3B-Unbound-NVFP4. Vision was enabled, thinking disabled and the shared KV limit was 262,144 tokens unless noted. We reused the signed single-lane release cores and exported fresh eight-lane cores with one vision slot each.
+The December 16 run used [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/tree/395a4a2185b16318098862e7cdcdc34799d68de8) and [recipe `8b3f1bcc`](https://github.com/local-inference-lab/hyperflare-recipes/tree/8b3f1bccb15081df973e6d62da1f382de5937c57) with both Qwen4 patches. All six signed cores were freshly exported on one GB10 (driver 580.196.07) with the same Unbound checkpoint, 4,096-token prefill chunks and vision enabled. Thinking was off; shared KV was 262,144 tokens unless noted. For matched benchmarks only, we added `--no-scheduler-cost-cache` to prevent 0.7.5 from restoring graph timings across launches. This does not disable prompt caching.
 
-**Comparison baselines:** The previous full run used [commit `47fd0e2`](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/47fd0e2fdc834906478b990f1d851af6bee1cdc7), before the prefill upgrade. The previous release measurements are [earlier tests of the current recipe](BENCHMARKS.md#recipe-upgrade-results). **TensorFold v1.4.2 (build `74b1eb92f852`) was not rerun.**
+**Previous** means the full [Qwen4 run at `529366a`](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/529366aa6ad6cb959b492bfcbf774060a2275596) using [Hyperflare `15547d84`](https://github.com/NVIDIA/hyperflare-inference/tree/15547d84c9c1b04e965df2614c223a0ed7325a37) and [recipe `5a1ca6be`](https://github.com/local-inference-lab/hyperflare-recipes/tree/5a1ca6bee48c90defa069d3fa1f6174e891640fc). The comparison measures the runtime and export together. **TensorFold v1.4.2 (build `74b1eb92f852`) was not rerun.**
 
 ### Generation speed
 
@@ -212,14 +216,25 @@ Output tokens/s on **one active lane**. Decode is the median server rate over fi
 
 | Workload | TensorFold MTP (historical) | `mtp` | `dflash2` | `dflash2-mxfp8` |
 |---|---:|---:|---:|---:|
-| Code decode | 85.99 | 78.88 (−5.34%) | 88.74 (−8.19%) | 106.69 (−2.50%) |
-| Chat decode | 63.35 | 65.73 (+8.56%) | 62.10 (−2.08%) | 68.53 (+0.96%) |
-| Code, two-client throughput | 86.31 | 81.79 (−3.52%) | 96.99 (+0.18%) | 103.33 (−6.33%) |
-| Prose, two-client throughput | 64.54 | 63.20 (+3.56%) | 68.22 (+9.08%) | 74.03 (+1.72%) |
+| Code decode | 85.99 | 79.35 (+0.59%) | 96.97 (+9.27%) | 100.47 (−5.83%) |
+| Chat decode | 63.35 | 61.05 (−7.12%) | 63.10 (+1.60%) | 71.17 (+3.86%) |
+| Code, two-client throughput | 86.31 | 77.02 (−5.83%) | 91.84 (−5.30%) | 108.61 (+5.11%) |
+| Prose, two-client throughput | 64.54 | 60.45 (−4.36%) | 62.81 (−7.93%) | 72.38 (−2.23%) |
 
 We matched prompt hashes, input token counts, workloads and requested seeds across 52 requests per profile. The scored decode trials used a 256-token cap, top-p 0.95, top-k 20 and temperatures of 0.7 for code and bursts or 1.0 for single-client chat.
 
-Decode rates varied even with matched settings. The five MXFP8 code trials ranged from 85.78 to 117.30 tokens/s. In a separate 16-seed comparison with the **previous release measurements**, median MXFP8 code throughput rose 1.5% and chat fell 2.0%. The paired 95% confidence intervals for the geometric mean speed changes both included zero.
+On a separate 16-seed repeat, the code changes reversed direction: DFlash2 fell 2.0% and MXFP8 rose 3.6%. Chat fell 2.9% and 0.5%, respectively. The paired 95% bootstrap intervals for the geometric mean speed changes all included zero. The five-request results alone do not establish a general decode speedup or slowdown.
+
+### Strict JSON and tool calls
+
+This new comparison ran both versions on the same GB10 with their respective single-lane MXFP8 cores. Each test used 16 matched, uncached inventory-extraction requests after warm-up, with thinking off, temperature 0.7, top-p 0.95, top-k 20 and a 320-token cap. Every answer had to reproduce ten fields with the right types and values. No generated tool call was executed.
+
+| Task | Previous decode, tok/s | 0.7.5 decode, tok/s | Previous request time | 0.7.5 request time | Exact, each version |
+|---|---:|---:|---:|---:|---:|
+| Strict JSON schema | 40.53 | 148.35 | 1.510 s | 0.567 s | 16/16 |
+| Strict function call | 39.70 | 56.89 | 3.803 s | 2.734 s | 16/16 |
+
+Medians include the full request for time and server-reported decode for throughput. JSON output lengths differed (57 vs 65.5 median tokens), so compare elapsed time as well as tokens/s. The maximum number of constrained steps in flight rose from one to two. These results apply to this constrained workload, not arbitrary coding tasks.
 
 ### Prompt processing and time to first token
 
@@ -227,16 +242,16 @@ Each cell shows **uncached input tokens/s / seconds to first token** on one lane
 
 | Input tokens | TensorFold MTP (historical) | `mtp` | `dflash2` | `dflash2-mxfp8` |
 |---:|---:|---:|---:|---:|
-| 6,322 | 3,726 / 1.70 | 5,637 / 1.13 | 6,337 / 1.00 | 6,140 / 1.04 |
-| 12,618 | 3,692 / 3.42 | 6,182 / 2.06 | 6,576 / 1.94 | 6,313 / 2.02 |
-| 25,182 | 3,626 / 6.95 | 6,254 / 4.05 | 6,633 / 3.84 | 6,433 / 3.95 |
-| 50,315 | 3,572 / 14.11 | 6,338 / 7.98 | 6,652 / 7.63 | 6,413 / 7.91 |
-| 117,876 | 3,377 / 34.95 | 6,118 / 19.41 | 6,472 / 18.35 | 6,195 / 19.16 |
-| 219,980 | 3,044 / 72.34 | 5,867 / 37.78 | 6,189 / 35.82 | 5,953 / 37.23 |
+| 6,322 | 3,726 / 1.70 | 5,979 / 1.07 | 5,771 / 1.10 | 5,762 / 1.11 |
+| 12,618 | 3,692 / 3.42 | 6,267 / 2.03 | 6,640 / 1.91 | 6,405 / 1.98 |
+| 25,182 | 3,626 / 6.95 | 6,331 / 4.01 | 6,779 / 3.75 | 6,461 / 3.92 |
+| 50,315 | 3,572 / 14.11 | 6,362 / 7.97 | 6,702 / 7.57 | 6,466 / 7.83 |
+| 117,876 | 3,377 / 34.95 | 6,191 / 19.16 | 5,867 / 20.22 | 6,205 / 19.14 |
+| 219,980 | 3,044 / 72.34 | 5,864 / 37.77 | 6,147 / 36.05 | 5,913 / 37.48 |
 
-Prefill improved across all 18 profile/length combinations versus the previous full run. At 219,980 tokens the gains were 18.4% for MTP, 10.6% for DFlash2 and 10.5% for MXFP8. The comparison used [bench.py](tools/bench.py) and [bench_streams.py](tools/bench_streams.py) with extra long prompts. The default `bench.py` command alone does not reproduce the full comparison.
+At 219,980 tokens all three profiles were within 0.7% of their previous prefill rates. DFlash2 lost 8.9% at 6,322 tokens and 9.3% at 117,876 tokens. The comparison used [bench.py](tools/bench.py) and [bench_streams.py](tools/bench_streams.py) with extra long prompts. The default `bench.py` command alone does not reproduce the full comparison.
 
-With `CONTEXT=1048576`, DFlash2 processed a **979,868-token** prompt containing text, a PDF and an image at 3,967 tokens/s. Time to first token was 248.29 s cold (previous release: 248.40 s) and 1.29 s on immediate replay. All eight distinct inputs and their eight replays returned all five requested facts. This tests [specific retrieval tasks](BENCHMARKS.md#long-single-requests), not general reasoning over a million tokens.
+With `CONTEXT=1048576`, DFlash2 processed a **979,868-token** prompt containing text, a PDF and an image at 3,973 tokens/s. Time to first token was 247.90 s cold (previously 248.29 s) and 1.24 s on immediate replay (previously 1.29 s). All eight distinct inputs and their eight replays returned all five requested facts. This tests [specific retrieval tasks](BENCHMARKS.md#long-single-requests), not general reasoning over a million tokens.
 
 ### Eight-lane throughput
 
@@ -244,14 +259,14 @@ With `CONTEXT=1048576`, DFlash2 processed a **979,868-token** prompt containing 
 
 | Clients | DFlash2 code | MXFP8 code | DFlash2 prose | MXFP8 prose | DFlash2 mixed | MXFP8 mixed |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 98.3 | 91.6 | 61.4 | 77.8 | — | — |
-| 2 | 149.3 | 157.8 | 110.0 | 130.5 | — | — |
-| 4 | 249.2 | 288.9 | 176.2 | 195.4 | 135.70 | 145.03 |
-| 8 | 382.0 | 399.6 | 288.5 | 309.1 | 195.65 | 212.93 |
+| 1 | 88.6 | 98.6 | 67.3 | 74.6 | — | — |
+| 2 | 154.6 | 154.1 | 115.9 | 116.4 | — | — |
+| 4 | 247.8 | 258.2 | 183.2 | 202.8 | 135.57 | 136.43 |
+| 8 | 390.8 | 379.7 | 289.9 | 312.7 | 199.20 | 223.66 |
 
-At eight clients, repeated-code throughput rose 6.9% on DFlash2 and 0.8% on MXFP8 versus the previous full run. Distinct mixed-prompt throughput fell 4.4% and 3.9%, respectively.
+At eight clients, repeated-code throughput rose 2.3% on DFlash2 but fell 5.0% on MXFP8. Distinct mixed-prompt throughput rose 1.8% and 5.0%, respectively. At four clients MXFP8 mixed throughput fell 5.9%.
 
-**Two-vision-slot MXFP8, compared with its own previous release measurements:** repeated code at eight clients fell from 411.0 to 381.1 tokens/s (−7.3%) and repeated prose at four clients fell from 206.4 to 183.2 (−11.2%). In a separate eight-client workload, distinct text rose from 198.59 to 203.96 tokens/s. These are repeat runs of the same configuration, not a controlled estimate of the cost of the second slot.
+**Two-vision-slot MXFP8:** at eight clients, repeated code rose from 381.1 to 391.7 tokens/s and repeated prose from 286.9 to 299.8. In a separate workload with eight distinct text prompts, throughput rose from 203.96 to 205.00 tokens/s. These comparisons use the same slot count on each version, not a controlled estimate of the effect of the second slot.
 
 To reproduce the repeated-prompt test, run this against a fresh eight-lane server for each profile:
 
@@ -261,41 +276,41 @@ python3 tools/bench_streams.py http://127.0.0.1:8888 --streams 1,2,4,8 --sizes 8
 
 ### Cold startup
 
-Read-ahead reduced median time to readiness by **42.6%**, from 39.49 to 22.66 seconds. Full weight verification took 30.75 seconds without read-ahead and 12.90 seconds with it. The four launches used the same signed DFlash2 core in off/on/on/off order, with 0% of the embedding table resident in the page cache before each launch.
+Read-ahead reduced median time to readiness by **44.8%**, from 39.46 to 21.76 seconds (previously 39.49 to 22.66). Full weight verification took 30.95 seconds without read-ahead and 12.10 seconds with it. The four launches used the same signed DFlash2 core in off/on/on/off order, with 0% of the embedding table resident in the page cache before each launch.
 
 ### Quality and retrieval checks
 
-Each eight-lane profile with one vision slot returned 16/16 short labels and 8/8 distinct labels from concurrent long prompts totaling 157,742 input tokens, without returning another request's label. In the separate [eight-document history test](BENCHMARKS.md#long-document-histories-and-shared-kv), single-lane DFlash2 with `CONTEXT=1048576` answered 24/24 correctly. Median time to first token on follow-ups was 130 ms.
+Each eight-lane profile with one vision slot returned 16/16 short labels and 8/8 distinct labels from concurrent long prompts totaling 157,742 input tokens, without returning another request's label. In the separate [eight-document history test](BENCHMARKS.md#long-document-histories-and-shared-kv), single-lane DFlash2 with `CONTEXT=1048576` answered 24/24 correctly. Median time to first token on follow-ups was 127 ms, previously 130 ms.
 
-| Cases passed out of 22 | Previous full run | Rerun |
+| Cases passed out of 22 | Previous | 0.7.5 |
 |---|---:|---:|
-| DFlash2, one lane | 16 | 15 |
-| MXFP8, one lane | 15 | 14 |
-| DFlash2, eight lanes | 14 | 15 |
-| MXFP8, eight lanes | 13 | 14 |
+| DFlash2, one lane | 15 | 13 |
+| MXFP8, one lane | 14 | 14 |
+| DFlash2, eight lanes | 15 | 14 |
+| MXFP8, eight lanes | 14 | 14 |
 
-The [local quality cases](tools/quality_cases.py) and [applied tasks](tools/applied_cases.py) totaled 58/88 in both runs. All four configurations missed both rainfall tasks, OCR, chart and route-diagram cases. Equal totals do not imply identical answers.
-
-**Vision smoke test: 4/5 passed.** The eight-lane, one-slot MXFP8 core called a blue square a rectangle. The error did not recur in 216 seeded follow-ups across three MXFP8 configurations, but most follow-ups reused cached image prefixes. They do not replace the failed check.
+The [local quality cases](tools/quality_cases.py) and [applied tasks](tools/applied_cases.py) fell from 58/88 to 55/88. All four configurations missed the 16K ledger, both rainfall tasks, OCR and the route diagram. The separate [public text subsets](BENCHMARKS.md#how-to-interpret-these-trials) totaled 91/108 in both runs. These small samples do not establish quality equivalence.
 
 ### Image, video and PDF results
 
-These comparisons use the **previous release measurements** with the same media inputs. The first three rows use [generated fixtures](tools/bench_media.py). Each single-lane profile answered 96 questions. The mixed workload used 504 requests, of which 360 had graded answers.
+The first three rows use [generated fixtures](tools/bench_media.py). Each single-lane profile answered 96 questions. The mixed workload used 504 requests, of which 360 had graded answers.
 
-| Workload | Previous release | Rerun |
+| Workload | Previous | 0.7.5 |
 |---|---:|---:|
-| Single-lane media, all three profiles | 287/288 | 288/288 |
+| Single-lane media, all three profiles | 288/288 | 288/288 |
 | Four-client video, two-slot MXFP8 | 96/96 | 96/96 |
-| Four-client PDF, two-slot MXFP8 | 32/32 | 31/32 |
-| Mixed traffic, two-slot MXFP8 | 358/360 | 360/360 |
-| Chart titles, DFlash2 | 86/131 | 88/131 |
+| Four-client PDF, two-slot MXFP8 | 31/32 | 32/32 |
+| Mixed traffic, two-slot MXFP8 | 360/360 | 359/360 |
+| Chart titles, DFlash2 | 88/131 | 85/131 |
 | Maximum bar labels, DFlash2 | 15/16 | 15/16 |
-| Video questions, DFlash2 | 183/258 | 179/258 |
-| Historical scan facts, DFlash2 | 135/404 | 138/404 |
+| Video questions, DFlash2 | 179/258 | 178/258 |
+| Historical scan facts, DFlash2 | 138/404 | 136/404 |
 
-With four clients, scene sampling processed 3.91 video requests/s versus 2.06 for uniform sampling. Automatic PDF handling processed 2.11 requests/s versus 0.71 for visual-only rendering. Both comparisons include local conversion. The missed PDF answer was a page code in visual-only mode. These synthetic PDFs included simple text, so the speed difference may not carry over to scans.
+With four clients, scene sampling processed 3.81 video requests/s versus 2.01 for uniform sampling. Automatic PDF handling processed 2.03 requests/s versus 0.71 for visual-only rendering. Both comparisons include local conversion. The mixed workload missed one PDF table answer. The synthetic PDFs included simple text, so the speed difference may not carry over to scans.
 
-The [public media checks](BENCHMARKS.md#public-media-checked-on-the-upgrade) use subsets of NVIDIA Synthetic Charts, CLEVRER and olmOCR-bench, not official benchmark scores. **Verify critical text against the original scans.** On the historical pages, automatic mode matched only 138 of 404 exact text and reading-order checks.
+**Separate checks:** The five matched vision smoke tests passed, up from four. Seeded MXFP8 shape checks fell from 216/216 to 213/216, mostly on reused image prefixes. A DFlash2 video-order check also failed during initial qualification. On 24 seeds with that clip, scene sampling passed 24/24 on both versions; uniform sampling fell from 24/24 to 17/24 with seven replies hitting the 96-token limit. A subsequent repeat passed all 24 uniform cases. These probes are not part of the generated-fixture totals.
+
+The [public media checks](BENCHMARKS.md#public-media-checked-on-the-upgrade) use subsets of NVIDIA Synthetic Charts, CLEVRER and olmOCR-bench, not official benchmark scores. **Verify critical text against the original scans.** Automatic mode matched only 136 of 404 exact text and reading-order checks.
 
 ## Configuration
 
@@ -337,9 +352,10 @@ The separate `recipe-cpu` CI job applies both patches to a disposable checkout o
 On the patched recipe checkout with the prepared environment and `pytest` available, run the device tests on an idle GB10. The 2,048-row reference case also checks unused FP8 value-cache positions. CPU checks alone do not exercise it.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 FLARE_RUN_CUDA_TESTS=1 work/hyperflare/.venv/bin/python -m pytest -q \
-  work/recipes/tests/components/test_sm121_fp8_sparse_attn_cuda.py \
-  work/recipes/tests/recipes/test_qwen38_gdn_recovery_cuda.py
+CUDA_VISIBLE_DEVICES=0 FLARE_RUN_CUDA_TESTS=1 work/v0.7.5/hyperflare/.venv/bin/python -m pytest -q \
+  work/v0.7.5/recipes/tests/components/test_sm121_fp8_sparse_attn_cuda.py \
+  work/v0.7.5/recipes/tests/recipes/test_qwen38_gdn_recovery_cuda.py \
+  work/v0.7.5/recipes/tests/components/test_grammar_delivery_wiring.py
 ```
 
 Before promoting a change to the exporter/server commit, recipe commit, lock or patch, keep the previous checkout, tools and both signed cores (including companions and public profiles) intact. Record the candidate and previous source pins, lock and patch digests, and GB10 driver/CUDA versions. Compare the package selections from the frozen lock in two fresh tool checkouts on the same platform before qualifying the candidate.
