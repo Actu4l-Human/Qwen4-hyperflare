@@ -71,10 +71,12 @@ Match `FLARE_PROFILE` and `PARALLEL` to an explicit core. To keep the previous s
 
 Flare's [native API](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2185b16318098862e7cdcdc34799d68de8/docs/api.md#L585-L598) accepts inline still images. The optional **local** client or gateway converts video to time-labelled stills and PDFs to page-labelled text or images. The new `/v1/videos` endpoint is for video generation on other cores, not Qwen4 video input. Text-only clients and native `image_url` requests to port 8888 do not need the decoder packages.
 
-On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. With Flare running:
+On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. The default installation provides `uv` under `exporter-packed`. If you prepared a different profile, use its `uv` path or your own `uv` executable.
+
+With Flare running:
 
 ```bash
-uv=work/spark-0.7.5/exporter/uv/uv  # or set uv to your own executable
+uv=work/spark-0.7.5/exporter-packed/uv/uv
 "$uv" venv --python 3.12 work/media
 "$uv" pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
 py=work/media/bin/python
