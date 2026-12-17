@@ -28,15 +28,15 @@ class SetupTest(unittest.TestCase):
         self.build.assert_not_called()
 
     @staticmethod
-    def provide_exporter(stage, lock_fd):
+    def provide_exporter(stage, lock_fd, component):
         binaries = stage / 'venv/bin'
         binaries.mkdir(parents=True)
         for name in ('hf', 'ignition'):
             (binaries / name).symlink_to('/bin/true')
 
     def test_build_failure_cannot_publish_an_incomplete_environment(self):
-        def build(stage, lock_fd):
-            self.provide_exporter(stage, lock_fd)
+        def build(stage, lock_fd, component):
+            self.provide_exporter(stage, lock_fd, component)
             if not complete:
                 raise RuntimeError('failed build')
 
@@ -53,8 +53,39 @@ class SetupTest(unittest.TestCase):
         self.assertTrue((self.root / 'exporter/venv/bin/hf').is_file())
         self.download.assert_not_called()
 
+    def test_alternative_drafter_exporter_never_replaces_or_reuses_stock(self):
+        self.build.side_effect = self.provide_exporter
+        setup.ensure(self.root, 'exporter', offline=False)
+        stock = (self.root / 'exporter').resolve()
+        with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
+            setup.ensure(self.root, 'exporter-drafters', offline=True)
+        setup.ensure(self.root, 'exporter-drafters', offline=False)
+        self.assertNotEqual((self.root / 'exporter-drafters').resolve(), stock)
+        self.assertEqual((self.root / 'exporter').resolve(), stock)
+        setup.ensure(self.root, 'exporter-drafters', offline=True)
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_kernel_tree_rejects_redirects_and_modified_payloads_before_activation(self):
+        import hashlib
+
+        source = self.root.parent / 'source'
+        source.mkdir()
+        payload = source / 'kernel.c'
+        payload.write_bytes(b'original')
+        expected = hashlib.sha256(b'kernel.c\0' + hashlib.sha256(b'original').digest()).hexdigest()
+        setup._verify_kernels(source, expected)
+        payload.write_bytes(b'modified')
+        with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
+            setup._verify_kernels(source, expected)
+        target = self.root.parent / 'outside'
+        target.write_bytes(b'original')
+        payload.unlink()
+        payload.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, 'symlink'):
+            setup._verify_kernels(source, expected)
+
     def test_retry_reclaims_only_its_interrupted_builds(self):
-        def interrupt(stage, lock_fd):
+        def interrupt(stage, lock_fd, component):
             (stage / 'partial').write_bytes(b'incomplete')
             os.kill(os.getpid(), sig)
 

@@ -1,0 +1,2049 @@
+diff --git a/hyperflare_recipes/fixtures/qsa.py b/hyperflare_recipes/fixtures/qsa.py
+index e3ccdc6..e9c42b0 100644
+--- a/hyperflare_recipes/fixtures/qsa.py
++++ b/hyperflare_recipes/fixtures/qsa.py
+@@ -45,7 +45,8 @@ class QSABenchmarkInputs:
+                 self.binding[name] = value
+             else:
+                 shape = ((pages, *value.shape[1:]) if name in
+-                         ("main_k_cache", "main_v_cache", "compressed_k_cache") else value.shape)
++                         ("main_k_cache", "main_v_cache", "main_k_scales", "main_v_scales",
++                          "compressed_k_cache") else value.shape)
+                 self.binding[name] = torch.empty_strided(shape, value.stride(),
+                                                        dtype=value.dtype, device=value.device)
+         self.dynamic = {name: torch.empty_strided(value.shape, value.stride(),
+@@ -58,8 +59,23 @@ class QSABenchmarkInputs:
+             for start in range(0, value.shape[0], chunk):
+                 stop = min(start + chunk, value.shape[0])
+                 part = value[start:stop]
+-                part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
+-                                       generator=generator).to(value.dtype))
++                if value.dtype == torch.uint8:
++                    part.copy_(torch.randint(0, 256, part.shape, dtype=torch.uint8,
++                                             device=device, generator=generator))
++                else:
++                    part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
++                                           generator=generator).to(value.dtype))
++        for name in ("main_k_scales", "main_v_scales"):
++            if name not in self.binding:
++                continue
++            value = self.binding[name]
++            chunk = 256
++            for start in range(0, value.shape[0], chunk):
++                stop = min(start + chunk, value.shape[0])
++                part = value[start:stop]
++                scales = (torch.rand(part.shape, dtype=torch.float32, device=device,
++                                     generator=generator) * 0.9 + 0.1).to(torch.float8_e4m3fn)
++                part.copy_(scales.view(torch.uint8) if value.dtype == torch.uint8 else scales)
+         for name in ("query", "index_query", "raw_index_key"):
+             self.dynamic[name].normal_(generator=generator)
+         bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active
+diff --git a/hyperflare_recipes/recipes/qwen38/attention.py b/hyperflare_recipes/recipes/qwen38/attention.py
+index 129cce5..190d873 100644
+--- a/hyperflare_recipes/recipes/qwen38/attention.py
++++ b/hyperflare_recipes/recipes/qwen38/attention.py
+@@ -7,7 +7,7 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping
+-from dataclasses import dataclass
++from dataclasses import dataclass, fields
+ from functools import cached_property, partial
+ 
+ import torch
+@@ -32,6 +32,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
+ from ignition.preparation.tuning import declare, register_finalizer
+ 
+ from .attention_overlap import ConcurrentAttention, FunctionalQSA
++from .geometry import KV_FORMATS, nvfp4_page_scale_shapes, qsa_cache_format_kwargs, uses_nvfp4_kv
+ from .qsa_sharded import (
+     COMPRESS_RATIO,
+     DEFAULT_SCORE_WORKSPACE_BYTES,
+@@ -180,23 +181,61 @@ class QSAState:
+     raw_rope_positions: torch.Tensor
+     raw_interval_start_positions: torch.Tensor
+ 
++    @property
++    def kv_format(self) -> str:
++        return "fp8"
++
++    def _page_pools(self) -> tuple[tuple[str, torch.Tensor, str], ...]:
++        """Page-indexed cache pools as (field, tensor, storage label) in field order."""
++        return (("main_k_cache", self.main_k_cache, "key"),
++                ("main_v_cache", self.main_v_cache, "value"),
++                ("compressed_k_cache", self.compressed_k_cache, "selector"))
++
++    @property
++    def page_field_names(self) -> tuple[str, ...]:
++        return tuple(name for name, _, _ in self._page_pools())
++
++    @property
++    def page_bytes(self) -> int:
++        return sum(getattr(self, name)[0].nbytes for name in self.page_field_names)
++
++    def qsa_binding_tensors(self) -> dict[str, torch.Tensor]:
++        return {field.name: getattr(self, field.name) for field in fields(self)}
++
+     @classmethod
+     def allocate(cls, *, pages: int, slots: int, device: torch.device,
+-                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2) -> QSAState:
++                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2,
++                 kv_format: str = "fp8") -> QSAState:
+         if pages <= 0 or slots <= 0:
+             raise ValueError("QSA page and state capacities must be positive")
+-        geometry = qsa.cache_requirements(main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
+-                                         max_speculative_tokens=draft_tokens, kv_dtype=torch.float8_e4m3fn)
++        if kv_format not in KV_FORMATS:
++            raise ValueError(f"unsupported QSA KV cache format: {kv_format!r}")
++        geometry = qsa.cache_requirements(
++            main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
++            max_speculative_tokens=draft_tokens,
++            **qsa_cache_format_kwargs(kv_format),
++        )
+         def zeros(shape, dtype=torch.bfloat16):
+             return torch.zeros(shape, device=device, dtype=dtype)
+         def invalid(shape):
+             return torch.full(shape, -1, device=device, dtype=torch.int64)
+-        return cls(zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
+-                   zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
+-                   zeros((pages, *geometry.compressed_page_shape)),
+-                   zeros((slots, *geometry.raw_k_ring_shape)),
+-                   invalid((slots, *geometry.raw_logical_positions_shape)),
+-                   invalid((slots, *geometry.raw_rope_positions_shape)), invalid((slots,)))
++        base = (
++            zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
++            zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
++            zeros((pages, *geometry.compressed_page_shape)),
++            zeros((slots, *geometry.raw_k_ring_shape)),
++            invalid((slots, *geometry.raw_logical_positions_shape)),
++            invalid((slots, *geometry.raw_rope_positions_shape)),
++            invalid((slots,)),
++        )
++        if uses_nvfp4_kv(kv_format):
++            k_scale_page, v_scale_page, scale_dtype = nvfp4_page_scale_shapes(geometry)
++            return NVFP4QSAState(
++                *base,
++                main_k_scales=zeros((pages, *k_scale_page), scale_dtype),
++                main_v_scales=zeros((pages, *v_scale_page), scale_dtype),
++            )
++        return cls(*base)
+ 
+     def resize_pages_for_preparation(self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> QSAState:
+         """Allocate final page pools while retaining fixed raw selector slots.
+@@ -205,6 +244,14 @@ class QSAState:
+         native execution. Rebind each prepared attention operator and recapture
+         its graphs before use. Page contents are empty after this operation.
+         """
++        pools = self._resize_page_pools(pages, metadata_mode=metadata_mode, storage=storage,
++                                        prefix=prefix, backed_pages=backed_pages)
++        return type(self)(pools["main_k_cache"], pools["main_v_cache"], pools["compressed_k_cache"],
++                          self.raw_k_ring, self.raw_logical_positions, self.raw_rope_positions,
++                          self.raw_interval_start_positions)
++
++    def _resize_page_pools(self, pages, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> dict[str, torch.Tensor]:
++        """Allocate replacement page pools for every page-indexed field of this state."""
+         if type(pages) is not int or pages <= 0:
+             raise ValueError("QSA page capacity must be positive")
+         def pages_like(value, name, **options):
+@@ -217,9 +264,38 @@ class QSAState:
+                 return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
+                     group="KV_PAGES", maximum=pages, units=backed_pages, **options)
+             return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
+-        return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
+-            pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
+-            self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
++        return {
++            name: pages_like(value, label, **({"pin_in_device": True} if label == "selector" else {}))
++            for name, value, label in self._page_pools()
++        }
++
++
++@dataclass(frozen=True)
++class NVFP4QSAState(QSAState):
++    """QSAState carrying paired block-16 E4M3 K/V scale pages for NVFP4 KV caches."""
++
++    main_k_scales: torch.Tensor
++    main_v_scales: torch.Tensor
++
++    @property
++    def kv_format(self) -> str:
++        return "nvfp4_4o6kv"
++
++    def _page_pools(self) -> tuple[tuple[str, torch.Tensor, str], ...]:
++        return (("main_k_cache", self.main_k_cache, "key"),
++                ("main_v_cache", self.main_v_cache, "value"),
++                ("main_k_scales", self.main_k_scales, "key-scales"),
++                ("main_v_scales", self.main_v_scales, "value-scales"),
++                ("compressed_k_cache", self.compressed_k_cache, "selector"))
++
++    def resize_pages_for_preparation(self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> QSAState:
++        """Allocate final page pools, replacing the packed scale pages alongside data pages."""
++        pools = self._resize_page_pools(pages, metadata_mode=metadata_mode, storage=storage,
++                                        prefix=prefix, backed_pages=backed_pages)
++        return type(self)(pools["main_k_cache"], pools["main_v_cache"], pools["compressed_k_cache"],
++                          self.raw_k_ring, self.raw_logical_positions, self.raw_rope_positions,
++                          self.raw_interval_start_positions,
++                          pools["main_k_scales"], pools["main_v_scales"])
+ 
+ 
+ @dataclass(frozen=True)
+@@ -413,6 +489,10 @@ class PreparedAttention:
+         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
+         self.cache_only = cache_only
+         self.module, self.scratch, self.state = module, scratch, state
++        self.kv_format = getattr(state, "kv_format", "fp8")
++        self.nvfp4_kv = uses_nvfp4_kv(self.kv_format)
++        if self.nvfp4_kv and ("k_scale" in weights or "v_scale" in weights):
++            raise ValueError("NVFP4 KV cache does not accept calibrated FP8 k_scale/v_scale tensors")
+         self.metadata, self.rotary = metadata, rotary
+         self.tokens = source.shape[0]
+         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
+@@ -455,6 +535,7 @@ class PreparedAttention:
+             else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
+         )
+         caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
++                        **({"kv_format": self.kv_format} if self.nvfp4_kv else {}),
+                         max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
+                         max_seq_len=context, num_main_cache_pages=cache_pages,
+                         num_compressed_cache_pages=cache_pages,
+@@ -537,6 +618,7 @@ class PreparedAttention:
+         )
+         use_sm121_fp8_sparse = (
+             not cache_only
++            and not self.nvfp4_kv
+             and not use_sharded
+             and state.main_k_cache.dtype == torch.float8_e4m3fn
+             and state.main_v_cache.dtype == torch.float8_e4m3fn
+@@ -559,7 +641,11 @@ class PreparedAttention:
+                 encoded=o_proj_encoding,
+             )
+         self.binding_kwargs = {
+-            **{field: getattr(state, field) for field in state.__dataclass_fields__},
++            **(
++                state.qsa_binding_tensors()
++                if hasattr(state, "qsa_binding_tensors")
++                else {field: getattr(state, field) for field in state.__dataclass_fields__}
++            ),
+             **{field: getattr(metadata, field) for field in
+                ("main_block_table", "compressed_block_table", "raw_state_slot_ids")},
+             "index_q_norm_weight": persistent_copy(module.indexer.q_layernorm.weight.detach().float()),
+@@ -570,10 +656,11 @@ class PreparedAttention:
+                     "rope_positions": metadata.rope_positions, "index_query": self.index_query,
+                     "raw_index_key": self.index_key}
+         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
+-        k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+-        v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+-        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
+-            k_descale=k_descale, v_descale=v_descale)
++        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions)
++        if not self.nvfp4_kv:
++            k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
++            v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
++            self.binding_kwargs.update(k_descale=k_descale, v_descale=v_descale)
+         self.workspace = workspace
+ 
+         def prepare(materialized):
+@@ -593,17 +680,22 @@ class PreparedAttention:
+         register_finalizer(session, refresh, workspace=workspace)
+         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
+             num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
+-            kv_dtype=state.main_k_cache.dtype))
++            kv_dtype=self.kv_format if self.nvfp4_kv else state.main_k_cache.dtype))
+         value_output = (
+             qkv_output[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+             if self._kv_only_proj
+             else scratch.projected_v.view(self.tokens, self.kv_heads, 256)
+         )
+-        self.write_kwargs = {"key": scratch.key, "value": value_output,
+-                             "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
+-                             "slot_mapping": metadata.slot_mapping,
+-                             "k_scale": self.binding_kwargs["k_descale"],
+-                             "v_scale": self.binding_kwargs["v_descale"]}
++        self.write_kwargs = {
++            "key": scratch.key, "value": value_output,
++            "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
++            "slot_mapping": metadata.slot_mapping,
++            **(
++                {"k_scales": state.main_k_scales, "v_scales": state.main_v_scales}
++                if self.nvfp4_kv
++                else {"k_scale": self.binding_kwargs["k_descale"], "v_scale": self.binding_kwargs["v_descale"]}
++            ),
++        }
+         declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
+             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
+         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
+@@ -618,7 +710,7 @@ class PreparedAttention:
+         self.sparse = None
+         self._qsa_groups_only = False
+         self._qsa_topk_offset_bytes = 0
+-        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
++        if (not cache_only and not self.nvfp4_kv and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
+                 and sm103.is_sm103(source.device)
+                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
+             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
+@@ -699,12 +791,14 @@ class PreparedAttention:
+ 
+     def rebind_pages_for_preparation(self, state: QSAState) -> None:
+         """Replace only cache page pools before final CUDA graph capture."""
++        if state.kv_format != self.kv_format:
++            raise ValueError("page rebinding must preserve the prepared KV cache format")
+         if state.main_k_cache.shape[0] > self.cache_page_capacity:
+             raise ValueError("replacement cache exceeds prepared QSA page capacity")
+         for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
+             if getattr(state, name).data_ptr() != getattr(self.state, name).data_ptr():
+                 raise ValueError("page rebinding must preserve raw selector state storage")
+-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
++        for name in state.page_field_names:
+             before, after = getattr(self.state, name), getattr(state, name)
+             if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
+                     or before.dtype != after.dtype or before.device != after.device):
+@@ -719,7 +813,10 @@ class PreparedAttention:
+         self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
+         if self.sharded is not None:
+             self.sharded.rebind_pages_for_preparation(state)
+-        self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)
++        self.write_kwargs.update(
++            k_cache=state.main_k_cache, v_cache=state.main_v_cache,
++            **({"k_scales": state.main_k_scales, "v_scales": state.main_v_scales} if self.nvfp4_kv else {}),
++        )
+         self.state = state
+ 
+     def functional(self, *, session):
+@@ -777,6 +874,8 @@ class PreparedAttention:
+     def _can_fuse_mrope_kv_write(
+         self, projected: torch.Tensor, metadata, *, need_q_norm: bool = True
+     ) -> bool:
++        if self.nvfp4_kv:
++            return False
+         k_cache = self.state.main_k_cache
+         v_cache = self.state.main_v_cache
+         slots = metadata.slot_mapping
+@@ -854,11 +953,25 @@ class PreparedAttention:
+                 zero_centered=self._qk_norm_zero_centered,
+             )
+         query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
+-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
+-            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
++        self._run_kv_write_runtime(key, value, metadata.slot_mapping)
+         return query
+ 
++    def _run_kv_write_runtime(self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor) -> None:
++        if self.nvfp4_kv:
++            paged_kv_write.run(
++                self.writer, key=key, value=value,
++                k_cache=self.state.main_k_cache, v_cache=self.state.main_v_cache,
++                slot_mapping=slot_mapping,
++                k_scales=self.state.main_k_scales, v_scales=self.state.main_v_scales,
++            )
++            return
++        paged_kv_write.run(
++            self.writer, key=key, value=value,
++            k_cache=self.state.main_k_cache, v_cache=self.state.main_v_cache,
++            slot_mapping=slot_mapping,
++            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"),
++        )
++
+     def _prepare_kv_only_and_write_kv_runtime(self, projected_kv: torch.Tensor, metadata) -> None:
+         if self._can_fuse_mrope_kv_write(projected_kv, metadata, need_q_norm=False):
+             k_head_norm_mrope_kv_write(
+@@ -889,9 +1002,7 @@ class PreparedAttention:
+             zero_centered=self._qk_norm_zero_centered,
+         )
+         value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
+-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
+-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
+-            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
++        self._run_kv_write_runtime(key, value, metadata.slot_mapping)
+ 
+     def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
+         proj = self.projections[key]
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index e599ea8..f477273 100644
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -73,7 +73,14 @@ from .checkpoint_schema import (
+     MODEL_ID,
+     REVISION,
+ )
+-from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
++from .geometry import (
++    KV_FORMATS,
++    QWEN38_GEOMETRY,
++    QWEN4_35B_GEOMETRY,
++    QwenGeometry,
++    nvfp4_kv_page_layer_savings,
++    uses_nvfp4_kv,
++)
+ from .qsa_sharded import (
+     DECODE_GATHER_COLUMNS,
+     DECODE_MAX_ROWS,
+@@ -85,7 +92,14 @@ from ignition.preparation.scratch import ScratchArena
+ from ignition.progress import phase
+ 
+ from .draft_config import draft_spec
+-from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE, tether_nvfp4_head
++from .recipe import (
++    QWEN4_35B_RECIPE,
++    Qwen38Parameters,
++    RECIPE,
++    check_nvfp4_kv_support,
++    has_calibrated_kv_scales,
++    tether_nvfp4_head,
++)
+ from .attention import QSAState, RotaryTables
+ from .decoder import (
+     _PIPELINED_PREFILL_MIN_TOKENS,
+@@ -167,6 +181,10 @@ class PreparationConfig(BasePreparationConfig):
+     def target_head_quantization(self) -> str | None:
+         return self.parameters.target_head_quantization
+ 
++    @property
++    def kv_cache_format(self) -> str:
++        return self.parameters.kv_cache_format
++
+     @property
+     def stream_overlap(self) -> bool:
+         return self.parameters.stream_overlap.enabled
+@@ -217,6 +235,8 @@ class PreparationConfig(BasePreparationConfig):
+             raise ValueError("--mtp-expert-quantization requires MTP speculation")
+         if self.target_head_quantization not in (None, "mxfp8"):
+             raise ValueError("target head quantization must be mxfp8")
++        if self.kv_cache_format not in KV_FORMATS:
++            raise ValueError(f"unsupported Qwen3.8 KV cache format: {self.kv_cache_format!r}")
+         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
+                 not self.mtp or self.speculative_method not in ("dflash2", "tether")):
+             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2 or Tether")
+@@ -233,6 +253,8 @@ class PreparationConfig(BasePreparationConfig):
+                 raise ValueError("DFlash2 requires separate prefill and verification graphs")
+ 
+         if self.mtp and self.speculative_method == "tether":
++            if uses_nvfp4_kv(self.kv_cache_format):
++                raise ValueError("Tether requires FP8 target KV; --kv-cache-format nvfp4_4o6kv is not supported")
+             if self.geometry != QWEN4_35B_GEOMETRY or self.draft_snapshot is None:
+                 raise ValueError("Tether requires Qwen4 and a local draft checkpoint")
+             if self.mixed_prefill:
+@@ -297,13 +319,17 @@ class PreparationConfig(BasePreparationConfig):
+             raise TypeError("mixed_prefill must be a boolean")
+         world_size = 1 if self.devices is None else len(self.devices)
+         active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
+-        minimum_snapshot = (active_recipe.speculative_methods[self.speculative_method].ranks[world_size].state_row_bytes
+-            if self.mtp and self.speculative_method in ("dflash2", "tether") else
+-            HybridStateLayout.build(
++        if self.mtp and self.speculative_method in ("dflash2", "tether"):
++            minimum_snapshot = active_recipe.speculative_methods[self.speculative_method].ranks[world_size].state_row_bytes
++            if uses_nvfp4_kv(self.kv_cache_format):
++                minimum_snapshot -= len(self.geometry.qsa_layers) * nvfp4_kv_page_layer_savings(self.geometry, world_size)
++        else:
++            minimum_snapshot = HybridStateLayout.build(
+                 speculative_tokens=7 if self.mtp else 0,
+                 world_size=world_size,
+                 geometry=self.geometry,
+-            ).row_bytes)
++                kv_cache_format=self.kv_cache_format,
++            ).row_bytes
+         if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
+             raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
+         widths = self.speculative_widths
+@@ -396,9 +422,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
+     sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in sorted(components.glob("*.py"))})
+     geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
++    kv_dtype = "float8_e4m3fn" if (config is None or config.kv_cache_format == "fp8") else config.kv_cache_format
+     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
+              "headers": manifest.headers_sha256,
+-             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
++             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
+     if steering_sha256 is not None:
+         value["steering_sidecar_sha256"] = steering_sha256
+     if config is not None:
+@@ -763,6 +790,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
+         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
+     g = manifest.geometry
++    if uses_nvfp4_kv(config.kv_cache_format):
++        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
++            raise ValueError(f"--kv-cache-format {config.kv_cache_format} requires SM120 or SM121 GPUs")
++        if has_calibrated_kv_scales(manifest.tensors):
++            raise ValueError(
++                f"--kv-cache-format {config.kv_cache_format} cannot be used with checkpoints carrying "
++                "calibrated FP8 k_scale/v_scale tensors"
++            )
++        check_nvfp4_kv_support(kv_heads=max(1, g.num_key_value_heads // shard.world_size),
++                               max_speculative_tokens=7 if config.mtp else 0, device=device)
+     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+     from ignition.preparation import core_snapshot
+ 
+@@ -976,7 +1013,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+                       if config.expert_scale_compression is not None else {}),
+                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
+                    **({} if config.target_head_quantization is None else {
+-                       "target_head_quantization": config.target_head_quantization})},
++                       "target_head_quantization": config.target_head_quantization}),
++                   **({} if config.kv_cache_format == "fp8" else {
++                       "kv_cache_format": config.kv_cache_format})},
+         forward_namespace=tiered.identity_fields(),
+         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+     session.__enter__()
+@@ -987,7 +1026,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+             speculative_tokens = 7 if config.mtp else 0
+             layout = HybridStateLayout.build(
+                 speculative_tokens=speculative_tokens, world_size=shard.world_size,
+-                draft_config=draft_config, geometry=g,
++                draft_config=draft_config, geometry=g, kv_cache_format=config.kv_cache_format,
+             )
+             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
+             slots = config.request_capacity
+@@ -998,7 +1037,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
+                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
+                 maximum_rows=state_maximum,
+-                draft_config=draft_config, geometry=g)
++                draft_config=draft_config, geometry=g, kv_cache_format=config.kv_cache_format)
+             register_benchmark_state(
+                 session, next(iter(state.gdn.values())).recurrent,
+                 storage=state.backing, restore=state.reset_for_preparation,
+@@ -1020,10 +1059,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+             text_config = weights.tree.config.text_config
+             _validate_rotary_context(text_config, config.context, device, geometry=g)
+             rotary = RotaryTables.allocate(text_config, config.context, device)
+-            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
++            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size), kv_format=config.kv_cache_format)
+                      for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}
+-            page_bytes = sum(sum(getattr(value, name).nbytes for name in
+-                ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
++            page_bytes = sum(value.page_bytes for value in cache.values())
+             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
+             admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
+             transfer = StateTransferMetadata.allocate(slots, device)
+@@ -1385,6 +1423,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+             "force_moe_decode_a16": config.force_moe_decode_a16,
+             "expert_scale_compression": config.expert_scale_compression,
+             "target_head_quantization": config.target_head_quantization}
++        if uses_nvfp4_kv(config.kv_cache_format):
++            memory["kv_cache_format"] = config.kv_cache_format
+         if scoring is not None:
+             memory.update(scoring.memory_report())
+         if speculation is not None:
+@@ -1402,7 +1442,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
+             tokens_per_record=4 if name == "compressed_k_cache" else 1)
+             for layer, value in (final_cache or cache).items()
+-            for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
++            for name in value.page_field_names]
+         buffers["request_pending_token"] = requests.pending_token
+         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
+         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
+diff --git a/hyperflare_recipes/recipes/qwen38/contract.py b/hyperflare_recipes/recipes/qwen38/contract.py
+index da00a6c..2f4f211 100644
+--- a/hyperflare_recipes/recipes/qwen38/contract.py
++++ b/hyperflare_recipes/recipes/qwen38/contract.py
+@@ -36,6 +36,8 @@ def checkpoint_encoding(name, dtype, shape):
+     """Lossless KV codec encoding for one contiguous Qwen3.8 checkpoint field."""
+     if name.endswith((".main_k_cache", ".main_v_cache")) and str(dtype) == "torch.float8_e4m3fn" and tuple(shape) == (64, 2, 256):
+         return c.CodecEncoding.FP8_PAGE_512
++    if name.endswith((".main_k_scales", ".main_v_scales")):
++        return c.CodecEncoding.BYTES
+     return c.default_field_encoding(name, dtype, shape)
+ 
+ 
+diff --git a/hyperflare_recipes/recipes/qwen38/export.py b/hyperflare_recipes/recipes/qwen38/export.py
+index 7f07320..d85a6e8 100644
+--- a/hyperflare_recipes/recipes/qwen38/export.py
++++ b/hyperflare_recipes/recipes/qwen38/export.py
+@@ -10,5 +10,5 @@ from ignition.preparation.disposable import storage_ranges
+ def disposable_ranges(*, cache):
+     values = []
+     for state in cache.values():
+-        values.extend((state.main_k_cache, state.main_v_cache, state.compressed_k_cache, state.raw_k_ring))
++        values.extend(getattr(state, name) for name in (*state.page_field_names, "raw_k_ring"))
+     return storage_ranges(values)
+diff --git a/hyperflare_recipes/recipes/qwen38/geometry.py b/hyperflare_recipes/recipes/qwen38/geometry.py
+index 51d5363..52cf40b 100644
+--- a/hyperflare_recipes/recipes/qwen38/geometry.py
++++ b/hyperflare_recipes/recipes/qwen38/geometry.py
+@@ -7,6 +7,44 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    import torch
++
++KV_FORMATS: tuple[str, ...] = ("fp8", "nvfp4_4o6kv")
++
++
++def uses_nvfp4_kv(kv_cache_format: str) -> bool:
++    """Whether a recipe KV cache format stores packed NVFP4 page planes plus paired scales."""
++    return kv_cache_format == "nvfp4_4o6kv"
++
++
++def qsa_cache_format_kwargs(kv_cache_format: str) -> dict:
++    """b12x `qsa.cache_requirements` format keyword arguments for a recipe KV cache format."""
++    if uses_nvfp4_kv(kv_cache_format):
++        return {"kv_format": kv_cache_format}
++    if kv_cache_format == "fp8":
++        import torch  # Declarations stay importable without model dependencies.
++
++        return {"kv_dtype": torch.float8_e4m3fn}
++    raise ValueError(f"unsupported Qwen3.8 KV cache format: {kv_cache_format!r}")
++
++
++def nvfp4_page_scale_shapes(requirements) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype]:
++    """Block-16 key/value scale page shapes and dtype, failing closed when b12x omits them."""
++    missing = [name for name in ("main_k_scale_page_shape", "main_v_scale_page_shape", "main_scale_dtype")
++               if getattr(requirements, name, None) is None]
++    if missing:
++        raise ValueError("b12x QSA geometry lacks NVFP4 (4o6kv) page scale fields: " + ", ".join(missing))
++    return (tuple(requirements.main_k_scale_page_shape), tuple(requirements.main_v_scale_page_shape),
++            requirements.main_scale_dtype)
++
++
++def nvfp4_kv_page_layer_savings(geometry: QwenGeometry, world_size: int) -> int:
++    """Exact per-QSA-layer page-byte savings from FP8 to block-16 NVFP4 (4o6kv)."""
++    kv_heads = max(1, geometry.num_key_value_heads // world_size)
++    return 64 * kv_heads * 2 * (geometry.head_dim - geometry.head_dim // 2 - geometry.head_dim // 16)
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/hyperflare_recipes/recipes/qwen38/qsa_sharded.py b/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
+index 923b429..16eff9f 100644
+--- a/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
++++ b/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
+@@ -498,6 +498,7 @@ class PreparedShardedQSA:
+         self.device = attention.scratch.query.device
+         self.plan = attention.plan
+         self.selection_only = attention.sparse is not None
++        self.nvfp4_kv = attention.nvfp4_kv
+         # RoCE collectives must all be captured on one stream, so group-split QSA
+         # runs serially on the main stream when gathering over RoCE.
+         self.overlap = (
+@@ -541,6 +542,7 @@ class PreparedShardedQSA:
+             device=self.device,
+             max_batch=self.batch,
+             kv_dtype=attention.state.main_k_cache.dtype,
++            **({"kv_format": attention.kv_format} if self.nvfp4_kv else {}),
+             max_raw_state_slots=attention.state.raw_k_ring.shape[0],
+             max_q_rows=self.local_rows,
+             max_seq_len=self.select_context,
+@@ -576,7 +578,7 @@ class PreparedShardedQSA:
+             ex_main_table = ex_table
+ 
+         select_binding_kwargs = {
+-            **{field: getattr(attention.state, field) for field in attention.state.__dataclass_fields__},
++            **attention.state.qsa_binding_tensors(),
+             "main_block_table": ex_main_table,
+             "compressed_block_table": ex_table,
+             "raw_state_slot_ids": self.inactive_raw_slots,
+@@ -604,8 +606,14 @@ class PreparedShardedQSA:
+         select_binding_kwargs.update(
+             output=attention.scratch.attended[:self.local_rows],
+             selected_positions=attention.scratch.selected_positions[:self.local_rows],
+-            k_descale=attention.binding_kwargs["k_descale"],
+-            v_descale=attention.binding_kwargs["v_descale"],
++            **(
++                {}
++                if self.nvfp4_kv
++                else {
++                    "k_descale": attention.binding_kwargs["k_descale"],
++                    "v_descale": attention.binding_kwargs["v_descale"],
++                }
++            ),
+         )
+         self.select_binding_kwargs = select_binding_kwargs
+         self._select_dynamic_ex = {
+@@ -653,10 +661,28 @@ class PreparedShardedQSA:
+         self.handle = next(_SHARDED_HANDLES)
+         _SHARDED_CONTEXTS[self.handle] = self
+ 
++    def _common_constants(self, bindings):
++        k_scale_name, v_scale_name = (
++            ("main_k_scales", "main_v_scales") if self.nvfp4_kv else ("k_descale", "v_descale")
++        )
++        return [
++            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
++            bindings["raw_k_ring"], bindings["raw_logical_positions"],
++            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
++            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
++            bindings["rope_cos"], bindings["rope_sin"],
++            bindings[k_scale_name], bindings[v_scale_name],
++        ]
++
++    def _kv_scale_kwargs(self, scale_k, scale_v):
++        if self.nvfp4_kv:
++            return {"main_k_scales": scale_k, "main_v_scales": scale_v}
++        return {"k_descale": scale_k, "v_descale": scale_v}
++
+     def rebind_pages_for_preparation(self, state) -> None:
+         if self.select_binding_kwargs is None:
+             return
+-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
++        for name in state.page_field_names:
+             self.select_binding_kwargs[name] = getattr(state, name)
+         self.select_binding = qsa.bind(
+             self.select_plan, scratch=self.select_workspace, **self.select_binding_kwargs
+@@ -685,7 +711,7 @@ class PreparedShardedQSA:
+     def run_select(self, reads, send, workspace):
+         (
+             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
+-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
++            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
+             main_table, comp_table, out_buf, sel_buf,
+             index_query, request_ids, query_positions, rope_positions, sequence_lengths,
+         ) = reads
+@@ -708,8 +734,7 @@ class PreparedShardedQSA:
+             rope_sin=rope_sin,
+             output=out_buf[:self.local_rows],
+             selected_positions=sel_buf[:self.local_rows],
+-            k_descale=k_descale,
+-            v_descale=v_descale,
++            **self._kv_scale_kwargs(scale_k, scale_v),
+         )
+         # b12x.attention.qsa exposes no public dcp_size=1 selection-only entry, so
+         # validate the active selection operand ABI and scratch bounds before launching only the
+@@ -869,7 +894,7 @@ class PreparedShardedQSA:
+     def run_attend(self, reads, output, workspace):
+         (
+             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
+-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
++            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
+             main_table, comp_table, raw_slots, selected_positions,
+             query, request_ids, query_positions,
+         ) = reads
+@@ -892,8 +917,7 @@ class PreparedShardedQSA:
+             rope_sin=rope_sin,
+             output=output,
+             selected_positions=selected_positions,
+-            k_descale=k_descale,
+-            v_descale=v_descale,
++            **self._kv_scale_kwargs(scale_k, scale_v),
+         )
+         _run_attention(binding, query=query, request_ids=request_ids, query_positions=query_positions)
+ 
+@@ -912,7 +936,7 @@ class PreparedShardedQSA:
+         auxiliary.wait_stream(main)
+         (
+             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
+-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
++            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
+             comp_table, out_buf, request_ids, query_positions,
+             rope_positions, sequence_lengths,
+         ) = select_reads
+@@ -932,7 +956,7 @@ class PreparedShardedQSA:
+         )
+         common_constants = [
+             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
+-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
++            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
+         ]
+         with torch.cuda.stream(auxiliary):
+             if proj_plans:
+@@ -1037,14 +1061,7 @@ class PreparedShardedQSA:
+             ]
+         )
+         cache_writes = [bindings[name] for name in _CACHE_MUTABLE_FIELDS]
+-        common_constants = [
+-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
+-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
+-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
+-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
+-            bindings["rope_cos"], bindings["rope_sin"],
+-            bindings["k_descale"], bindings["v_descale"],
+-        ]
++        common_constants = self._common_constants(bindings)
+         select_reads = common_constants + [
+             metadata.compressed_block_table, attended,
+             metadata.request_ids, metadata.query_positions, metadata.rope_positions,
+@@ -1112,14 +1129,7 @@ class PreparedShardedQSA:
+         _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
+         del cache_workspace
+ 
+-        common_constants = [
+-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
+-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
+-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
+-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
+-            bindings["rope_cos"], bindings["rope_sin"],
+-            bindings["k_descale"], bindings["v_descale"],
+-        ]
++        common_constants = self._common_constants(bindings)
+         local_index_q = dynamic["index_query"].index_select(0, self.row_indices)
+         local_req = dynamic["request_ids"].index_select(0, self.row_indices)
+         local_pos = dynamic["query_positions"].index_select(0, self.row_indices)
+@@ -1197,14 +1207,7 @@ class PreparedShardedQSA:
+         del cache_workspace
+ 
+         # 2) Prepare rank-local selection inputs without rank-dependent Dynamo guards.
+-        common_constants = [
+-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
+-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
+-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
+-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
+-            bindings["rope_cos"], bindings["rope_sin"],
+-            bindings["k_descale"], bindings["v_descale"],
+-        ]
++        common_constants = self._common_constants(bindings)
+         half_width = self.table_width // self.world_size
+         half_table = torch.empty((self.batch, half_width), dtype=torch.int32, device=device)
+         local_pos = torch.empty_like(dynamic["query_positions"])
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index 0cbda88..9786d92 100644
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -45,7 +45,15 @@ from hyperflare_recipes.parameters import (
+ )
+ from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
+ from .draft_config import draft_spec
+-from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
++from .geometry import (
++    KV_FORMATS,
++    QWEN38_GEOMETRY,
++    QWEN4_35B_GEOMETRY,
++    geometry_for_config,
++    nvfp4_kv_page_layer_savings,
++    nvfp4_page_scale_shapes,
++    uses_nvfp4_kv,
++)
+ 
+ # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
+ _TARGET_PAGE_LAYERS = 12
+@@ -102,6 +110,64 @@ def _target_head_mxfp8_savings(geometry) -> int:
+     return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
+ 
+ 
++# Calibrated FP8 K/V projection scales in a checkpoint are incompatible with packed NVFP4 KV pages.
++_CALIBRATED_KV_SCALE_SUFFIXES = (".k_proj.k_scale", ".v_proj.v_scale")
++
++
++def has_calibrated_kv_scales(names) -> bool:
++    """Whether checkpoint tensor names include calibrated FP8 K/V projection scales."""
++    return any(name.endswith(_CALIBRATED_KV_SCALE_SUFFIXES) for name in names)
++
++
++def calibrated_kv_scales_in_index(path: Path) -> bool:
++    """Detect calibrated K/V scales from a safetensors index, failing closed on unreadable metadata."""
++    try:
++        document = json.loads(path.read_text())
++    except (OSError, ValueError) as error:
++        raise UsageError(f"{path.name}: cannot read the checkpoint weight map ({error})") from error
++    weight_map = document.get("weight_map") if isinstance(document, Mapping) else None
++    if weight_map is None:
++        return False
++    if not isinstance(weight_map, Mapping):
++        raise UsageError(f"{path.name}: weight_map must map tensor names to shard files")
++    return has_calibrated_kv_scales(weight_map)
++
++
++def check_nvfp4_kv_support(*, kv_heads: int = 2, max_speculative_tokens: int = 0, device=None) -> None:
++    """Fail closed if the installed b12x lacks NVFP4 (4o6kv) QSA KV support.
++
++    Planning-time validation inspects capabilities without a device. Preparation repeats the
++    probe with the rank's device and speculative depth before allocating page pools.
++    """
++    try:
++        from b12x.attention import paged_kv_write, qsa
++
++        requirements = qsa.cache_requirements(
++            main_page_size=64,
++            position_axes=3,
++            kv_heads=kv_heads,
++            max_speculative_tokens=max_speculative_tokens,
++            kv_format="nvfp4_4o6kv",
++        )
++        nvfp4_page_scale_shapes(requirements)
++        if device is not None:
++            paged_kv_write.plan(
++                paged_kv_write.Caps(
++                    device=device,
++                    num_kv_heads=kv_heads,
++                    head_dim_k=256,
++                    head_dim_v=256,
++                    page_size=64,
++                    kv_dtype="nvfp4_4o6kv",
++                )
++            )
++    except (ImportError, TypeError, ValueError, NotImplementedError) as error:
++        raise ValueError(
++            "--kv-cache-format nvfp4_4o6kv: installed flashinfer/b12x does not support"
++            f" NVFP4 (4o6kv) QSA KV cache ({error})"
++        ) from error
++
++
+ @dataclass(frozen=True)
+ class Qwen38Checkpoint(Checkpoint):
+     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
+@@ -110,6 +176,7 @@ class Qwen38Checkpoint(Checkpoint):
+     bf16_mtp_experts: bool = False
+     mxfp8_lm_head: bool = False
+     fp8_ple: bool = False
++    has_calibrated_kv_scales: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -211,6 +278,18 @@ class Qwen38Parameters(RecipeParameters):
+         help="store the target vocabulary head as MXFP8 while loading instead of BF16",
+         status_label=lambda v: f"target head {v.upper()}" if v else None,
+     )
++    kv_cache_format: str = param(
++        "fp8",
++        flag="--kv-cache-format",
++        metavar="FORMAT",
++        choices=KV_FORMATS,
++        group="capacity and compression",
++        manifest_key="kv_cache_format",
++        dict_key="kv_cache_format",
++        scope=ParameterScope.DEPLOYMENT,
++        help="paged QSA KV cache storage format (fp8 or nvfp4_4o6kv)",
++        status_label=lambda v: f"KV cache {v}" if v != "fp8" else None,
++    )
+ 
+     @property
+     def packed_verification(self) -> bool:
+@@ -313,6 +392,44 @@ class Qwen38Parameters(RecipeParameters):
+             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
+         ):
+             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
++        if self.kv_cache_format not in KV_FORMATS:
++            supported = ", ".join(KV_FORMATS)
++            raise UsageError(
++                f"--kv-cache-format {self.kv_cache_format!r} is not supported; supported formats: {supported}"
++            )
++        if uses_nvfp4_kv(self.kv_cache_format):
++            if self.speculation is not None and self.speculation.method == "tether":
++                raise UsageError("Tether requires FP8 target KV; --kv-cache-format nvfp4_4o6kv is not supported")
++            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
++                raise UsageError(f"--kv-cache-format {self.kv_cache_format} requires SM120/121 GPUs")
++            if isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.has_calibrated_kv_scales:
++                raise UsageError(
++                    f"--kv-cache-format {self.kv_cache_format} cannot be used with checkpoints carrying "
++                    "calibrated FP8 k_scale/v_scale tensors"
++                )
++            kv_heads = max(1, geometry.num_key_value_heads // (context.world_size or 1))
++            try:
++                # Planning inspects capabilities without binding to a GPU; preparation repeats
++                # the probe with the rank's device and speculative depth.
++                check_nvfp4_kv_support(kv_heads=kv_heads, max_speculative_tokens=7 if self.speculation else 0)
++            except ValueError as error:
++                raise UsageError(str(error)) from error
++
++    def adjust_rank_costs(self, costs, context: ParameterContext):
++        costs = super().adjust_rank_costs(costs, context)
++        if uses_nvfp4_kv(self.kv_cache_format) and context.world_size:
++            g = _geometry_for_context(context)
++            per_layer = nvfp4_kv_page_layer_savings(g, context.world_size)
++            target_layers = len(g.qsa_layers)
++            has_mtp = self.speculation is not None and (self.speculation.method or "mtp") == "mtp"
++            page_savings = (target_layers + int(has_mtp)) * per_layer
++            state_savings = (target_layers + (2 if has_mtp else 0)) * per_layer
++            return replace(
++                costs,
++                page_bytes=costs.page_bytes - page_savings,
++                state_row_bytes=costs.state_row_bytes - state_savings,
++            )
++        return costs
+ 
+     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+@@ -520,7 +637,11 @@ def inspect_replacement(metadata, replacement):
+             })
+         else:
+             values["scale_compressed_device_bytes"] = MappingProxyType({})
+-    if values == original and not bf16_mtp_experts and not mxfp8_lm_head:
++    has_calibrated_kv_scales = False
++    index_path = metadata / "model.safetensors.index.json"
++    if index_path.is_file():
++        has_calibrated_kv_scales = calibrated_kv_scales_in_index(index_path)
++    if values == original and not bf16_mtp_experts and not mxfp8_lm_head and not has_calibrated_kv_scales:
+         return None
+     return Qwen38Checkpoint(
+         **values,
+@@ -528,6 +649,7 @@ def inspect_replacement(metadata, replacement):
+         bf16_mtp_experts=bf16_mtp_experts,
+         mxfp8_lm_head=mxfp8_lm_head,
+         fp8_ple=ple_fp8,
++        has_calibrated_kv_scales=has_calibrated_kv_scales,
+     )
+ 
+ 
+diff --git a/hyperflare_recipes/recipes/qwen38/state.py b/hyperflare_recipes/recipes/qwen38/state.py
+index 2495488..30e8ad2 100644
+--- a/hyperflare_recipes/recipes/qwen38/state.py
++++ b/hyperflare_recipes/recipes/qwen38/state.py
+@@ -18,7 +18,7 @@ import triton.language as tl
+ from ignition.components.state import StateLayout, StateStorage
+ 
+ from hyperflare_recipes.components.gated_delta import GDNState
+-from .geometry import QWEN38_GEOMETRY, QwenGeometry
++from .geometry import KV_FORMATS, QWEN38_GEOMETRY, QwenGeometry, nvfp4_page_scale_shapes, qsa_cache_format_kwargs, uses_nvfp4_kv
+ 
+ GDN_LAYERS = tuple(layer for layer in range(48) if layer % 4 != 3)
+ QSA_LAYERS = tuple(range(3, 48, 4))
+@@ -26,6 +26,15 @@ EOS_TOKEN_ID = 248044
+ COPY = 0
+ RESET = 1
+ 
++# Checkpoint boundary region and page tokens per record for every page-indexed QSA state field.
++BOUNDARY_PAGE_FIELDS = {
++    "main_k_cache": ("boundary_key", 1),
++    "main_v_cache": ("boundary_value", 1),
++    "main_k_scales": ("boundary_key_scales", 1),
++    "main_v_scales": ("boundary_value_scales", 1),
++    "compressed_k_cache": ("boundary_selector", 4),
++}
++
+ 
+ @dataclass(frozen=True)
+ class HybridStateLayout(StateLayout):
+@@ -34,6 +43,7 @@ class HybridStateLayout(StateLayout):
+     speculative_tokens: int = 0
+     draft_ring_capacity: int = 0
+     geometry: QwenGeometry = QWEN38_GEOMETRY
++    kv_cache_format: str = "fp8"
+ 
+     @classmethod
+     def build(
+@@ -43,9 +53,12 @@ class HybridStateLayout(StateLayout):
+         world_size: int = 1,
+         draft_config=None,
+         geometry: QwenGeometry = QWEN38_GEOMETRY,
++        kv_cache_format: str = "fp8",
+     ) -> HybridStateLayout:
+         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
+             raise ValueError("hybrid state supports zero through seven speculative tokens")
++        if kv_cache_format not in KV_FORMATS:
++            raise ValueError(f"unsupported Qwen3.8 KV cache format: {kv_cache_format!r}")
+         from hyperflare_recipes.components.parallel import TensorParallelShard
+ 
+         TensorParallelShard(0, world_size)
+@@ -67,8 +80,11 @@ class HybridStateLayout(StateLayout):
+ 
+         qsa_geometry = qsa.cache_requirements(
+             main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
+-            max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
++            max_speculative_tokens=speculative_tokens,
++            **qsa_cache_format_kwargs(kv_cache_format),
+         )
++        scale_pages = (nvfp4_page_scale_shapes(qsa_geometry) if uses_nvfp4_kv(kv_cache_format)
++                       else None)
+         for layer in g.qsa_layers:
+             add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
+             add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
+@@ -76,6 +92,9 @@ class HybridStateLayout(StateLayout):
+             add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
+             add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+             add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
++            if scale_pages is not None:
++                add(f"qsa.{layer}.boundary_key_scales", scale_pages[0], scale_pages[2])
++                add(f"qsa.{layer}.boundary_value_scales", scale_pages[1], scale_pages[2])
+             add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+         from hyperflare_recipes.components.tether_geometry import TetherConfig
+ 
+@@ -92,9 +111,15 @@ class HybridStateLayout(StateLayout):
+             add("draft_raw_anchor", (1,), torch.int64)
+             add("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+             add("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
++            if scale_pages is not None:
++                add("draft_boundary_key_scales", scale_pages[0], scale_pages[2])
++                add("draft_boundary_value_scales", scale_pages[1], scale_pages[2])
+             add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
+             add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
+             add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
++            if scale_pages is not None:
++                add("draft_boundary_key_scales_extra", scale_pages[0], scale_pages[2])
++                add("draft_boundary_value_scales_extra", scale_pages[1], scale_pages[2])
+             add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
+         if draft_config is not None and not is_tether:
+             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
+@@ -102,7 +127,7 @@ class HybridStateLayout(StateLayout):
+             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
+         layout = StateLayout.from_specs(specifications, rotary_region="rope_delta")
+         return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g,
+-                   rotary_region=layout.rotary_region)
++                   kv_cache_format=kv_cache_format, rotary_region=layout.rotary_region)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -132,7 +157,8 @@ class HybridStatePool(StateStorage):
+     @classmethod
+     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
+                  storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
+-                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
++                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY,
++                 kv_cache_format: str = "fp8") -> HybridStatePool:
+         if type(slots) is not int or slots < 2:
+             raise ValueError("hybrid state requires null and live slots")
+         backed_slots = slots if backed_slots is None else backed_slots
+@@ -143,6 +169,7 @@ class HybridStatePool(StateStorage):
+         layout = HybridStateLayout.build(
+             speculative_tokens=speculative_tokens, world_size=world_size,
+             draft_config=draft_config, geometry=geometry,
++            kv_cache_format=kv_cache_format,
+         )
+         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
+             storage.device_allocate(
+@@ -723,11 +750,14 @@ class PreparedCheckpointCaches:
+         if self.draft is not None:
+             groups.append(((self.draft,), ("draft_",), True))
+         for states, prefixes, draft in groups:
++            page_fields = tuple((name, BOUNDARY_PAGE_FIELDS[name][0]) for name in states[0].page_field_names)
+             ring = states[0].raw_k_ring.shape[1]
+             for state in states:
+                 if state.raw_k_ring.shape[0] < slots + 1 or state.raw_k_ring.shape[1] != ring:
+                     raise ValueError("checkpoint raw-state geometry differs across layers")
+-                for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
++                if state.page_field_names != tuple(name for name, _ in page_fields):
++                    raise ValueError("checkpoint page pools differ across layers")
++                for name, _ in page_fields:
+                     value = getattr(state, name)
+                     if value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
+                         raise ValueError("checkpoint page pools must share capacity and contiguous device layout")
+@@ -750,8 +780,7 @@ class PreparedCheckpointCaches:
+                      metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes,
+                      size, ring, field, draft, triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
+             for part in ((0, 1) if draft else (-1,)):
+-                for name, suffix in (("main_k_cache", "boundary_key"), ("main_v_cache", "boundary_value"),
+-                                      ("compressed_k_cache", "boundary_selector")):
++                for name, suffix in page_fields:
+                     pointers = []
+                     for state, prefix in zip(states, prefixes, strict=True):
+                         region = pool.layout.region(prefix + suffix + ("_extra" if part == 1 else ""))
+@@ -774,6 +803,7 @@ class PreparedCheckpointCaches:
+ 
+ 
+ __all__ = [
++    "BOUNDARY_PAGE_FIELDS",
+     "COPY",
+     "EOS_TOKEN_ID",
+     "GDN_LAYERS",
+diff --git a/qualify/checkpoint_state.py b/qualify/checkpoint_state.py
+index 24230b7..2494e4d 100644
+--- a/qualify/checkpoint_state.py
++++ b/qualify/checkpoint_state.py
+@@ -6,6 +6,8 @@
+ 
+ from __future__ import annotations
+ 
++FP8_PAGE_FIELDS = ("main_k_cache", "main_v_cache", "compressed_k_cache")
++
+ 
+ def _equal(left, right):
+     import torch
+@@ -15,6 +17,11 @@ def _equal(left, right):
+                             right.contiguous().reshape(-1).view(torch.uint8)))
+ 
+ 
++def _page_field_names(cache):
++    """Page-indexed cache fields, falling back to the FP8 triple for partial stub caches."""
++    return getattr(cache, "page_field_names", FP8_PAGE_FIELDS)
++
++
+ def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed, accepted=1):
+     """Compare committed live state with its normalized immutable snapshot.
+ 
+@@ -24,6 +31,8 @@ def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed,
+     """
+     import torch
+ 
++    from hyperflare_recipes.recipes.qwen38.state import BOUNDARY_PAGE_FIELDS
++
+     if (type(slot) is not int or not 0 <= slot < 4
+             or type(snapshot) is not int or snapshot < 0
+             or type(consumed) is not int or consumed <= 0
+@@ -68,10 +77,11 @@ def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed,
+         page = pages[consumed // 64]
+         if not 0 <= page < cache.main_k_cache.shape[0]:
+             raise ValueError("checkpoint tail page lies outside the prepared cache")
+-        for region, attribute, count in (
+-                ("boundary_key", "main_k_cache", tail),
+-                ("boundary_value", "main_v_cache", tail),
+-                ("boundary_selector", "compressed_k_cache", tail // 4)):
++        for attribute in _page_field_names(cache):
++            region, tokens_per_record = BOUNDARY_PAGE_FIELDS[attribute]
++            count = tail // tokens_per_record
++            # A zero count leaves both slices empty, so empty tails still compare equal and the
++            # check key set stays endpoint-independent.
+             source = getattr(cache, attribute)[page, :count].cpu()
+             saved = pool.region(prefix + region)[frozen, :count].cpu()
+             checks[prefix + region] = _equal(source, saved)
+diff --git a/qualify/graph_execution.py b/qualify/graph_execution.py
+index 3771fea..261c6bc 100644
+--- a/qualify/graph_execution.py
++++ b/qualify/graph_execution.py
+@@ -269,7 +269,7 @@ def verify_prepared_scratch_arena(model, decoders, owners, evidence):
+                         "scratch", "prepared_index_query", "scores", "eligible_group_counts", "merge_lengths",
+                         "topk_values", "topk_group_ids", "topk_values_b", "topk_group_ids_b",
+                         "partial_output", "partial_lse", "output_lse"),
+-                        external_fields=("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring", "output", "selected_positions"))
++                        external_fields=(*attention.state.page_field_names, "raw_k_ring", "output", "selected_positions"))
+                     audit.view(name + ".qsa.workspace", attention.workspace)
+                 else:
+                     raise AssertionError(f"{name} has an unknown attention type")
+@@ -449,6 +449,8 @@ class MutableReset:
+                 pristine[offset:offset + tensor.nbytes].copy_(raw[offset:offset + tensor.nbytes].cpu())
+ 
+     def reset(self, *, executor=None):
++        import torch
++
+         if self.model.consumed and executor is None:
+             raise RuntimeError("Python reset is forbidden after native ownership handoff")
+         if executor is not None:
+@@ -459,13 +461,20 @@ class MutableReset:
+             device.copy_(pristine)
+         for name, pristine in self.pristine_request.items():
+             getattr(self.requests, name).copy_(pristine)
++        packed = torch.uint8
+         for layer in self.cache.values():
+-            for name in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
+-                getattr(layer, name).fill_(0.125)
++            for name in (*layer.page_field_names, "raw_k_ring"):
++                tensor = getattr(layer, name)
++                if tensor.dtype != packed:
++                    tensor.fill_(0.125)
++                elif name.endswith("_scales"):
++                    tensor.fill_(0x38)  # E4M3 1.0 keeps packed scale pages positive and finite.
++                else:
++                    tensor.fill_(0x3D)  # Nonzero packed 4-or-6 nibble pairs.
+             for name in ("raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
+                 getattr(layer, name).fill_(-1)
+         self.features.arena.fill_(-0.125)
+-        __import__("torch").cuda.synchronize(self.model.device)
++        torch.cuda.synchronize(self.model.device)
+ 
+     def hashes(self):
+         result = {name: {"nbytes": cpu.numel(), "sha256": sha256(byte_view(device.cpu()))}
+diff --git a/scripts/diagnose_prefix_replay.py b/scripts/diagnose_prefix_replay.py
+index 7387beb..800906f 100644
+--- a/scripts/diagnose_prefix_replay.py
++++ b/scripts/diagnose_prefix_replay.py
+@@ -181,8 +181,8 @@ class Layer3QSARecorder:
+         if any(page < 0 for page in pages | compressed_pages):
+             raise RuntimeError("QSA recording found an unmapped live cache page")
+         record["cache_after"] = {}
+-        for name, identifiers in (("main_k_cache", pages), ("main_v_cache", pages),
+-                                  ("compressed_k_cache", compressed_pages)):
++        for name in operator.state.page_field_names:
++            identifiers = compressed_pages if name == "compressed_k_cache" else pages
+             tensor = getattr(operator.state, name)
+             ids = sorted(identifiers)
+             values = (torch.stack([tensor[index].cpu() for index in ids]) if ids
+diff --git a/tests/components/test_prepare_call_scratch_release.py b/tests/components/test_prepare_call_scratch_release.py
+index 3ca0b25..4504e8f 100644
+--- a/tests/components/test_prepare_call_scratch_release.py
++++ b/tests/components/test_prepare_call_scratch_release.py
+@@ -286,6 +286,7 @@ def test_qwen38_sharded_qsa_prepare_select_does_not_pin_candidate_arena(monkeypa
+         scratch=scratch,
+         plan=SimpleNamespace(query=SimpleNamespace(max_speculative_tokens=drafts)),
+         sparse=None,
++        nvfp4_kv=False,
+         metadata=metadata,
+         state=state,
+         cache_page_capacity=64,
+diff --git a/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py b/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
+index a683a34..2fb317d 100644
+--- a/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
++++ b/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
+@@ -190,6 +190,7 @@ def test_prepared_attention_mrope_kv_write_routing(monkeypatch):
+         stub.kv_heads = 1
+         stub._qk_norm_zero_centered = True
+         stub.writer = object()
++        stub.nvfp4_kv = False
+         stub.module = SimpleNamespace(
+             q_norm=SimpleNamespace(weight=qw, eps=1e-6),
+             k_norm=SimpleNamespace(weight=kw, eps=k_eps),
+diff --git a/tests/components/test_sm121_fp8_sparse_attn_cuda.py b/tests/components/test_sm121_fp8_sparse_attn_cuda.py
+index 9ac632c..a4e6b4c 100644
+--- a/tests/components/test_sm121_fp8_sparse_attn_cuda.py
++++ b/tests/components/test_sm121_fp8_sparse_attn_cuda.py
+@@ -829,6 +829,26 @@ def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
+     assert layer0._qsa_groups_only is True
+     assert layer0._qsa_topk_offset_bytes == 256
+ 
++    packed = attn_mod.NVFP4QSAState(
++        main_k_cache=torch.zeros((2, 64, kv_heads, 128), dtype=torch.uint8),
++        main_v_cache=torch.zeros((2, 64, kv_heads, 128), dtype=torch.uint8),
++        main_k_scales=torch.zeros((2, 64, kv_heads, 16), dtype=torch.uint8),
++        main_v_scales=torch.zeros((2, 64, kv_heads, 16), dtype=torch.uint8),
++        compressed_k_cache=state.compressed_k_cache,
++        raw_k_ring=state.raw_k_ring,
++        raw_logical_positions=state.raw_logical_positions,
++        raw_rope_positions=state.raw_rope_positions,
++        raw_interval_start_positions=state.raw_interval_start_positions,
++    )
++    packed_weights = {name: weight for name, weight in weights.items() if name not in ("k_scale", "v_scale")}
++    layer_nvfp4 = attn_mod.PreparedAttention(
++        module, packed_weights, source_cuda, scratch, packed, metadata, rotary,
++        session=None, name="l_nvfp4", projection_workspace=object(),
++    )
++    assert layer_nvfp4.sparse is None
++    assert layer_nvfp4.projections["o_proj"].encoded is None
++    assert not layer_nvfp4._qsa_groups_only
++
+     # Undersized finalized workspace must fail fast in _finalize_functional().
+     layer0.workspace = torch.empty(16, dtype=torch.uint8)
+     layer0.functional(session=None)
+diff --git a/tests/recipes/test_qwen38_exact_checkpoints.py b/tests/recipes/test_qwen38_exact_checkpoints.py
+index 9268944..ac2709e 100644
+--- a/tests/recipes/test_qwen38_exact_checkpoints.py
++++ b/tests/recipes/test_qwen38_exact_checkpoints.py
+@@ -22,6 +22,25 @@ CUDA = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                          reason="requires an explicitly assigned CUDA device")
+ 
+ 
++def _nvfp4_kv_supported() -> bool:
++    """Whether the installed flashinfer/b12x accepts the 64-token `nvfp4_4o6kv` QSA KV format."""
++    from hyperflare_recipes.recipes.qwen38.recipe import check_nvfp4_kv_support
++
++    try:
++        check_nvfp4_kv_support()
++    except ValueError:
++        return False
++    return True
++
++
++# Locked installs before local-inference-lab/flashinfer#339 cannot allocate these caches;
++# default `fp8` coverage stays unmarked and must pass on every pinned FlashInfer revision.
++NVFP4_KV = pytest.mark.skipif(
++    not _nvfp4_kv_supported(),
++    reason="installed flashinfer/b12x lacks nvfp4_4o6kv QSA KV support (local-inference-lab/flashinfer#339)",
++)
++
++
+ def launch(kernel, grid, args, device):
+     if device == "cpu":
+         InterpretedFunction(kernel.fn)[grid](*args)
+@@ -29,11 +48,23 @@ def launch(kernel, grid, args, device):
+         kernel[grid](*args, num_warps=4)
+ 
+ 
+-def endpoint_case(endpoint, device):
++def page_pool_specs(geometry, kv_format):
++    """Checkpoint page pools as (shape, dtype) in layout order for one packed KV format."""
++    specs = [(geometry.main_k_page_shape, geometry.kv_dtype),
++             (geometry.main_v_page_shape, geometry.kv_dtype)]
++    if kv_format == "nvfp4_4o6kv":
++        specs += [(geometry.main_k_scale_page_shape, geometry.main_scale_dtype),
++                  (geometry.main_v_scale_page_shape, geometry.main_scale_dtype)]
++    return [*specs, (geometry.compressed_page_shape, torch.bfloat16)]
++
++
++def endpoint_case(endpoint, device, kv_format="fp8"):
+     """Use real cache page shapes with private restored pages and retained shared pages."""
+     from b12x.attention import qsa
+-    geometry = qsa.cache_requirements(main_page_size=64, position_axes=3, max_speculative_tokens=7,
+-                                      kv_dtype=torch.float8_e4m3fn)
++    geometry = qsa.cache_requirements(
++        main_page_size=64, position_axes=3, max_speculative_tokens=7,
++        **({"kv_format": "nvfp4_4o6kv"} if kv_format == "nvfp4_4o6kv" else {"kv_dtype": torch.float8_e4m3fn}),
++    )
+     ring = geometry.raw_ring_capacity
+     fields = (("raw_keys", geometry.raw_k_ring_shape, torch.bfloat16),
+               ("raw_positions", (ring,), torch.int64),
+@@ -86,9 +117,7 @@ def endpoint_case(endpoint, device):
+         # Snapshot physical slot2; restore physical slot1, distinct private pages.
+         if required:
+             tables[2, logical], tables[1, logical] = 1, 3
+-        for shape, dtype in ((geometry.main_k_page_shape, geometry.kv_dtype),
+-                             (geometry.main_v_page_shape, geometry.kv_dtype),
+-                             (geometry.compressed_page_shape, torch.bfloat16)):
++        for shape, dtype in page_pool_specs(geometry, kv_format):
+             size = torch.tensor(shape).prod().item() * dtype.itemsize
+             cache = torch.arange(6, device=device).to(dtype).view(6, *([1] * len(shape))).expand(6, *shape).contiguous()
+             pointers = torch.tensor([[cache.data_ptr(), offset]], dtype=torch.int64, device=device)
+@@ -154,20 +183,28 @@ def endpoint_case(endpoint, device):
+     assert torch.equal(backing[5], immutable)
+ 
+ 
+-@pytest.mark.parametrize("endpoint", [1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128])
+-def test_exact_cache_endpoint_cpu(endpoint, monkeypatch):
++_ENDPOINTS = (1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128)
++_ENDPOINT_CASES = [
++    *(pytest.param("fp8", endpoint, id=f"fp8-{endpoint}") for endpoint in _ENDPOINTS),
++    *(pytest.param("nvfp4_4o6kv", endpoint, id=f"nvfp4_4o6kv-{endpoint}", marks=NVFP4_KV)
++      for endpoint in (1, 65, 127)),
++]
++
++
++@pytest.mark.parametrize("kv_format,endpoint", _ENDPOINT_CASES)
++def test_exact_cache_endpoint_cpu(kv_format, endpoint, monkeypatch):
+     def unexpected_cuda_access():
+         pytest.fail("CPU cache checks must not access CUDA")
+ 
+     monkeypatch.setattr(torch.cuda, "_lazy_init", unexpected_cuda_access)
+-    endpoint_case(endpoint, "cpu")
++    endpoint_case(endpoint, "cpu", kv_format=kv_format)
+ 
+ 
+ @CUDA
+-@pytest.mark.parametrize("endpoint", [1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128])
+-def test_exact_cache_endpoint_cuda_graph(endpoint):
++@pytest.mark.parametrize("kv_format,endpoint", _ENDPOINT_CASES)
++def test_exact_cache_endpoint_cuda_graph(kv_format, endpoint):
+     assert os.environ.get("CUDA_VISIBLE_DEVICES")
+-    endpoint_case(endpoint, "cuda")
++    endpoint_case(endpoint, "cuda", kv_format=kv_format)
+ 
+ 
+ def high_page_checkpoint_case(device):
+diff --git a/tests/recipes/test_qwen38_nvfp4_kv.py b/tests/recipes/test_qwen38_nvfp4_kv.py
+new file mode 100644
+index 0000000..9f9b960
+--- /dev/null
++++ b/tests/recipes/test_qwen38_nvfp4_kv.py
+@@ -0,0 +1,559 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""CPU unit tests for Qwen3.8 / Qwen4-35B opt-in --kv-cache-format nvfp4_4o6kv."""
++
++from __future__ import annotations
++
++import copy
++import json
++import pickle
++from dataclasses import replace
++from types import SimpleNamespace
++
++import pytest
++import torch
++from google.protobuf.json_format import ParseDict
++from ignition.cli import parse_args, preparation
++from ignition.errors import UsageError
++from ignition.preparation import contract as c
++from ignition.preparation import runtime_core_pb2 as wire
++
++from hyperflare_recipes.fixtures.qsa import QSABenchmarkInputs
++from hyperflare_recipes.recipes import ResolvedModel, recipes
++from hyperflare_recipes.recipes.qwen38 import bootstrap
++from hyperflare_recipes.recipes.qwen38 import contract as qwen38_contract
++from hyperflare_recipes.recipes.qwen38 import draft_config as qwen38_draft_config
++from hyperflare_recipes.recipes.qwen38 import recipe as qwen38_recipe
++from hyperflare_recipes.recipes.qwen38.attention import NVFP4QSAState, PreparedAttention, QSAState
++from hyperflare_recipes.recipes.qwen38.draft_config import draft_spec
++from hyperflare_recipes.recipes.qwen38.export import disposable_ranges
++from hyperflare_recipes.recipes.qwen38.geometry import (
++    QWEN4_35B_GEOMETRY,
++    QWEN38_GEOMETRY,
++    nvfp4_kv_page_layer_savings,
++)
++from hyperflare_recipes.recipes.qwen38.recipe import (
++    QWEN4_35B_RECIPE,
++    RECIPE,
++    Qwen38Checkpoint,
++    inspect_replacement,
++)
++from hyperflare_recipes.recipes.qwen38.state import HybridStateLayout, HybridStatePool
++from tests.cli.test_planning import derive, gpu
++
++
++def _nvfp4_kv_supported() -> bool:
++    """Whether the installed flashinfer/b12x accepts the 64-token `nvfp4_4o6kv` QSA KV format."""
++    from hyperflare_recipes.recipes.qwen38.recipe import check_nvfp4_kv_support
++
++    try:
++        check_nvfp4_kv_support()
++    except ValueError:
++        return False
++    return True
++
++
++# Locked installs before local-inference-lab/flashinfer#339 cannot allocate these caches;
++# default `fp8` coverage stays unmarked and must pass on every pinned FlashInfer revision.
++NVFP4_KV = pytest.mark.skipif(
++    not _nvfp4_kv_supported(),
++    reason="installed flashinfer/b12x lacks nvfp4_4o6kv QSA KV support (local-inference-lab/flashinfer#339)",
++)
++
++
++def _replacement_config(directory, geometry=QWEN4_35B_GEOMETRY):
++    """Write the minimal checkpoint configuration `inspect_replacement()` accepts."""
++    (directory / "config.json").write_text(
++        json.dumps(
++            {
++                "architectures": [geometry.architecture],
++                "model_type": geometry.model_type,
++                "text_config": {
++                    "rope_parameters": {
++                        "rope_type": "default",
++                        "rope_theta": 10_000_000,
++                        "partial_rotary_factor": 0.25,
++                        "mrope_section": [11, 11, 10],
++                        "mrope_interleaved": True,
++                    }
++                },
++            }
++        )
++    )
++
++
++def _gpu(index: int, gib: int = 96, capability: tuple[int, int] = (12, 0)):
++    return gpu(index, gib, capability=capability)
++
++
++def _draft_config(geometry, tmp_path):
++    draft_dir = tmp_path / f"draft_{geometry.name}"
++    draft_dir.mkdir(exist_ok=True)
++    expected = draft_spec(geometry).expected
++    cfg = {
++        "model_type": "qwen3",
++        "architectures": ["DFlash2DraftModel"],
++        "hidden_act": "silu",
++        "dtype": "bfloat16",
++        "attention_bias": False,
++        "attention_dropout": 0.0,
++        "tie_word_embeddings": False,
++        "use_sliding_window": True,
++        "layer_types": ["sliding_attention"] * expected["num_hidden_layers"],
++        "is_causal": expected.get("is_causal", False),
++        "max_position_embeddings": geometry.max_position_embeddings,
++        **expected,
++    }
++    (draft_dir / "config.json").write_text(json.dumps(cfg))
++    return qwen38_draft_config.load(draft_dir, geometry=geometry)
++
++
++@pytest.mark.parametrize(
++    "recipe_obj,geometry",
++    [(RECIPE, QWEN38_GEOMETRY), (QWEN4_35B_RECIPE, QWEN4_35B_GEOMETRY)],
++    ids=["qwen38", "qwen4_35b"],
++)
++@pytest.mark.parametrize("world_size", [1, 2, 4])
++@pytest.mark.parametrize("mode", ["plain", "dflash2", "mtp"])
++@pytest.mark.parametrize("kv_format", [
++    pytest.param("fp8", id="fp8"),
++    pytest.param("nvfp4_4o6kv", id="nvfp4_4o6kv", marks=NVFP4_KV),
++])
++def test_rank_costs_match_exact_page_specs_and_state_row_bytes(
++    recipe_obj, geometry, world_size, mode, kv_format, tmp_path
++):
++    model = ResolvedModel(recipe_obj, recipe_obj.checkpoints[0])
++    argv = ["export", model.checkpoint.alias, "--kv-cache-format", kv_format]
++    if mode == "plain":
++        argv.append("--no-mtp")
++    elif mode == "dflash2":
++        argv.extend(["--speculative-method", "dflash2"])
++    else:
++        argv.extend(["--speculative-method", "mtp"])
++    args = parse_args(argv, recipes=recipes())
++    params = preparation.resolve_parameters(model, args)
++    gpus = tuple(_gpu(i, gib=120) for i in range(world_size))
++    plan = derive(model=recipe_obj, gpus=gpus, selected=tuple(range(world_size)), parameters=params)
++
++    kv_heads = max(1, geometry.num_key_value_heads // world_size)
++    has_mtp = mode == "mtp"
++    draft_cfg = _draft_config(geometry, tmp_path) if mode == "dflash2" else None
++    speculative_tokens = 0 if mode == "plain" else 7
++
++    # Exact page_bytes match against QSAState allocations across all paged QSA layers.
++    page_layers = (*geometry.qsa_layers, *((geometry.mtp_layer_idx,) if has_mtp else ()))
++    cache = {
++        layer: QSAState.allocate(
++            pages=1,
++            slots=2,
++            device=torch.device("cpu"),
++            draft_tokens=speculative_tokens,
++            kv_heads=kv_heads,
++            kv_format=kv_format,
++        )
++        for layer in page_layers
++    }
++    expected_page_bytes = sum(state.page_bytes for state in cache.values())
++    assert plan.costs.page_bytes == expected_page_bytes
++
++    # Exact state_row_bytes match against HybridStateLayout.build(...).row_bytes.
++    layout = HybridStateLayout.build(
++        speculative_tokens=speculative_tokens,
++        world_size=world_size,
++        draft_config=draft_cfg,
++        geometry=geometry,
++        kv_cache_format=kv_format,
++    )
++    assert plan.costs.state_row_bytes == layout.row_bytes
++    assert layout.row_bytes % 256 == 0
++
++    if mode == "dflash2":
++        # DFlash2 draft context ring must remain untouched (FP8).
++        dflash_regions = [r for r in layout.regions if r.name.startswith("draft") and r.name.endswith((".key", ".value"))]
++        assert dflash_regions
++        assert all(r.dtype == torch.float8_e4m3fn for r in dflash_regions)
++
++    if kv_format == "nvfp4_4o6kv":
++        # Check exact delta vs FP8.
++        per_layer = nvfp4_kv_page_layer_savings(geometry, world_size)
++        assert per_layer == (28_672 if world_size == 1 else 14_336)
++        fp8_plan = derive(
++            model=recipe_obj,
++            gpus=gpus,
++            selected=tuple(range(world_size)),
++            parameters=replace(params, kv_cache_format="fp8"),
++        )
++        assert fp8_plan.costs.page_bytes - plan.costs.page_bytes == len(page_layers) * per_layer
++        expected_state_delta = (len(geometry.qsa_layers) + (2 if has_mtp else 0)) * per_layer
++        assert fp8_plan.costs.state_row_bytes - plan.costs.state_row_bytes == expected_state_delta
++        assert plan.pages > fp8_plan.pages
++
++
++@NVFP4_KV
++def test_cli_default_is_fp8_and_parameters_are_picklable_and_compatible(tmp_path):
++    sidecar = tmp_path / "steer.safetensors"
++    sidecar.write_bytes(b"")
++    model = ResolvedModel(QWEN4_35B_RECIPE, QWEN4_35B_RECIPE.checkpoints[0])
++    default_args = parse_args(["export", model.checkpoint.alias], recipes=recipes())
++    default_params = preparation.resolve_parameters(model, default_args)
++    assert default_params.kv_cache_format == "fp8"
++
++    nvfp4_args = parse_args(
++        [
++            "export",
++            model.checkpoint.alias,
++            "--speculative-method",
++            "dflash2",
++            "--kv-cache-format",
++            "nvfp4_4o6kv",
++            "--steering-sidecar",
++            str(sidecar),
++        ],
++        recipes=recipes(),
++    )
++    nvfp4_params = preparation.resolve_parameters(model, nvfp4_args)
++    assert nvfp4_params.kv_cache_format == "nvfp4_4o6kv"
++    assert nvfp4_params.steering_sidecar == str(sidecar)
++    plan = derive(model=QWEN4_35B_RECIPE, gpus=(_gpu(0, gib=32),), selected=(0,), parameters=nvfp4_params)
++    assert plan.parameters.kv_cache_format == "nvfp4_4o6kv"
++    assert plan.to_dict()["kv_cache_format"] == "nvfp4_4o6kv"
++    assert pickle.loads(pickle.dumps(plan.parameters)) == plan.parameters
++    assert copy.deepcopy(plan.parameters) == plan.parameters
++    assert isinstance(hash(plan.parameters), int)
++
++    # PreparationConfig accepts nvfp4_4o6kv with exact reduced minimum_snapshot.
++    cfg = bootstrap.PreparationConfig(
++        parameters=nvfp4_params,
++        draft_snapshot=tmp_path,
++        geometry=QWEN4_35B_GEOMETRY,
++        snapshot_budget_bytes=plan.costs.state_row_bytes,
++    )
++    assert cfg.kv_cache_format == "nvfp4_4o6kv"
++
++
++@NVFP4_KV
++def test_validate_fails_closed_on_unsupported_format_arch_calibrated_scales_and_b12x(monkeypatch, tmp_path):
++    model = ResolvedModel(QWEN4_35B_RECIPE, QWEN4_35B_RECIPE.checkpoints[0])
++    args = parse_args(
++        ["export", model.checkpoint.alias, "--speculative-method", "dflash2", "--kv-cache-format", "nvfp4_4o6kv"],
++        recipes=recipes(),
++    )
++    nvfp4_params = preparation.resolve_parameters(model, args)
++
++    # 1. Bogus format fails closed.
++    with pytest.raises(UsageError, match="--kv-cache-format"):
++        derive(
++            model=QWEN4_35B_RECIPE,
++            gpus=(_gpu(0),),
++            selected=(0,),
++            parameters=replace(nvfp4_params, kv_cache_format="bogus"),
++        )
++
++    # 2. Non-SM120/SM121 fails closed.
++    with pytest.raises(UsageError, match="SM120/121"):
++        derive(
++            model=QWEN4_35B_RECIPE,
++            gpus=(_gpu(0, capability=(10, 3)),),
++            selected=(0,),
++            parameters=nvfp4_params,
++        )
++
++    # 3. SM121 (GB10) is accepted.
++    gb10_plan = derive(
++        model=QWEN4_35B_RECIPE,
++        gpus=(_gpu(0, capability=(12, 1)),),
++        selected=(0,),
++        parameters=nvfp4_params,
++    )
++    assert gb10_plan.parameters.kv_cache_format == "nvfp4_4o6kv"
++
++    # 4. Calibrated FP8 k_scale/v_scale checkpoint fails closed via inspect_replacement + validate().
++    _replacement_config(tmp_path)
++    (tmp_path / "model.safetensors.index.json").write_text(
++        json.dumps(
++            {
++                "weight_map": {
++                    "model.language_model.layers.3.self_attn.k_proj.k_scale": "model-00001.safetensors",
++                    "model.language_model.layers.3.self_attn.v_proj.v_scale": "model-00001.safetensors",
++                }
++            }
++        )
++    )
++    inspected = inspect_replacement(tmp_path, QWEN4_35B_RECIPE.checkpoints[0])
++    assert isinstance(inspected, Qwen38Checkpoint)
++    assert inspected.has_calibrated_kv_scales is True
++    with pytest.raises(UsageError, match="k_scale/v_scale"):
++        derive(
++            model=replace(QWEN4_35B_RECIPE, checkpoints=(inspected,)),
++            gpus=(_gpu(0),),
++            selected=(0,),
++            parameters=nvfp4_params,
++        )
++
++    # 5. Missing b12x format support fails closed during planning without binding a GPU device.
++    from b12x.attention import paged_kv_write, qsa
++
++    def no_device_plan(caps):
++        raise AssertionError("planning must not run the device-bound paged_kv_write plan")
++
++    monkeypatch.setattr(paged_kv_write, "plan", no_device_plan)
++    with monkeypatch.context() as patch:
++
++        def reject_format(**caps):
++            raise TypeError("cache_requirements() got an unexpected keyword argument 'kv_format'")
++
++        patch.setattr(qsa, "cache_requirements", reject_format)
++        with pytest.raises(UsageError, match="--kv-cache-format nvfp4_4o6kv"):
++            derive(model=QWEN4_35B_RECIPE, gpus=(_gpu(0),), selected=(0,), parameters=nvfp4_params)
++
++    # 6. A b12x geometry that omits the NVFP4 scale planes fails closed.
++    def reject_scale_pages(requirements):
++        raise ValueError("QSA geometry lacks NVFP4 (4o6kv) page scale fields: main_scale_dtype")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(qwen38_recipe, "nvfp4_page_scale_shapes", reject_scale_pages)
++        with pytest.raises(UsageError, match="--kv-cache-format nvfp4_4o6kv"):
++            derive(model=QWEN4_35B_RECIPE, gpus=(_gpu(0),), selected=(0,), parameters=nvfp4_params)
++
++
++def test_inspect_replacement_fails_closed_on_unreadable_weight_map(tmp_path):
++    _replacement_config(tmp_path)
++    index = tmp_path / "model.safetensors.index.json"
++    index.write_text('{"weight_map": {')
++    with pytest.raises(UsageError, match="weight map"):
++        inspect_replacement(tmp_path, QWEN4_35B_RECIPE.checkpoints[0])
++    index.write_text('{"weight_map": ["model.language_model.layers.3.self_attn.k_proj.k_scale"]}')
++    with pytest.raises(UsageError, match="weight_map must map"):
++        inspect_replacement(tmp_path, QWEN4_35B_RECIPE.checkpoints[0])
++    # A missing weight map (synthetic fixtures) stays uncalibrated rather than failing preparation.
++    index.write_text("{}")
++    assert inspect_replacement(tmp_path, QWEN4_35B_RECIPE.checkpoints[0]).has_calibrated_kv_scales is False
++
++
++@NVFP4_KV
++def test_qsa_state_storage_naming_disposable_ranges_and_codec_layout():
++    state_fp8 = QSAState.allocate(pages=2, slots=3, device=torch.device("cpu"), kv_heads=2, kv_format="fp8")
++    assert state_fp8.main_k_cache.shape == (2, 64, 2, 256)
++    assert state_fp8.main_k_cache.dtype == torch.float8_e4m3fn
++    assert not hasattr(state_fp8, "main_k_scales")
++    assert not hasattr(state_fp8, "main_v_scales")
++    assert state_fp8.page_bytes == 69_632
++
++    state_nv4 = QSAState.allocate(pages=2, slots=3, device=torch.device("cpu"), kv_heads=2, kv_format="nvfp4_4o6kv")
++    assert isinstance(state_nv4, NVFP4QSAState)
++    assert state_nv4.main_k_cache.shape == (2, 64, 2, 128)
++    assert state_nv4.main_k_cache.dtype == torch.uint8
++    assert state_nv4.main_v_cache.shape == (2, 64, 2, 128)
++    assert state_nv4.main_k_scales is not None and state_nv4.main_k_scales.shape == (2, 64, 2, 16)
++    assert state_nv4.main_k_scales.dtype == torch.uint8
++    assert state_nv4.main_v_scales is not None and state_nv4.main_v_scales.shape == (2, 64, 2, 16)
++    assert state_nv4.compressed_k_cache.shape == (2, 16, 128)
++    assert state_nv4.compressed_k_cache.dtype == torch.bfloat16
++    assert state_nv4.page_bytes == 40_960
++    assert set(state_nv4.qsa_binding_tensors()) == {
++        "main_k_cache",
++        "main_v_cache",
++        "main_k_scales",
++        "main_v_scales",
++        "compressed_k_cache",
++        "raw_k_ring",
++        "raw_logical_positions",
++        "raw_rope_positions",
++        "raw_interval_start_positions",
++    }
++
++    allocated = []
++    pinned = []
++
++    class FakeStorage:
++        def device_allocate(self, name, shape, dtype, *, group, maximum, units, pin_in_device=False):
++            allocated.append((name, shape, dtype, group, maximum, units))
++            if pin_in_device:
++                pinned.append(name)
++            return torch.zeros(shape, dtype=dtype)
++
++    resized = state_nv4.resize_pages_for_preparation(
++        8, storage=FakeStorage(), prefix="kv-3-", backed_pages=4
++    )
++    by_name = {name: (shape, dtype, group, maximum, units) for name, shape, dtype, group, maximum, units in allocated}
++    assert set(by_name) == {"kv-3-key", "kv-3-value", "kv-3-key-scales", "kv-3-value-scales", "kv-3-selector"}
++    assert by_name["kv-3-key"] == ((8, 64, 2, 128), torch.uint8, "KV_PAGES", 8, 4)
++    assert by_name["kv-3-value"] == ((8, 64, 2, 128), torch.uint8, "KV_PAGES", 8, 4)
++    assert by_name["kv-3-key-scales"] == ((8, 64, 2, 16), torch.uint8, "KV_PAGES", 8, 4)
++    assert by_name["kv-3-value-scales"] == ((8, 64, 2, 16), torch.uint8, "KV_PAGES", 8, 4)
++    assert by_name["kv-3-selector"] == ((8, 16, 128), torch.bfloat16, "KV_PAGES", 8, 4)
++    assert pinned == ["kv-3-selector"]
++
++    ranges = disposable_ranges(cache={3: resized})
++    scale_ptrs = {resized.main_k_scales.data_ptr(), resized.main_v_scales.data_ptr()}
++    assert scale_ptrs.issubset({ptr for ptr, _ in ranges})
++
++    # Verify CodecEncoding.BYTES for NVFP4 vs CodecEncoding.FP8_PAGE_512 for FP8.
++    for kv_format in ("fp8", "nvfp4_4o6kv"):
++        pool = HybridStatePool.allocate(
++            2, torch.device("cpu"), speculative_tokens=0, world_size=1,
++            geometry=QWEN4_35B_GEOMETRY, kv_cache_format=kv_format,
++        )
++        cache = {
++            layer: QSAState.allocate(
++                pages=2, slots=2, device=torch.device("cpu"), kv_heads=2, kv_format=kv_format,
++            )
++            for layer in QWEN4_35B_GEOMETRY.qsa_layers
++        }
++        buffers = {"state_pool": pool.backing}
++        regions = [
++            c.history_region(
++                buffers,
++                f"cache.{layer}.{name}",
++                getattr(value, name),
++                wire.PAGED_KEY_VALUE,
++                tokens_per_record=4 if name == "compressed_k_cache" else 1,
++            )
++            for layer, value in cache.items()
++            for name in value.page_field_names
++        ]
++        parsed = ParseDict(
++            qwen38_contract.prepare(
++                {}, buffers, pool, page_tokens=64, draft_lag=None, regions=regions,
++            ),
++            wire.ModelContract(),
++        )
++        by_buffer = {f.buffer: c.CodecEncoding(f.encoding) for f in parsed.cache.codec_layout.fields if f.buffer != "state_pool"}
++        for layer in QWEN4_35B_GEOMETRY.qsa_layers:
++            if kv_format == "fp8":
++                assert by_buffer[f"cache.{layer}.main_k_cache"] == c.CodecEncoding.FP8_PAGE_512
++                assert by_buffer[f"cache.{layer}.main_v_cache"] == c.CodecEncoding.FP8_PAGE_512
++                assert f"cache.{layer}.main_k_scales" not in by_buffer
++            else:
++                assert by_buffer[f"cache.{layer}.main_k_cache"] == c.CodecEncoding.BYTES
++                assert by_buffer[f"cache.{layer}.main_v_cache"] == c.CodecEncoding.BYTES
++                assert by_buffer[f"cache.{layer}.main_k_scales"] == c.CodecEncoding.BYTES
++                assert by_buffer[f"cache.{layer}.main_v_scales"] == c.CodecEncoding.BYTES
++            assert by_buffer[f"cache.{layer}.compressed_k_cache"] == c.CodecEncoding.BFLOAT16
++
++
++@NVFP4_KV
++def test_identity_preserves_fp8_and_distinguishes_nvfp4():
++    manifest = SimpleNamespace(
++        geometry=QWEN4_35B_GEOMETRY,
++        headers_sha256="headers-sha",
++        metadata_sha256={"config.json": "config-sha"},
++    )
++    fp8_cfg = bootstrap.PreparationConfig(geometry=QWEN4_35B_GEOMETRY)
++    nvfp4_cfg = bootstrap.PreparationConfig(
++        parameters=replace(fp8_cfg.parameters, kv_cache_format="nvfp4_4o6kv"),
++        geometry=QWEN4_35B_GEOMETRY,
++    )
++    fp8_id = bootstrap._identity(manifest, 1, config=fp8_cfg)
++    nvfp4_id = bootstrap._identity(manifest, 1, config=nvfp4_cfg)
++    assert fp8_id != nvfp4_id
++
++
++_FP8_QSA_FIELDS = (
++    "main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring",
++    "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions",
++)
++
++
++def _benchmark_caps(**overrides):
++    from b12x.attention import qsa
++
++    fields = {
++        "device": "cuda:0", "max_batch": 1, "kv_dtype": torch.uint8, "max_raw_state_slots": 2,
++        "max_q_rows": 4, "max_seq_len": 256, "num_main_cache_pages": 8,
++        "num_compressed_cache_pages": 8, "main_page_size": 64, "compressed_page_size": 16,
++        "max_speculative_tokens": 0, "position_axes": 3, "q_heads": 24, "kv_heads": 2,
++        "mrope_sections": (11, 11, 10), "mrope_interleaved": True,
++    }
++    fields.update(overrides)
++    return qsa.Caps(**fields)
++
++
++def _benchmark_inputs(state, caps):
++    binding = {
++        **state.qsa_binding_tensors(),
++        "main_block_table": torch.full((1, 4), -1, dtype=torch.int32),
++        "compressed_block_table": torch.full((1, 4), -1, dtype=torch.int32),
++        "raw_state_slot_ids": torch.full((1,), -1, dtype=torch.int64),
++        "index_q_norm_weight": torch.ones(128, dtype=torch.float32),
++        "index_k_norm_weight": torch.ones(128, dtype=torch.float32),
++        "rope_cos": torch.ones(256, 32, dtype=torch.float32),
++        "rope_sin": torch.zeros(256, 32, dtype=torch.float32),
++        "output": torch.empty(4, 24, 256, dtype=torch.bfloat16),
++        "selected_positions": torch.full((4, 2051), -1, dtype=torch.int32),
++    }
++    dynamic = {
++        "query": torch.empty(4, 24, 256, dtype=torch.bfloat16),
++        "index_query": torch.empty(4, 4, 128, dtype=torch.bfloat16),
++        "raw_index_key": torch.empty(4, 128, dtype=torch.bfloat16),
++        "request_ids": torch.full((4,), -1, dtype=torch.int64),
++        "query_positions": torch.full((4,), -1, dtype=torch.int64),
++        "rope_positions": torch.full((4, 3), -1, dtype=torch.int64),
++        "sequence_lengths": torch.zeros(1, dtype=torch.int32),
++        "query_start_loc": torch.zeros(2, dtype=torch.int32),
++        "num_accepted_tokens": torch.zeros(1, dtype=torch.int32),
++        "is_prefilling": torch.zeros(1, dtype=torch.bool),
++    }
++    return QSABenchmarkInputs(caps, binding, dynamic, max_history_pages=2)
++
++
++def test_fp8_qsa_state_binding_and_benchmark_inputs_expose_only_fp8_tensors():
++    state = QSAState.allocate(pages=2, slots=3, device=torch.device("cpu"), kv_heads=2, kv_format="fp8")
++    assert set(state.__dataclass_fields__) == set(_FP8_QSA_FIELDS)
++    assert set(state.qsa_binding_tensors()) == set(_FP8_QSA_FIELDS)
++    assert all(isinstance(value, torch.Tensor) for value in state.qsa_binding_tensors().values())
++    assert not hasattr(state, "main_k_scales") and not hasattr(state, "main_v_scales")
++    assert state.kv_format == "fp8"
++    assert state.page_field_names == ("main_k_cache", "main_v_cache", "compressed_k_cache")
++
++    bench = _benchmark_inputs(state, _benchmark_caps(kv_dtype=torch.float8_e4m3fn))
++    assert set(bench.binding) == set(_FP8_QSA_FIELDS) | {
++        "main_block_table", "compressed_block_table", "raw_state_slot_ids",
++        "index_q_norm_weight", "index_k_norm_weight", "rope_cos", "rope_sin",
++        "output", "selected_positions",
++    }
++    assert all(isinstance(value, torch.Tensor) for value in bench.binding.values())
++    assert bench.binding["main_k_cache"].dtype == torch.float8_e4m3fn
++    assert bench.binding["main_k_cache"].shape == (3, 64, 2, 256)
++
++
++@NVFP4_KV
++def test_qsa_benchmark_inputs_initializes_nvfp4_caches_and_finite_scales():
++    state = QSAState.allocate(pages=1, slots=2, device=torch.device("cpu"), kv_heads=2, kv_format="nvfp4_4o6kv")
++    bench = _benchmark_inputs(state, _benchmark_caps(kv_format="nvfp4_4o6kv"))
++    assert bench.binding["main_k_cache"].shape == (3, 64, 2, 128)
++    assert bench.binding["main_k_scales"].shape == (3, 64, 2, 16)
++    assert bench.binding["main_v_scales"].shape == (3, 64, 2, 16)
++    for name in ("main_k_scales", "main_v_scales"):
++        decoded = bench.binding[name].view(torch.float8_e4m3fn).float()
++        assert torch.isfinite(decoded).all()
++        assert (decoded > 0).all()
++
++
++@NVFP4_KV
++def test_prepared_attention_disables_fused_mrope_write_and_passes_nvfp4_scales(monkeypatch):
++    from b12x.attention import paged_kv_write
++
++    state = QSAState.allocate(pages=2, slots=2, device=torch.device("cpu"), kv_heads=2, kv_format="nvfp4_4o6kv")
++    attn = object.__new__(PreparedAttention)
++    attn.kv_format = "nvfp4_4o6kv"
++    attn.nvfp4_kv = True
++    attn.state = state
++    attn.writer = object()
++    attn.constants = {}
++    assert attn._can_fuse_mrope_kv_write(torch.zeros((4, 1024), dtype=torch.bfloat16), SimpleNamespace()) is False
++
++    calls = []
++    monkeypatch.setattr(paged_kv_write, "run", lambda plan, **kwargs: calls.append((plan, kwargs)))
++    key = torch.zeros((4, 2, 256), dtype=torch.bfloat16)
++    val = torch.zeros((4, 2, 256), dtype=torch.bfloat16)
++    slots = torch.zeros((4,), dtype=torch.int64)
++    attn._run_kv_write_runtime(key, val, slots)
++    assert len(calls) == 1
++    plan, kwargs = calls[0]
++    assert plan is attn.writer
++    assert kwargs["k_scales"] is state.main_k_scales
++    assert kwargs["v_scales"] is state.main_v_scales
++    assert "k_scale" not in kwargs and "v_scale" not in kwargs
+diff --git a/tests/recipes/test_qwen4_tether.py b/tests/recipes/test_qwen4_tether.py
+index 1b0f223..36cfd15 100644
+--- a/tests/recipes/test_qwen4_tether.py
++++ b/tests/recipes/test_qwen4_tether.py
+@@ -121,6 +121,14 @@ def test_tether_cli(tmp_path):
+         params.validate(replace(ctx, world_size=2))
+     with pytest.raises(UsageError, match="Tether draft options"):
+         replace(params, speculation=replace(params.speculation, method="dflash2")).validate(ctx)
++    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
++    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
++
++    packed = replace(params, kv_cache_format="nvfp4_4o6kv")
++    with pytest.raises(UsageError, match="Tether requires FP8 target KV"):
++        packed.validate(replace(ctx, root=packed))
++    with pytest.raises(ValueError, match="Tether requires FP8 target KV"):
++        PreparationConfig(parameters=packed, draft_snapshot=tmp_path, geometry=QWEN4_35B_GEOMETRY)
+ 
+ 
+ def test_tether_kv_split_schedule():
+diff --git a/tests/reference/test_checkpoint_state.py b/tests/reference/test_checkpoint_state.py
+index 72fd92d..4249432 100644
+--- a/tests/reference/test_checkpoint_state.py
++++ b/tests/reference/test_checkpoint_state.py
+@@ -12,7 +12,7 @@ import torch
+ from qualify.checkpoint_state import checkpoint_transfer_checks
+ 
+ 
+-def fixture(consumed, accepted):
++def fixture(consumed, accepted, *, nvfp4=False):
+     slot, live, frozen = 2, 3, 5
+     pages = [1, 4, 2]
+     page = pages[consumed // 64]
+@@ -31,12 +31,21 @@ def fixture(consumed, accepted):
+         raw_k_ring=torch.arange(5 * 4 * 2, dtype=torch.float32).reshape(5, 4, 2),
+         raw_rope_positions=torch.arange(5 * 4 * 3).reshape(5, 4, 3),
+     )
+-    for name, source in (("raw_keys", cache.raw_k_ring[live]),
+-                         ("raw_positions", cache.raw_logical_positions[live]),
+-                         ("raw_rope", cache.raw_rope_positions[live]),
+-                         ("boundary_key", cache.main_k_cache[page]),
+-                         ("boundary_value", cache.main_v_cache[page]),
+-                         ("boundary_selector", cache.compressed_k_cache[page])):
++    boundary = [("raw_keys", cache.raw_k_ring[live]),
++                ("raw_positions", cache.raw_logical_positions[live]),
++                ("raw_rope", cache.raw_rope_positions[live]),
++                ("boundary_key", cache.main_k_cache[page]),
++                ("boundary_value", cache.main_v_cache[page]),
++                ("boundary_selector", cache.compressed_k_cache[page])]
++    if nvfp4:
++        cache.main_k_scales = torch.arange(5 * 64 * 2, dtype=torch.uint8).reshape(5, 64, 2)
++        cache.main_v_scales = torch.arange(5 * 64 * 2, dtype=torch.uint8).reshape(5, 64, 2) + 1
++        cache.page_field_names = ("main_k_cache", "main_v_cache", "main_k_scales", "main_v_scales",
++                                  "compressed_k_cache")
++        boundary += [("boundary_key_scales", cache.main_k_scales[page]),
++                     ("boundary_value_scales", cache.main_v_scales[page])]
++    # FP8 stub callers omit page_field_names; the qualification fallback supplies the FP8 triple.
++    for name, source in boundary:
+         regions["qsa.3." + name] = torch.zeros((40, *source.shape), dtype=source.dtype)
+         regions["qsa.3." + name][frozen].copy_(source)
+     regions["qsa.3.raw_positions"][frozen, -1] = -1
+@@ -82,6 +91,36 @@ def test_short_instruction_endpoints(consumed):
+     assert all(checkpoint_transfer_checks(pool, caches, **args).values())
+ 
+ 
++def test_check_key_set_is_endpoint_independent():
++    pool, caches, args = fixture(66, 1)
++    expected = set(checkpoint_transfer_checks(pool, caches, **args))
++    for consumed in (1, 2, 3, 10, 15, 63, 65, 66, 67, 127):
++        pool, caches, args = fixture(consumed, 1)
++        assert set(checkpoint_transfer_checks(pool, caches, **args)) == expected
++    # A tail shorter than the selector record width still compares as an empty, equal page slice.
++    pool, caches, args = fixture(1, 1)
++    assert checkpoint_transfer_checks(pool, caches, **args)["qsa.3.boundary_selector"]
++
++
++def test_nvfp4_scale_pages_compare_and_detect_corruption():
++    pool, caches, args = fixture(66, 1, nvfp4=True)
++    checks = checkpoint_transfer_checks(pool, caches, **args)
++    assert all(checks.values())
++    assert {"qsa.3.boundary_key_scales", "qsa.3.boundary_value_scales"} <= set(checks)
++    pool.region("qsa.3.boundary_value_scales")[5, 0, 0] += 1
++    assert not checkpoint_transfer_checks(pool, caches, **args)["qsa.3.boundary_value_scales"]
++
++
++@pytest.mark.parametrize("consumed", [65, 66, 67, 127])
++def test_nvfp4_and_fp8_datapaths_share_page_checks(consumed):
++    pool, caches, args = fixture(consumed, 2)
++    fp8 = checkpoint_transfer_checks(pool, caches, **args)
++    pool, caches, args = fixture(consumed, 2, nvfp4=True)
++    nvfp4 = checkpoint_transfer_checks(pool, caches, **args)
++    assert set(nvfp4) - set(fp8) == {"qsa.3.boundary_key_scales", "qsa.3.boundary_value_scales"}
++    assert all(nvfp4.values())
++
++
+ def test_rejected_tags_and_nonzero_history_padding_fail():
+     pool, caches, args = fixture(67, 8)
+     pool.region("qsa.3.raw_positions")[5, -1] = 67

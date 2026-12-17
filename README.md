@@ -2,7 +2,7 @@
 
 Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `http://127.0.0.1:8888/v1`. This variant of Actu4l-Human/Qwen4 replaces its TensorFold Docker build with [Hyperflare](https://github.com/NVIDIA/hyperflare-inference). No Docker, Zig, TensorFold or TensorFlow installation is needed.
 
-**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/8b3f1bccb15081df973e6d62da1f382de5937c57/docs/models/qwen38.md) and the two patches below. `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
+**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/8b3f1bccb15081df973e6d62da1f382de5937c57/docs/models/qwen38.md) and the [compatibility patches](#prepare-from-the-pinned-checkpoint). `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
 
 [Benchmarks: Hyperflare vs. TensorFold](#benchmarks-hyperflare-vs-tensorfold) · [DFlash2 setup](#single-lane-gb10-performance-profile) · [Images, video and PDFs](#images-video-and-pdfs) · [Experiment results](BENCHMARKS.md)
 
@@ -18,12 +18,14 @@ install -m 600 .env.example .env
 ./start.sh
 ```
 
-The defaults serve one request at a time on `127.0.0.1:8888`. You don't need to copy another Spark's `.env`, paths, references, keys or model files. `./start.sh --dry-run` previews the plan without installing, downloading or starting anything.
+The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. It uses `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9), packed short-text prefill and batch-dependent verification on stock Flare. The 262,144-token KV budget is shared. [Why two vision slots?](#concurrent-media)
+
+`./start.sh --dry-run` previews the plan without installing, downloading or starting anything. The default converts eligible target projections to MXFP8 during preparation; this can change answers. Set `FLARE_PROFILE=dflash2` for original target precision or `FLARE_PROFILE=mtp` for the previous lower-memory default. Existing `.env` settings still take precedence.
 
 **What to expect on first use:**
 
 1. The launcher installs the verified Flare 0.7.5 binary and builds the pinned exporter under `work/spark-0.7.5/`. If Ubuntu build packages or the CUDA 13 toolkit are missing, it shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
-2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
+2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
 ### First use and requests
@@ -51,12 +53,17 @@ The [installer](tools/qwen4_setup.py) fetches [Hyperflare 0.7.5](https://github.
 - [Preparation dependencies](patches/hyperflare-prepare-deps.patch): verify hashes for isolated ARM64 build dependencies, use Pillow 13 and remove the unused Accelerate dependency, including the Transformers `torch` extra.
 - [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch): require lossless FP32-to-BF16 conversion of the embedding scale and preserve separate NVFP4 expert gate/up scales with a shared input scale.
 - [Sparse attention](patches/hyperflare-qwen4-kv-tail.patch): prevent reads of unused, potentially non-finite KV entries past the live context.
+- The default `exporter-packed` build combines [packed short-text prefill](patches/hyperflare-qwen4-packed.patch) with [drafter selection](patches/hyperflare-qwen4-drafters.patch). It checks the selected drafter's pinned configuration and weight hashes and includes the draft in the core identity.
+- Experimental [four-bit target KV](patches/hyperflare-qwen4-nvfp4-kv.patch) uses a separate exporter. It does not change an existing core.
+- [Experimental FlashInfer kernels](BENCHMARKS.md#flashinfer-kernel-trials) replace only the `b12x` subpackage inside a separate, unpublished build directory before installation. The installer checks the final tree digest. They do not upgrade the release environment in place.
 
 Preparation checks the [pinned checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/2925ce097da1f7840a408eb57cc64f5460ef07f2) and creates a separate view of its ModelOpt shards and compatible tokenizer. It never runs model-repository Python or rewrites the original files. Ignition prepares vision and, for MTP, quantizes the BF16 draft experts to NVFP4. To work offline after setup, set `HF_HUB_OFFLINE=1`; missing tools or checkpoint files then require an online run.
 
 ### Already have a signed Qwen4 core?
 
 Set `FLARE_CORE` in `.env` to the absolute primary file of a single-GPU GB10 export, not a raw model shard. Keep the companions in place. If signed elsewhere, set `FLARE_PUBLISHER_KEYS` to the publisher's **public** profile. `./start.sh` can install just the native CLI and skip the exporter and checkpoint. Confirm the signer and model before accepting: the served name alone does not identify the weights.
+
+Match `FLARE_PROFILE` and `PARALLEL` to an explicit core. To keep the previous single-lane MTP setup, set `FLARE_PROFILE=mtp` and `PARALLEL=1`. To reuse a previous one-slot MXFP8 batch export, set `DFLASH_DRAFTER=radixark`, `DFLASH_IMAGE_SLOTS=1`, `PACKED_PREFILL=0` and `DFLASH_ALPHA=1.5` with the original lane count. The new default does not silently reuse an incompatible record. To adopt it, stop the old server, leave `FLARE_CORE` unset and prepare the new profile; with `PREPARE=0` run `scripts/prepare.sh` explicitly. A custom `IGNITION_BIN` needs the packed and drafter patches.
 
 **Upgrading an older installation?** Stop it using its original settings. Keep the old tools, signed cores, companions and state for rollback. To use automatic setup, remove `FLARE_BIN`, `IGNITION_BIN` and `FLARE_CORE` overrides from both `.env` and the shell and select a fresh private `STATE_DIR`. Re-export each profile for the [new speculative structured output and strict tool support](https://github.com/NVIDIA/hyperflare-inference/pull/1008). To keep an existing manual installation instead, specify both executables and its original `STATE_DIR` in `.env` rather than relying on a previous shell's `PATH`.
 
@@ -128,17 +135,25 @@ scripts/prepare.sh
 ./start.sh --foreground
 ```
 
-The pinned recipe downloads [RadixArk's DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) into `$HF_CACHE/hub` for managed preparation. A custom `IGNITION_BIN` uses its own `paths.hub_cache`. Both profiles use seven draft positions, MXFP8 draft projections, an NVFP4 draft head and adaptive verification (alpha 1.5, up to seven verification rows for one active lane). Only `dflash2-mxfp8` also converts eligible BF16 **target** projections, including the vocabulary head. The source checkpoint stays unchanged. The target still verifies proposals, but conversion can change answers. Test your prompts before switching.
+`dflash2` and `dflash2-head` use [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) by default. `dflash2-mxfp8` uses Dari Agent. Managed preparation downloads the drafter into `$HF_CACHE/hub`; a custom `IGNITION_BIN` uses its own `paths.hub_cache`. DFlash2 profiles use seven draft positions, MXFP8 draft projections, an NVFP4 draft head and adaptive verification (alpha 1.5 and a seven-row limit on one lane). `dflash2-head` converts only the **target** vocabulary projection to MXFP8. `dflash2-mxfp8` converts all eligible target projections, including that head. The source checkpoint stays unchanged, but target conversion can change answers.
 
-DFlash2 keeps the 19.1 GiB embedding table in RAM. GPU prefix reuse remains enabled; host and disk prefix retention are disabled. Use `mtp` for a smaller memory footprint. For all managed directory exports, Linux read-ahead overlaps loading the embedding table with Flare's full weight verification. Explicit `FLARE_CORE` paths and packed cores skip this optimization.
+To test an alternative, stop the server and change **one** export setting in `.env`, then run `./start.sh --dry-run` to see the planned core and `./start.sh` to prepare it. Leave `FLARE_CORE` unset. Changing the drafter, target profile, chunk size or deterministic reduction mode selects a separate core. Restore the previous settings to select the previous core. A custom exporter must already include the patches for the chosen options. Check [measured results and model terms](BENCHMARKS.md#gb10-optimization-trials) before switching.
+
+For **single-client tool use**, try `FLARE_PROFILE=dflash2-mxfp8` with `DFLASH_DRAFTER=dari` and `PARALLEL=1`. With the pinned kernels this cut median tool-selection time from 1.376 to 0.724 seconds. The optional `B12X_PROFILE=gb10` build cut it to 0.668 seconds and saved 522 MiB, but did not show a general coding speedup on held-out prompts. See [combined single-lane results](BENCHMARKS.md#combined-single-lane-results) for the quality and long-context checks.
+
+DFlash2 keeps the 19.1 GiB embedding table in RAM. GPU prefix reuse remains enabled; host and disk prefix retention are disabled. Use `mtp` for a smaller memory footprint. For managed directory exports with one table, Linux read-ahead overlaps loading the embedding table with Flare's full weight verification. Explicit `FLARE_CORE` paths and packed core files skip this optimization.
+
+`tether-mxfp8` is a separate experiment with the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether/tree/c394ae253056d411d9d504c40720f21747ad2074). It uses the trained n-gram projection, seven proposals and all eligible target conversions. Flare reported **38.1 GiB** of RAM for its two embedding channels. Leave `DFLASH_DRAFTER`, `B12X_PROFILE`, `PACKED_PREFILL` and `KV_CACHE_FORMAT` at their defaults. Preparation downloads and verifies the two Tether files separately from the original model. It was slower on ordinary prompts than the regular MXFP8 profile.
 
 For multi-turn use, keep prior messages intact: changing only the end of one large message did not reliably reuse its prefix, while appending chat turns did. See [quality and retrieval checks](#quality-and-retrieval-checks) for the limits of the tested profiles.
 
 If you often revisit several long documents on an otherwise idle GB10, try `./start.sh --context 1048576` after stopping the previous server. On the tested single-lane cores this reserved 10.7 GiB of KV memory instead of 2.7 GiB. Eight histories totaling 518,380 input tokens stayed hot in this configuration; median follow-up time to first token fell from 11.04 s to 0.13 s. **It did not speed up first reads.** Memory is shared across clients; keep the smaller default if capacity is tight. See [long-history measurements](BENCHMARKS.md#long-document-histories-and-shared-kv).
 
+If memory is the constraint, `KV_CACHE_FORMAT=nvfp4_4o6kv` with RadixArk reduces the reported full-context cache from 10.7 to 6.3 GiB. It needs a new core and was **slower on first reads**. Keep FP8 for speed. See the [equal-memory and long-context comparison](BENCHMARKS.md#four-bit-kv-cache).
+
 ## Concurrent requests on one GB10
 
-For multiple active clients, stop the server first and export a batch core. Choose `PARALLEL=1` for single-request speed or `2`–`8` to reduce queueing under concurrent load. More lanes improve aggregate throughput but can slow each individual stream. They share the KV token budget. A DFlash2 batch core reserves one vision slot by default; additional image-bearing requests queue.
+The default batch core has eight lanes. Choose `PARALLEL=1` for a dedicated single-request core or `2`–`8` to reduce queueing under load. More lanes can slow individual streams. They share the KV token budget. Stop the server before preparing a different core. For example, to keep the target's original precision with eight lanes:
 
 ```bash
 export FLARE_PROFILE=dflash2 PARALLEL=8
@@ -148,19 +163,41 @@ scripts/prepare.sh
 
 The batch profile uses Flare's full packed verification catalog. The seven-row limit is a **total** budget, so applying it to eight lanes would prevent useful speculation. You can serve fewer active lanes than the prepared capacity, for example `./start.sh --parallel 4`. To increase capacity beyond the current batch export, stop and prepare again with the larger `PARALLEL` value.
 
-Each DFlash2 profile records its single-lane core in `$STATE_DIR/core-<profile>.path` and the latest batch core in `$STATE_DIR/core-<profile>-batch.path`. Switching back to `PARALLEL=1` selects the original single-lane export. MTP still uses `core.path`. Set `PREPARE=0` to fail instead of automatically exporting a missing core.
+The default record is `$STATE_DIR/core-dflash2-mxfp8-dari-batch-packed-images2.path`. `--parallel 1` selects `core-dflash2-mxfp8-dari.path` without packing or a batch vision buffer. The two records never substitute for each other. An **explicit** `PACKED_PREFILL=1` requires at least two lanes. MTP still uses `core.path`. Set `PREPARE=0` to fail instead of automatically exporting a missing core.
+
+For **independent short text requests**, `PACKED_PREFILL=1` prepares a separate batch core. With eight simultaneous 93–97-token prompts, median time to first content fell from 466 ms to 181 ms and aggregate output rose from 143 to 312 tokens/s. The same improvement did not carry over to long prompts. See [packed short text](BENCHMARKS.md#packed-short-text) for queueing, quality and latency tradeoffs.
+
+The effective **concurrent image and agent defaults** are shown below. With managed preparation, leave `FLARE_CORE` and `IGNITION_BIN` unset. You do not need to copy these overrides into `.env`; leave them commented to switch profiles or lane counts automatically.
+
+```dotenv
+FLARE_PROFILE=dflash2-mxfp8
+PARALLEL=8
+DFLASH_IMAGE_SLOTS=2
+DFLASH_DRAFTER=dari
+PACKED_PREFILL=1
+DFLASH_ALPHA=1:1.5,2:1.5,4:1.0,8:0.8
+```
+
+With **one** vision slot, this drafter and schedule reduced median agent tool-selection time from 1.354 to 0.657 s. They did **not** reliably improve ordinary generation, and the local quality score fell from 14/22 to 13/22. The optional shared-prefix runtime is separate; don't set a wait on the stock binary. See [combined eight-lane results](BENCHMARKS.md#combined-eight-lane-results).
+
+
+### Multiple answers to one prompt
+
+On a batch server, ask for multiple samples in **one buffered request** rather than uploading the same long prompt repeatedly:
+
+```bash
+python3 tools/client.py --choices 4 --temperature 0.8 'Suggest a short title for an essay on urban beekeeping.'
+```
+
+This sends chat `n=4`. It does not combine different questions or guarantee four distinct answers. The CLI prints choices in index order and reports total output usage once; use `--stream` for a single answer instead. With four answers to the same 8K-token prompt, median completion time fell from 5.71 s to 1.57 s on the [tested eight-lane core](BENCHMARKS.md#one-prompt-or-several). No custom server or re-export is needed if a suitable batch core is already available.
+
+For **different** questions over a common system message, the [experimental shared-prefix runtime](BENCHMARKS.md#isolated-runtime-build) can share GPU prefill across independent requests. On four staggered requests with 27K shared tokens, the burst took 4.90 s instead of 17.34 s **after graph calibration**. It did not help the same workload with a cold scheduler. See the [calibration overhead and isolation checks](BENCHMARKS.md#different-questions-sharing-a-27k-token-prefix) before opting in.
 
 ### Concurrent media
 
-Keep the default **one vision slot** for mostly text traffic. For simultaneous media requests, benchmark two slots on an eight-lane core against your workload. More slots do not necessarily improve [text throughput](#eight-lane-throughput). Slots are per request, not per frame or page, so they do not accelerate a single request containing several pictures. The setting applies to both DFlash2 profiles. Use the same values during preparation and serving, with `FLARE_CORE` unset.
+A vision slot is one **request** containing images, not one frame or page. The default reserves two slots, so additional image-bearing requests queue. In the [slot comparison](BENCHMARKS.md#replication-and-capacity-choice), two slots improved rotating-media throughput by 10.6% over one and had the lowest p95 first-token latency. More slots did not reliably improve mixed workloads. In the [new two-slot comparison](BENCHMARKS.md#two-vision-slots-matched-to-the-previous-mixed-release-run), the default answered 359/360 graded questions and reduced total burst time from 340.56 to 330.91 s versus the retested release.
 
-```bash
-export FLARE_PROFILE=dflash2-mxfp8 PARALLEL=8 DFLASH_IMAGE_SLOTS=2
-scripts/prepare.sh
-./start.sh --foreground
-```
-
-Each additional vision buffer costs about 80 MiB. These cores have separate `core-<profile>-batch-images<N>.path` records, so setting `DFLASH_IMAGE_SLOTS=1` restores the previous batch selection. Single-lane and MTP selection are unchanged. See the [concurrency and quality measurements](BENCHMARKS.md#concurrent-image-slots) before trading memory for throughput.
+For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a different batch export; use the same settings for preparation and launch. The slot count does not speed up a single request with multiple pictures.
 
 ## Benchmarks: Hyperflare vs TensorFold
 
@@ -285,13 +322,22 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. mDNS advertising is off. |
 | `FLARE_API_KEY_FILE` | Optional owner-only regular file (`chmod 600`) containing one printable bearer key. Use this setting rather than a separate `server.api_key` in Flare's config so the probe has the same credential. |
 | `SERVED_NAME` | `Qwen4-35B-A3B-Unbound-NVFP4`. Override when intentionally using another Qwen4 core. |
-| `PARALLEL`, `--parallel` | 1, up to 8. Used at export and launch. To increase beyond the prepared capacity, stop and re-export with the larger value. |
-| `DFLASH_IMAGE_SLOTS` | 1. DFlash2 batch exports accept 1 through `PARALLEL` image-bearing requests concurrently. This selects an export, not a runtime override. |
+| `PARALLEL`, `--parallel` | 8 on `dflash2-mxfp8`, 1 otherwise. Range 1–8. To increase beyond the prepared capacity, stop and re-export with the larger value. |
+| `DFLASH_IMAGE_SLOTS` | 2 on MXFP8 DFlash2 batches, 1 on other batches. Range 1 through `PARALLEL`. Selects an export, not a runtime override. |
 | `CONTEXT`, `--context` | 262144 **shared** KV tokens (`--kv-cache-limit`), not a per-request allocation. Actual capacity depends on the prepared core and free memory. |
 | `FLARE_CORE`, `--core` | Explicit primary `.safetensors` path instead of the local export record. |
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
 | `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |
-| `FLARE_PROFILE` | `mtp` (default), `dflash2` (original target precision), or `dflash2-mxfp8` (opt-in target conversion). |
+| `FLARE_PROFILE` | `dflash2-mxfp8` (default, all eligible target projections), `mtp` (lower memory), `dflash2` (original target precision), `dflash2-head` (MXFP8 target head only), or `tether-mxfp8` (experimental Tether). |
+| `DFLASH_ALPHA` | Runtime only. `1:1.5,2:1.5,4:1.0,8:0.8` on MXFP8 DFlash2 batches, `1.5` otherwise. Positive scalar or increasing `max_batch:alpha` pairs. First covering limit wins; larger batches use the last exponent. Apply with `./start.sh restart`. |
+| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `quant-mind`, `blackwellboy` or `incoai`. Changing drafters requires another download and export. |
+| `PREFILL_CHUNK_SIZE` | DFlash2 export: `4096` (default) or `8192`. This is the prompt work per step, not the context budget. |
+| `B12X_DYNAMIC_DETERMINISTIC_OUTPUT` | DFlash2 export: `0` (default) or `1` for deterministic dynamic MoE reductions. Not a guarantee of repeatable text. |
+| `PACKED_PREFILL` | On for `dflash2-mxfp8` batches with pinned kernels and FP8 KV, off otherwise. `1` explicitly requires batch preparation; `0` disables it. Packs short text up to 128 tokens per request. Long and image prompts use the normal path. |
+| `KV_CACHE_FORMAT` | `fp8` (default). `nvfp4_4o6kv` changes target K/V precision. Experimental RadixArk DFlash2 only; cannot be combined with packed prefill. |
+| `B12X_PROFILE` | `pinned` (default), `qsa`, `gb10`, `gb10-tc` or `gb10-pipeline`. Experimental variants require managed preparation (`IGNITION_BIN` unset), DFlash2, standard prefill and FP8 KV. Each uses its own exporter, kernel cache and core record. |
+| `PREFIX_COALESCE_MS` | `0` (off). A positive maximum wait up to 15000 requires a coalescing-capable custom `FLARE_BIN` and at least two lanes. Not supported by stock 0.7.5. |
+| `SCHEDULER_COST_CACHE` | `1`. Set to `0` for independent benchmark runs: skip persistent graph timing reads and writes. GPU prompt reuse is unaffected. |
 | `FLARE_BIN`, `IGNITION_BIN` | Unset: use pinned project-local tools. Set an absolute path or a command name to use your own executable instead. A custom exporter needs `hf` beside it or on `PATH` for downloads. |
 | `STATE_DIR`, `HF_CACHE` | Private `${XDG_STATE_HOME:-$HOME/.local/state}/qwen4-hyperflare` and Hub home `${HF_HOME:-$HOME/.cache/huggingface}`. A custom exporter uses its own Flare configuration for cores and signing. |
 | `CUDA_HOME`, `HF_HUB_OFFLINE` | Toolkit root (normally `/usr/local/cuda`); `HF_HUB_OFFLINE=1` prevents tool and model downloads. |

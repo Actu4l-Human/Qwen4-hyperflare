@@ -64,6 +64,18 @@ class BenchAgentsTests(unittest.TestCase):
         r.usage = {'prompt_tokens': 50, 'completion_tokens': 25}
         self.assertTrue(bench.timing(r)['valid'])
 
+    def test_speed_summary_separates_phases_and_incomplete_timings(self):
+        rows = [
+            dict(phase='tools', exact=True, timing=dict(valid=True, wall_s=1., server_decode_tps=115.)),
+            dict(phase='tools', exact=False, timing=dict(valid=True, wall_s=3., server_decode_tps=85.)),
+            dict(phase='tools', exact=True, timing=dict(valid=False, wall_s=0.01, server_decode_tps=999.)),
+            dict(phase='edit_replay', exact=False, timing=dict(valid=True, wall_s=4., server_decode_tps=None)),
+        ]
+        summary = bench.phase_stats(rows)
+        self.assertEqual(summary['tools'], dict(timed=2, exact=2, total=3, median_wall_s=2., median_decode_tps=100.))
+        self.assertEqual(summary['edit_replay']['median_wall_s'], 4.)
+        self.assertIsNone(summary['edit_replay']['median_decode_tps'])
+
     def test_untrusted_reply_does_not_change_replayed_request_or_receipt(self):
         seen = []
         sentinel = 'UNTRUSTED_OUTPUT_NOT_IN_RECEIPT'

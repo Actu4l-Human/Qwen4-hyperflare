@@ -18,10 +18,32 @@ from spark_prereqs import ensure_prerequisites
 PROJECT = Path(__file__).resolve().parents[1]
 HYPERFLARE = '395a4a2185b16318098862e7cdcdc34799d68de8'
 RECIPES = '8b3f1bccb15081df973e6d62da1f382de5937c57'
+GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
+# Commit plus a digest of the exact b12x source tree used in each benchmark.
+KERNELS = {
+    'exporter-qsa': ('6ef5eec05c32efae57d29138401d9c89e6d78ccb',
+                     '6ae4bc1617b24e933c39c83417fc18156eec34aef181d61eaf3e4e99584e329d'),
+    'exporter-gb10': (GB10, '7435a70b45192b94b08cb7a6ef6b112504f08ac926df6f964727794a4c57391b'),
+    'exporter-gb10-tc': (GB10, 'c14212e1d5674fa8e8577c03da1c8a483b62843c00e3d3f95233543c91d193bf'),
+    'exporter-gb10-pipeline': (GB10, 'c8de5164021bec7857d60c72d88a4b6bb29aaf735054d8e8651bb90ae3e49c43'),
+}
+# These are independent ports against the patched release, not a moving upstream branch.
+EXPORTERS = {
+    'exporter': (),
+    'exporter-drafters': ('drafters',),
+    'exporter-packed': ('packed', 'drafters'),
+    'exporter-nvfp4-kv': ('nvfp4-kv',),
+    **{component: ('drafters',) for component in KERNELS},
+}
+COMPONENTS = ('runtime', *EXPORTERS)
 INPUTS = {
     'patches/hyperflare-prepare-deps.patch': '9c99ec0f339084103b0288761b8fd17336fdfa35c809026f75d0f44242ffb65e',
     'patches/hyperflare-qwen4-ple.patch': 'af98728d3c949900d4bdb342e3e8e754d32bf49cbe482a44b134cd7dad86297a',
     'patches/hyperflare-qwen4-kv-tail.patch': '73714a33b7b83214d75a2c88f9913ced859745980a265761549c05e5dcd16736',
+    'patches/hyperflare-qwen4-drafters.patch': '0061a3eab543997b1c7e542c308e97fe84f3b2d2a49a550a0fba3b6d10874eb7',
+    'patches/hyperflare-qwen4-packed.patch': 'a785efacf09b220dbe32bf81189908fd7db951c5229333646541db6136f32232',
+    'patches/hyperflare-qwen4-nvfp4-kv.patch': '399c01609c050f8a65858daa25209fee2766ddf920274b77058cee6ef829b7e9',
+    'patches/flashinfer-gb10-tc.patch': '7b64ee7b561ea5699a158fdc6cb3398f8bd352b4f4f7f4e9325a290835a254aa',
     'requirements/uv.lock': '999ceb8e401414789fdc9dcbf97055d11c7d333937e6e7ec7a1180e66139aae2',
 }
 
@@ -35,7 +57,43 @@ def check_host():
                            'For a manual installation set FLARE_BIN and IGNITION_BIN.')
 
 
-def build_exporter(stage, lock_fd):
+def _verify_kernels(source, expected):
+    digest = hashlib.sha256()
+    for path in sorted(source.rglob('*')):
+        if path.is_symlink():
+            raise RuntimeError('unexpected symlink in experimental kernels')
+        if not path.is_dir():
+            digest.update(path.relative_to(source).as_posix().encode() + b'\0')
+            with path.open('rb') as f:
+                digest.update(hashlib.file_digest(f, 'sha256').digest())
+    if digest.hexdigest() != expected:
+        raise RuntimeError('experimental b12x source SHA-256 mismatch; refusing to install')
+
+
+def _kernel_source(stage, component, run):
+    revision, digest = KERNELS[component]
+    package = 'flashinfer/experimental/b12x'
+    repo = stage / 'kernel-source'
+    # #547 spans several commits. Take only the kernel diff, not its older base.
+    pipeline = ('c3cd65bd46d363fbdec7d05109a7595935d667e5', '2b9fc91eb88dea6757e854eddf5d86fdcfc4830c')
+    extra = pipeline if component == 'exporter-gb10-pipeline' else ()
+    run('git', 'init', '-q', repo)
+    git = ('git', '-C', repo)
+    run(*git, 'fetch', '--no-tags', '--depth=1', 'https://github.com/local-inference-lab/flashinfer.git',
+        revision, *extra)
+    run(*git, 'checkout', '-q', revision, '--', package)
+    if extra:
+        patch = stage / 'pipeline.patch'
+        with patch.open('xb') as output:
+            run(*git, 'diff', '--full-index', *pipeline, '--', package, stdout=output)
+        run(*git, 'apply', patch)
+    elif component == 'exporter-gb10-tc':
+        run(*git, 'apply', PROJECT / 'patches/flashinfer-gb10-tc.patch')
+    _verify_kernels(repo / package, digest)
+    return repo / package
+
+
+def build_exporter(stage, lock_fd, component):
     print('[setup] Downloading and verifying uv and the Rust build tools...', flush=True)
     install_build_tools(stage)
     # Isolate build caches from other installations. Only the checkpoint downloader
@@ -64,6 +122,9 @@ def build_exporter(stage, lock_fd):
     run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-prepare-deps.patch')
     run('git', '-C', 'recipes', 'apply', PROJECT / 'patches/hyperflare-qwen4-ple.patch',
         PROJECT / 'patches/hyperflare-qwen4-kv-tail.patch')
+    for patch in EXPORTERS[component]:
+        run('git', '-C', 'recipes', 'apply', PROJECT / f'patches/hyperflare-qwen4-{patch}.patch')
+    kernels = _kernel_source(stage, component, run) if component in KERNELS else None
     shutil.copyfile(PROJECT / 'requirements/uv.lock', stage / 'hyperflare/uv.lock')
     print('[setup] Building Ignition and installing the locked preparation environment. This can take a while.',
           flush=True)
@@ -73,6 +134,14 @@ def build_exporter(stage, lock_fd):
     run(uv, 'sync', '--locked', '--require-build-hashes', '--project', 'hyperflare',
         '--python', '/usr/bin/python3.12', '--no-python-downloads', '--extra', 'prepare')
     run(uv, 'pip', 'install', '--python', venv / 'bin/python', '--no-deps', '--no-build-isolation', './recipes')
+    if kernels:
+        # Replace only the subpackage in this unpublished venv, not uv's shared
+        # files or any installed exporter. Keep the original tree for comparison.
+        installed = venv / 'lib/python3.12/site-packages/flashinfer/experimental/b12x'
+        installed.rename(stage / 'original-b12x')
+        kernels.rename(installed)
+        shutil.rmtree(stage / 'kernel-source')
+        run(venv / 'bin/python', '-I', '-c', 'import b12x, b12x.preparation')
     run(venv / 'bin/python', '-I', '-c', 'import flare_heliopause, hyperflare_recipes, ignition, huggingface_hub')
     run(venv / 'bin/ignition', 'export', '--help', stdout=subprocess.DEVNULL)
 
@@ -95,7 +164,7 @@ def _reclaim_interrupted(root, lock_fd):
             shutil.rmtree(stage)
 
 
-def _install_exporter(root, lock):
+def _install_exporter(root, lock, component):
     for name, digest in INPUTS.items():
         if hashlib.sha256((PROJECT / name).read_bytes()).hexdigest() != digest:
             raise RuntimeError(f'{name}: SHA-256 mismatch; restore the pinned checkout before preparing')
@@ -107,18 +176,20 @@ def _install_exporter(root, lock):
     marker = stage / '.installing'
     try:
         os.link(lock.name, marker)
-        build_exporter(stage, lock.fileno())
+        build_exporter(stage, lock.fileno(), component)
         for name in ('ignition', 'hf'):
             if not os.access(stage / 'venv/bin' / name, os.X_OK):
                 raise RuntimeError(f'exporter installation did not provide {name}')
         marker.unlink()
-        (root / 'exporter').symlink_to(stage.name, target_is_directory=True)
+        (root / component).symlink_to(stage.name, target_is_directory=True)
     finally:
-        if not (root / 'exporter').is_symlink():
+        if not (root / component).is_symlink():
             shutil.rmtree(stage)
 
 
 def ensure(root, component, *, offline):
+    if component not in COMPONENTS:
+        raise ValueError('unknown setup component')
     root.parent.mkdir(mode=0o700, exist_ok=True)
     work = root.parent.lstat()
     if not stat.S_ISDIR(work.st_mode) or work.st_uid != os.getuid():
@@ -134,7 +205,7 @@ def ensure(root, component, *, offline):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Spark tool setup is already running in this checkout') from None
-        target = root / ('flare' if component == 'runtime' else 'exporter')
+        target = root / ('flare' if component == 'runtime' else component)
         if target.exists() or target.is_symlink():
             expected = ('flare',) if component == 'runtime' else ('venv/bin/ignition', 'venv/bin/hf')
             if not all((target / path).is_file() and os.access(target / path, os.X_OK) for path in expected):
@@ -143,8 +214,8 @@ def ensure(root, component, *, offline):
         if offline:
             raise RuntimeError(f'{component} is not installed; unset HF_HUB_OFFLINE to install it')
         check_host()
-        if component == 'exporter':
-            _install_exporter(root, lock)
+        if component != 'runtime':
+            _install_exporter(root, lock, component)
         else:
             print('[setup] Downloading and verifying Flare 0.7.5 for Linux arm64...', flush=True)
             with tempfile.TemporaryDirectory(dir=root) as stage:
@@ -156,7 +227,7 @@ def ensure(root, component, *, offline):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component', choices=('runtime', 'exporter'))
+    parser.add_argument('component', choices=COMPONENTS)
     args = parser.parse_args()
     os.umask(0o077)
     try:

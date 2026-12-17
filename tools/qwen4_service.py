@@ -6,6 +6,7 @@ import errno
 import fcntl
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -46,6 +47,24 @@ def number(value, name, limit):
     return int(value)
 
 
+def verification_alpha(value):
+    """Match Flare's scalar or strictly ascending max_batch:exponent schedule."""
+    previous = 0
+    for item in value.split(','):
+        if ':' in value or ',' in value:
+            limit, _, item = item.partition(':')
+            batch = number(limit, 'DFLASH_ALPHA batch size', 8)
+            if batch <= previous:
+                raise LaunchError('DFLASH_ALPHA batch limits must be strictly increasing')
+            previous = batch
+        if not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', item):
+            raise LaunchError('DFLASH_ALPHA must be a positive number or a max_batch:alpha schedule')
+        alpha = float(item)
+        if not math.isfinite(alpha) or alpha <= 0:
+            raise LaunchError('DFLASH_ALPHA must be finite and positive')
+    return value
+
+
 def options():
     env = os.environ
     action = sys.argv[1]
@@ -54,7 +73,7 @@ def options():
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
-        parser.add_argument('--parallel', default=env.get('PARALLEL', '1'), help='maximum concurrent requests (1–8)')
+        parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
         parser.add_argument('--context', default=env.get('CONTEXT', '262144'), help='shared KV token limit')
         parser.add_argument('--foreground', action='store_true', help='show Flare prompts and stay attached')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
@@ -64,9 +83,23 @@ def options():
     if action == 'stop':
         return args
     args.parallel = number(args.parallel, 'PARALLEL', 8)
-    args.dflash = env['FLARE_PROFILE'] != 'mtp'
-    args.marker = Path(env['BATCH_CORE_MARKER'] if args.dflash and args.parallel > 1 else env['CORE_MARKER'])
+    if env.get('PACKED_PREFILL') == '1' and args.parallel == 1:
+        raise LaunchError('PACKED_PREFILL requires PARALLEL >= 2')
+    args.parallel_draft = env['FLARE_PROFILE'] != 'mtp'
+    if args.parallel_draft:
+        concurrent = env['FLARE_PROFILE'] == 'dflash2-mxfp8' and args.parallel > 1
+        default_alpha = '1:1.5,2:1.5,4:1.0,8:0.8' if concurrent else '1.5'
+        args.alpha = verification_alpha(env.get('DFLASH_ALPHA', default_alpha))
+    args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])
     args.managed = not env.get('FLARE_BIN')
+    if env.get('SCHEDULER_COST_CACHE', '1') not in ('0', '1'):
+        raise LaunchError('SCHEDULER_COST_CACHE must be 0 or 1')
+    args.no_cost_cache = env.get('SCHEDULER_COST_CACHE') == '0'
+    args.coalesce = env.get('PREFIX_COALESCE_MS', '0')
+    if args.coalesce != '0':
+        number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
+        if args.managed or args.parallel == 1:
+            raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
     args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / 'flare/flare')
     args.trust_store = env.get('FLARE_TRUST_STORE')
     if args.managed and not args.trust_store:
@@ -149,14 +182,18 @@ def commands(args, core):
     run = [binary, 'run', *common, '--gpus', '0', '--verify-weights', '--no-advertise',
            '--host', args.host, '--port', str(args.port), '--served-model-name', args.model,
            '--max-concurrency', str(args.parallel), '--kv-cache-limit', str(args.context)]
-    if args.dflash:
+    if args.parallel_draft:
         run.extend(['--embedding-table-storage', 'ram'])
         # This is a total row budget, not a per-lane limit. Let the scheduler
         # select from the full packed catalog when batching requests.
         if args.parallel == 1:
             run.extend(['--mtp-max-verification-token-budget', '7'])
-        run.extend(['--mtp-adaptive-verification-alpha', '1.5',
+        run.extend(['--mtp-adaptive-verification-alpha', args.alpha,
                     '--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
+    if args.no_cost_cache:
+        run.append('--no-scheduler-cost-cache')
+    if args.coalesce != '0':
+        run.extend(['--scheduler-prefix-coalesce-max-wait-ms', args.coalesce])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -415,10 +452,8 @@ def start(args, state, record, active, lock_fd):
     if not binary:
         raise LaunchError(f'FLARE_BIN not found: {args.binary}')
     args.binary = os.path.abspath(binary)
-    if core is None:
-        core = prepare_core(args, lock_fd)
-    inspect, run = commands(args, core)
     if reuse:
+        _, run = commands(args, core)
         if run != active.command:
             raise LaunchError('different serving settings; use ./start.sh restart')
         try:
@@ -430,6 +465,16 @@ def start(args, state, record, active, lock_fd):
     env = os.environ.copy()
     for name in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'API_KEY', 'SECOND_API_KEY', 'TENSORFOLD_API_KEY'):
         env.pop(name, None)
+    if not args.managed and (args.coalesce != '0' or args.no_cost_cache):
+        # Fail before a costly first export or replacing the active process.
+        flags = subprocess.check_output([args.binary, 'run', '--help'], env=env, timeout=args.inspect_timeout).split()
+        if args.coalesce != '0' and b'--scheduler-prefix-coalesce-max-wait-ms' not in flags:
+            raise LaunchError('FLARE_BIN does not support PREFIX_COALESCE_MS; use a patched runtime or set it to 0')
+        if args.no_cost_cache and b'--no-scheduler-cost-cache' not in flags:
+            raise LaunchError('FLARE_BIN does not support SCHEDULER_COST_CACHE=0')
+    if core is None:
+        core = prepare_core(args, lock_fd)
+    inspect, run = commands(args, core)
     # Inspect the signature and companions before taking down a working server.
     try:
         report = json.loads(subprocess.check_output(inspect, env=env, timeout=args.inspect_timeout))

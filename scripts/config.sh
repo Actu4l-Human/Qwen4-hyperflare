@@ -13,7 +13,9 @@ if [[ -f .env ]]; then
       *)
         [[ ${1:-} != stop ]] || continue
         case $_key in
-          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|DFLASH_IMAGE_SLOTS|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
+          DFLASH_IMAGE_SLOTS|DFLASH_ALPHA|DFLASH_DRAFTER|PREFILL_CHUNK_SIZE|B12X_DYNAMIC_DETERMINISTIC_OUTPUT) ;;
+          PACKED_PREFILL|KV_CACHE_FORMAT|PREFIX_COALESCE_MS|B12X_PROFILE|SCHEDULER_COST_CACHE) ;;
+          HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
           *) die "unsupported .env option $_key; see .env.example for Hyperflare settings" ;;
         esac ;;
     esac
@@ -47,21 +49,73 @@ case ${HF_HUB_OFFLINE:-0} in
   *) die 'HF_HUB_OFFLINE must be 0 or 1' ;;
 esac
 [[ -z ${CUDA_HOME:-} || $CUDA_HOME == /* ]] || die 'CUDA_HOME must be an absolute path'
+export FLARE_PROFILE=${FLARE_PROFILE:-dflash2-mxfp8}
+export PREFILL_CHUNK_SIZE=${PREFILL_CHUNK_SIZE:-4096}
+export KV_CACHE_FORMAT=${KV_CACHE_FORMAT:-fp8}
+export B12X_PROFILE=${B12X_PROFILE:-pinned}
+
+# --parallel is parsed after this file. Keep the batch choice separate from an
+# explicit PACKED_PREFILL=1 so a single-lane override can use its own core.
+batch_packed=${PACKED_PREFILL:-0}
+if [[ $FLARE_PROFILE == dflash2-mxfp8 ]]; then
+  : "${PARALLEL:=8}" "${DFLASH_IMAGE_SLOTS:=2}"
+  if [[ $KV_CACHE_FORMAT == fp8 ]]; then
+    : "${DFLASH_DRAFTER:=dari}"
+    if [[ $B12X_PROFILE == pinned ]]; then batch_packed=${PACKED_PREFILL:-1}; fi
+  fi
+fi
 export PARALLEL=${PARALLEL:-1}
-export FLARE_PROFILE=${FLARE_PROFILE:-mtp}
+export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
+export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
+case $DFLASH_DRAFTER in
+  radixark|dari|agent-v1|quant-mind|blackwellboy|incoai) ;;
+  *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
+esac
+[[ $PREFILL_CHUNK_SIZE == 4096 || $PREFILL_CHUNK_SIZE == 8192 ]] || die 'PREFILL_CHUNK_SIZE must be 4096 or 8192'
+[[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT =~ ^[01]$ ]] || die 'B12X_DYNAMIC_DETERMINISTIC_OUTPUT must be 0 or 1'
+[[ $batch_packed =~ ^[01]$ ]] || die 'PACKED_PREFILL must be 0 or 1'
+case $KV_CACHE_FORMAT in
+  fp8) ;;
+  nvfp4_4o6kv)
+    [[ $DFLASH_DRAFTER == radixark && $batch_packed == 0 ]] ||
+      die 'KV_CACHE_FORMAT=nvfp4_4o6kv requires the separate RadixArk recipe without PACKED_PREFILL' ;;
+  *) die 'KV_CACHE_FORMAT must be fp8 or nvfp4_4o6kv' ;;
+esac
+case $B12X_PROFILE in
+  pinned) ;;
+  qsa|gb10|gb10-tc|gb10-pipeline)
+    [[ $FLARE_PROFILE == dflash2* && $batch_packed == 0 && $KV_CACHE_FORMAT == fp8 ]] ||
+      die 'experimental B12X_PROFILE requires a DFlash2 profile with FP8 KV and standard prefill' ;;
+  *) die 'unsupported B12X_PROFILE; see .env.example' ;;
+esac
 case $FLARE_PROFILE in
-  mtp) export CORE_MARKER="$STATE_DIR/core.path" ;;
-  dflash2|dflash2-mxfp8)
+  mtp)
+    [[ $DFLASH_DRAFTER == radixark && $PREFILL_CHUNK_SIZE == 4096 && $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 &&
+       $batch_packed == 0 && $KV_CACHE_FORMAT == fp8 ]] ||
+      die 'alternate drafters, prefill, KV and deterministic MoE options require a DFlash2 profile'
+    export CORE_MARKER="$STATE_DIR/core.path" ;;
+  dflash2|dflash2-head|dflash2-mxfp8|tether-mxfp8)
+    if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
+      [[ $DFLASH_DRAFTER == radixark && $batch_packed == 0 && $KV_CACHE_FORMAT == fp8 ]] ||
+        die 'Tether uses its own drafter, standard prefill and FP8 KV'
+    fi
     export DFLASH_IMAGE_SLOTS=${DFLASH_IMAGE_SLOTS:-1}
     [[ $DFLASH_IMAGE_SLOTS =~ ^[1-8]$ ]] || die 'DFLASH_IMAGE_SLOTS must be 1–8'
-    export CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE.path"
-    # A different encoder capacity needs its own export. Preserve the original
-    # marker so an existing one-slot core remains available without rebuilding.
-    export BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch.path"
-    if [[ $DFLASH_IMAGE_SLOTS != 1 ]]; then
-      BATCH_CORE_MARKER="$STATE_DIR/core-$FLARE_PROFILE-batch-images$DFLASH_IMAGE_SLOTS.path"
-    fi ;;
-  *) die 'FLARE_PROFILE must be mtp, dflash2 or dflash2-mxfp8' ;;
+    # Only export-time options select a different signed core. Keep the original
+    # names for existing installations and let --parallel choose the lane count.
+    stem="$STATE_DIR/core-$FLARE_PROFILE"
+    if [[ $DFLASH_DRAFTER != radixark ]]; then stem+="-$DFLASH_DRAFTER"; fi
+    if [[ $PREFILL_CHUNK_SIZE != 4096 ]]; then stem+="-p$PREFILL_CHUNK_SIZE"; fi
+    if [[ $KV_CACHE_FORMAT != fp8 ]]; then stem+="-kv4"; fi
+    if [[ $B12X_PROFILE != pinned ]]; then stem+="-b12x-$B12X_PROFILE"; fi
+    if [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 1 ]]; then stem+="-deterministic"; fi
+    export CORE_MARKER="$stem.path"
+    stem+="-batch"
+    if [[ $batch_packed == 1 ]]; then stem+="-packed"; fi
+    if [[ $DFLASH_IMAGE_SLOTS != 1 ]]; then stem+="-images$DFLASH_IMAGE_SLOTS"; fi
+    export BATCH_CORE_MARKER="$stem.path"
+    unset stem ;;
+  *) die 'FLARE_PROFILE must be mtp, dflash2, dflash2-head, dflash2-mxfp8 or tether-mxfp8' ;;
 esac
 [[ $HF_CACHE == /* ]] || die 'HF_CACHE must be an absolute path'
 [[ $PARALLEL =~ ^[1-8]$ ]] || die 'PARALLEL must be 1–8'

@@ -42,7 +42,6 @@ def require(condition, message='missing or invalid token/logprob evidence'):
 
 
 def sha(value):
-    # Keep the default JSON separators: the campaign hashes used this encoding.
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -170,7 +169,7 @@ def sampled(salt):
     for rep in range(5):
         for idx, (body, input_hash, request_hash) in enumerate(inputs):
             p, chosen, tops = chat_evidence(dict(body, cache_salt=f'{salt}-{rep}-{idx}'), 90)
-            # The sampled campaign kept server order on ties.
+            # Keep the server's order on ties.
             ids = [max(row, key=row.get) for row in tops]
             scores = [row[t] for row, t in zip(tops, ids, strict=True)]
             yield dict(idx=idx, rep=rep, prompt=p, input_hash=input_hash, request_sha256=request_hash,
@@ -190,9 +189,8 @@ def score_bodies():
             ('tool', f'Give JSON only, with {s}, {t} and {u} as the keys, and {a}, {b} and {c} for the values, respectively.'),
         )
         for j, (kind, prompt) in enumerate(cases, 4 * i):
-            # Hash the historical logical salt rather than the fresh namespace sent to the server.
-            yield j, kind, client.chat_body(messages(0, 0, prompt), seed=7203 + j, max_tokens=1,
-                                             logprobs=True, top_logprobs=3, cache_salt=f'agreement-{j}', **SAMPLING)
+            yield j, kind, client.chat_body([dict(role='user', content=prompt)], seed=7203 + j, max_tokens=1,
+                                            logprobs=True, top_logprobs=3, **SAMPLING)
 
 
 def scores(salt, reference):
@@ -216,14 +214,7 @@ def load_reference(path):
         with path.open('rb') as f:
             raw = f.read((1 << 20) + 1)
         require(0 < len(raw) <= 1 << 20, 'invalid reference size')
-        try:
-            ref = json.loads(raw, object_pairs_hook=unique_object)
-        except json.JSONDecodeError:
-            # Read the historical agreement JSONL without retaining any raw token ID in the output.
-            rows = [json.loads(line, object_pairs_hook=unique_object) for line in raw.splitlines()]
-            ref = dict(schema=SCHEMA, mode='scores', model=MODEL, rows=rows)
-            for row in rows:
-                row['best_hash'] = sha(token_id(row.pop('best')))
+        ref = json.loads(raw, object_pairs_hook=unique_object)
         require((ref['schema'], ref['mode'], ref['model']) == (SCHEMA, 'scores', MODEL))
         rows = ref['rows']
         require(isinstance(rows, list) and len(rows) == 256)
@@ -265,7 +256,7 @@ def main(argv=None):
     parser = client.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--mode', choices=('greedy', 'sampled', 'scores'), required=True)
     parser.add_argument('--receipt', type=Path, required=True, help='new JSON result path')
-    parser.add_argument('--reference', type=Path, help='scores receipt or campaign agreement JSONL')
+    parser.add_argument('--reference', type=Path, help='compare first-token winners with a previous scores receipt')
     args = parser.parse_args(argv)
     require(not args.reference or args.mode == 'scores', '--reference requires --mode scores')
     host = urlsplit(client.endpoint()).hostname
@@ -277,7 +268,7 @@ def main(argv=None):
         model = client.model_id()
     except client.ApiError:
         raise client.ApiError('cannot discover the model on the loopback server') from None
-    require(model == MODEL, 'server must serve the campaign Qwen4 checkpoint name')
+    require(model == MODEL, f'benchmark requires the default served name {MODEL}')
     salt = secrets.token_hex(16)
     try:
         rows = list(scores(salt, reference) if args.mode == 'scores' else {'greedy': greedy, 'sampled': sampled}[args.mode](salt))

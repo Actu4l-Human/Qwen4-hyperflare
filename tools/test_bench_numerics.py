@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from collections import defaultdict
 from contextlib import redirect_stdout
@@ -15,7 +17,7 @@ MODEL = 'Qwen4-35B-A3B-Unbound-NVFP4'
 TEXT = 'untrusted reply content must never enter the receipt'
 
 
-def legacy_hash(value):
+def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -35,7 +37,8 @@ def chat_reply(n=1):
 
 class NumericsTests(unittest.TestCase):
     def run_cli(self, mode, respond, *, reference=None, url='http://127.0.0.1:18892'):
-        args = ['--mode', mode, '--receipt', 'tools/offline-numerics-receipt-unused.json']
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = ['--mode', mode, '--receipt', str(directory / 'numerics.json')]
         encoded = reference if isinstance(reference, bytes) else json.dumps(reference).encode()
         if reference is not None:
             args += ['--reference', 'offline-reference-unused.json']
@@ -52,7 +55,7 @@ class NumericsTests(unittest.TestCase):
                 raise
         return write.call_args.args[1]
 
-    def test_greedy_replays_argmax_not_sampled_token_and_keeps_legacy_hashes(self):
+    def test_greedy_replays_argmax_not_sampled_token_and_records_the_full_trajectory(self):
         trajectories = defaultdict(int)
         tokenize_sizes = []
 
@@ -76,9 +79,9 @@ class NumericsTests(unittest.TestCase):
         self.assertEqual(list(trajectories.values()), [32] * 16)
         self.assertEqual(len(receipt['rows']), 16)
         for row in receipt['rows']:
-            self.assertEqual(row['input'], legacy_hash([31, 32]))
-            self.assertEqual(row['greedy_ids'], legacy_hash([5] * 32))
-            self.assertEqual(row['score_path'], legacy_hash([-.2] * 32))
+            self.assertEqual(row['input'], digest([31, 32]))
+            self.assertEqual(row['greedy_ids'], digest([5] * 32))
+            self.assertEqual(row['score_path'], digest([-.2] * 32))
             self.assertEqual(row['matched_chosen'], 0)
         self.assertNotIn(TEXT, json.dumps(receipt))
         self.assertNotIn('token_id:', json.dumps(receipt))
@@ -98,7 +101,7 @@ class NumericsTests(unittest.TestCase):
         self.assertEqual(len({b['cache_salt'] for b in bodies}), 25)
         self.assertEqual(receipt['summary']['compared'], 20)
         self.assertEqual(receipt['summary']['token_hash'], 0)
-        self.assertEqual(receipt['rows'][0]['top_hash'], legacy_hash(['token_id:9'] * 2))
+        self.assertEqual(receipt['rows'][0]['top_hash'], digest(['token_id:9'] * 2))
 
     def test_scores_match_stable_identity_not_ephemeral_salts(self):
         salts = set()
@@ -113,23 +116,13 @@ class NumericsTests(unittest.TestCase):
 
         first = self.run_cli('scores', respond)
         self.assertEqual(len(first['rows']), 256)
-        self.assertEqual(first['rows'][0]['best_hash'], legacy_hash(5))
-        legacy_body = dict(model=MODEL, messages=[dict(role='user', content=
-                           "Implement a stable sort in Python by the field 'level'; input [255,850,42]."
-                           " Explain big-O. Use a docstring.")], max_tokens=1, temperature=.7,
-                           chat_template_kwargs=dict(enable_thinking=False), top_k=20, top_p=.95,
-                           seed=7203, cache_salt='agreement-0', return_tokens_as_token_ids=True,
-                           logprobs=True, top_logprobs=3)
-        self.assertEqual(first['rows'][0]['signature'], legacy_hash(legacy_body))
+        self.assertEqual(first['rows'][0]['best_hash'], digest(5))
         second = self.run_cli('scores', respond, reference=first)
         self.assertEqual(len(salts), 512)
         self.assertEqual(second['summary']['matched'], 256)
         self.assertEqual(second['summary']['median_abs_score_diff'], 0)
-        old_rows = [dict(row, best='token_id:9', score=-.5) for row in first['rows']]
-        for row in old_rows:
-            del row['best_hash']
-        legacy = b'\n'.join(json.dumps(row).encode() for row in old_rows)
-        changed = self.run_cli('scores', respond, reference=legacy)
+        other = dict(first, rows=[dict(row, best_hash=digest(9), score=-.5) for row in first['rows']])
+        changed = self.run_cli('scores', respond, reference=other)
         self.assertEqual(changed['summary']['matched'], 0)
         self.assertAlmostEqual(changed['summary']['median_abs_score_diff'], .3)
         first['rows'][0]['prompt'] += 1

@@ -10,11 +10,14 @@ import ast
 import hashlib
 import json
 import math
+import os
 import random
 import re
+import statistics
 import sys
 import warnings
 from pathlib import Path
+from urllib.parse import urlsplit
 
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
@@ -212,6 +215,19 @@ def run_cases(args, rows):
                        metrics=counter_delta(before, after) if args.metrics else None)
 
 
+def phase_stats(rows):
+    """Keep complete timings even for wrong answers; never substitute missing rates with zero."""
+    result = {}
+    for name in ('tools', 'edit_replay'):
+        group = [r for r in rows if r['phase'] == name]
+        timed = [r['timing'] for r in group if r.get('timing', {}).get('valid')]
+        rates = [t['server_decode_tps'] for t in timed if t['server_decode_tps']]
+        result[name] = dict(timed=len(timed), exact=sum(bool(r.get('exact')) for r in group), total=len(group),
+                            median_wall_s=statistics.median(t['wall_s'] for t in timed) if timed else None,
+                            median_decode_tps=statistics.median(rates) if rates and len(rates) == len(timed) else None)
+    return result
+
+
 def main(argv=None):
     parser = client.ArgumentParser(description=__doc__)
     parser.add_argument('--url', required=True)
@@ -223,16 +239,19 @@ def main(argv=None):
     if args.cases < 1 or args.seed < 0:
         parser.error('--cases must be positive and --seed nonnegative')
     client.API_URL = client.normalize_api_url(args.url)
+    if not client._is_loopback(urlsplit(client.API_URL).hostname):
+        parser.error('use a dedicated loopback Flare endpoint')
     rows, failed = [], False
     try:
-        with args.receipt.open('x', encoding='utf-8') as file, client.using_key(''):
+        with open(args.receipt, 'x', encoding='utf-8', opener=lambda path, flags: os.open(path, flags, 0o600)) as file, \
+                client.using_key(''):
             try:
                 run_cases(args, rows)
             except client.ApiError:
                 failed = True
                 if rows:
                     rows[-1]['error'] = 'request-failed'
-            summary = dict(timed_turns=sum(bool(r.get('timing', {}).get('valid')) for r in rows),
+            summary = dict(phases=phase_stats(rows), timed_turns=sum(bool(r.get('timing', {}).get('valid')) for r in rows),
                            valid_turns=sum(bool(r.get('valid')) for r in rows), exact_turns=sum(bool(r.get('exact')) for r in rows))
             json.dump(dict(version=VERSION, workload='synthetic-agent-replay', seed=args.seed, cases=args.cases,
                            complete=not failed, error='request-failed' if failed else None, metrics_enabled=args.metrics,
@@ -242,6 +261,12 @@ def main(argv=None):
         raise client.ApiError('could not write receipt (path must be new and writable)') from None
     print(f"agent replay: {'request failed' if failed else 'complete'}, "
           f"{summary['timed_turns']} timed, {summary['valid_turns']} valid, {summary['exact_turns']} exact / {2 * args.cases} turns")
+    if not failed:
+        for name, phase in summary['phases'].items():
+            wall, rate = phase['median_wall_s'], phase['median_decode_tps']
+            print(f"{name}: {phase['exact']}/{phase['total']} exact, {phase['timed']} timed"
+                  + (f", median {wall:.3f} s" if wall is not None else "")
+                  + (f", median {rate:.2f} decode tok/s" if rate is not None else ""))
     return 2 if failed else 0
 
 

@@ -277,6 +277,19 @@ class TransportTest(unittest.TestCase):
                 if stream:
                     self.assertIsNotNone(reply.first_token_s)
 
+    def test_cli_shares_one_buffered_request_and_prints_choices_in_order(self):
+        choices = [{'index': i, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': text}}
+                   for i, text in ((1, 'second'), (0, 'first'))]
+        self.server.body = json.dumps({'choices': choices, 'usage': {'prompt_tokens': 8, 'completion_tokens': 6}}).encode()
+        with patch.dict(os.environ, MODEL=self.server.model), patch.object(
+                sys, 'argv', ['client.py', '--choices', '2', 'hello']), patch.object(
+                sys, 'stdout', new_callable=io.StringIO) as out, patch.object(sys, 'stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(client._cli(), client.PASS)
+        self.assertEqual(self.server.last_post['n'], 2)
+        self.assertEqual(out.getvalue().splitlines(), ['[choice 1]', 'first', '[choice 2]', 'second'])
+        self.assertIn('6 total reply tokens', err.getvalue())
+        self.assertNotIn('tok/s', err.getvalue())
+
     def test_clock_steps_do_not_change_elapsed_or_first_token_time(self):
         for stream in (False, True):
             with patch.object(client.time, 'time', return_value=1_700_000_000):
@@ -304,6 +317,18 @@ class ReplyTest(unittest.TestCase):
             {'id': 'c', 'function': {'name': 'add', 'arguments': '{}'}}]}
         reply = client._parse_whole({'choices': [{'message': msg, 'finish_reason': 'tool_calls'}]})
         self.assertEqual((reply.reasoning, reply.tool_calls[0]['name']), ('thinking', 'add'))
+
+    def test_incomplete_or_invalid_sibling_refuses_the_entire_choice_set(self):
+        good = {'index': 0, 'message': {'role': 'assistant', 'content': MARKER}, 'finish_reason': 'stop'}
+        for changes in ({'index': True}, {'index': 0}, {'index': 2}, {'finish_reason': None},
+                        {'message': {'role': 'assistant', 'tool_calls': [False]}}):
+            with self.subTest(changes=changes), self.assertRaises(client.ApiError) as error:
+                client.completion_choices({'choices': [good, good | {'index': 1} | changes]}, 2)
+            self.assertNotIn(MARKER, str(error.exception))
+        with patch.object(sys, 'argv', ['client.py', '--stream', '--choices', '2', 'hi']), \
+                patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as error:
+            client._cli()
+        self.assertEqual(error.exception.code, client.CANNOT_RUN)
 
     def test_chat_requires_a_finish_reason_even_if_the_message_is_readable(self):
         for fields in ({}, {'finish_reason': None}):

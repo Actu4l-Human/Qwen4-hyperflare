@@ -28,10 +28,15 @@ if a[0] == 'inspect':
     core = {'signatures_verified': True}
     if os.getenv('REVIEW'):
         core['publisher'] = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
-    print(json.dumps({'model': {'max_active': 1}, 'engram_tables': 1, 'core': core}))
+    print(json.dumps({'model': {'max_active': int(os.getenv('CAPACITY', '1'))}, 'engram_tables': 1, 'core': core}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert a[0] == 'run'
 assert 'HF_TOKEN' not in os.environ
+if a == ['run', '--help']:
+    print('--no-scheduler-cost-cache')
+    if os.getenv('COALESCE_SUPPORT'):
+        print('--scheduler-prefix-coalesce-max-wait-ms <MS>')
+    sys.exit(0)
 arg = lambda flag: a[a.index(flag) + 1]
 if os.getenv('REVIEW'):
     import tomllib
@@ -114,7 +119,7 @@ class Lifecycle(unittest.TestCase):
             port = sock.getsockname()[1]
         self.env = dict(PATH=os.environ['PATH'], HOME=str(self.root), PORT=str(port),
                         STATE_DIR=str(self.state), FLARE_CORE=str(self.core),
-                        FLARE_BIN=str(binary), WAIT_TIMEOUT='4', STOP_TIMEOUT='2')
+                        FLARE_BIN=str(binary), PARALLEL='1', WAIT_TIMEOUT='4', STOP_TIMEOUT='2')
 
     @property
     def record(self):
@@ -205,10 +210,56 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         out = self.invoke('--dry-run', '--parallel', '1', PARALLEL='4', **env)
         self.assertEqual(shlex.split(out.splitlines()[-1])[2], str(self.core))
 
+    def test_drafter_and_chunk_select_matching_core_on_parallel_override(self):
+        self.state.mkdir(mode=0o700)
+        (self.root / '.env').write_text('FLARE_PROFILE=dflash2-head\nDFLASH_DRAFTER=agent-v1\n'
+                                       'PREFILL_CHUNK_SIZE=8192\nB12X_DYNAMIC_DETERMINISTIC_OUTPUT=1\n')
+        env = dict(FLARE_CORE='', PREPARE='0', PARALLEL='1')
+        (self.state / 'core-dflash2-head-batch.path').write_text(str(self.core) + '\n')
+        self.invoke('--dry-run', '--parallel', '4', ok=False, **env)
+        marker = self.state / 'core-dflash2-head-agent-v1-p8192-deterministic-batch.path'
+        marker.write_text(str(self.root / 'alternate core') + '\n')
+        run = shlex.split(self.invoke('--dry-run', '--parallel', '4', **env).splitlines()[-1])
+        self.assertEqual(run[2], str(self.root / 'alternate core'))
+        self.assertNotIn('--mtp-max-verification-token-budget', run)
+        self.invoke('--dry-run', ok=False, **env)
+
+    def test_verification_schedule_preserves_capacity_and_requires_restart(self):
+        (self.root / '.env').write_text('FLARE_PROFILE=dflash2-mxfp8\nDFLASH_ALPHA=1:1.5,2:1.5,4:1.0,8:0.8\n')
+        cmd = shlex.split(self.invoke('--dry-run', '--parallel', '8').splitlines()[-1])
+        self.assertEqual(cmd[cmd.index('--mtp-adaptive-verification-alpha') + 1], '1:1.5,2:1.5,4:1.0,8:0.8')
+        self.assertNotIn('--mtp-max-verification-token-budget', cmd)
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        self.invoke(ok=False, DFLASH_ALPHA='0.8', errors=('restart',))
+        for invalid in ('0', '-1', 'inf', 'nan', '1:1.2,1:1', '4:1,2:2', '0:1', '1:0', '2:', '1,2:1', '1:1,'):
+            with self.subTest(invalid=invalid):
+                self.invoke('restart', ok=False, DFLASH_ALPHA=invalid, errors=('DFLASH_ALPHA',))
+                self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', DFLASH_ALPHA='0.8')
+        cmd = json.loads(self.record.read_bytes())['command']
+        self.assertEqual(cmd[cmd.index('--mtp-adaptive-verification-alpha') + 1], '0.8')
+
+    def test_packed_marker_follows_cli_lanes_and_never_substitutes_singleton_graphs(self):
+        self.state.mkdir(mode=0o700)
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2', PARALLEL='1')
+        (self.root / '.env').write_text('PACKED_PREFILL=1\n')
+        (self.state / 'core-dflash2-batch.path').write_text(str(self.core) + '\n')
+        self.invoke('--dry-run', ok=False, errors=('PACKED_PREFILL',), **env)
+        self.invoke('--dry-run', '--parallel', '8', ok=False, **env)
+        packed = self.root / 'packed'
+        (self.state / 'core-dflash2-batch-packed.path').write_text(str(packed) + '\n')
+        launch = self.invoke('--dry-run', '--parallel', '8', **env)
+        self.assertEqual(shlex.split(launch.splitlines()[-1])[2], str(packed))
+        self.invoke('--dry-run', '--parallel', '8', ok=False, PACKED_PREFILL='0',
+                    KV_CACHE_FORMAT='nvfp4_4o6kv', **env)
+
     def test_image_slot_selection_never_silently_reuses_a_different_batch_core(self):
         self.state.mkdir(mode=0o700)
         (self.root / '.env').write_text('DFLASH_IMAGE_SLOTS=4\n')
-        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='1')
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='1',
+                   DFLASH_DRAFTER='radixark', PACKED_PREFILL='0')
         batch = self.root / 'one-vision-slot.safetensors'
         media = self.root / 'four-vision-slots.safetensors'
         (self.state / 'core-dflash2-mxfp8.path').write_text(str(self.core) + '\n')
@@ -235,10 +286,11 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                          str(self.root / 'export/model.safetensors'))
         self.assertFalse(self.record.exists())
 
-    def test_optional_mxfp8_export_does_not_shadow_original_weights(self):
+    def test_legacy_mxfp8_export_does_not_shadow_original_weights(self):
         self.state.mkdir(mode=0o700)
         (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
-        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8')
+        env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8',
+                   DFLASH_DRAFTER='radixark', PACKED_PREFILL='0', DFLASH_IMAGE_SLOTS='1')
         self.invoke('--dry-run', ok=False, **env)
         target = self.root / 'fast model.safetensors'
         (self.state / 'core-dflash2-mxfp8.path').write_text(str(target) + '\n')
@@ -269,9 +321,33 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertIn('Hyperflare ready', out)
         self.assertIn('--verify-weights', json.loads(self.record.read_text())['command'])
 
-    def test_cold_cli_dry_run_does_not_attempt_export(self):
-        out = self.invoke('--dry-run', FLARE_CORE='', IGNITION_BIN='/missing/ignition')
-        self.assertIn('core.path', out)
+    def test_example_and_cli_lanes_select_the_same_core_for_export_and_launch(self):
+        shutil.copy2(ROOT / '.env.example', self.root / '.env')
+        del self.env['PARALLEL']
+        self.env.update(FLARE_CORE='', IGNITION_BIN='/missing/ignition')
+        for flags, lanes in (([], '8'), (['--parallel', '1'], '1'), (['--parallel', '2'], '2')):
+            with self.subTest(lanes=lanes):
+                out = self.invoke('--dry-run', *flags)
+                args = shlex.split(next(line.removeprefix('Would run:') for line in out.splitlines()
+                                        if line.startswith('Would run:')))
+                run = shlex.split(out.splitlines()[-1])
+                for cmd in (args, run):
+                    self.assertEqual(cmd[cmd.index('--max-concurrency') + 1], lanes)
+                self.assertEqual(args[args.index('--dflash2-drafter') + 1], 'dari')
+                alpha = run[run.index('--mtp-adaptive-verification-alpha') + 1]
+                if lanes == '1':
+                    self.assertNotIn('--packed-prefill', args)
+                    self.assertNotIn('--image-concurrency', args)
+                    self.assertIn('core-dflash2-mxfp8-dari.path', run[2])
+                    self.assertIn('--mtp-max-verification-token-budget', run)
+                    self.assertEqual(alpha, '1.5')
+                else:
+                    self.assertIn('--packed-prefill', args)
+                    self.assertEqual(args[args.index('--image-concurrency') + 1], '2')
+                    self.assertIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', run[2])
+                    self.assertNotIn('--mtp-max-verification-token-budget', run)
+                    self.assertEqual(alpha, '1:1.5,2:1.5,4:1.0,8:0.8')
+                self.assertNotIn('--scheduler-prefix-coalesce-max-wait-ms', run)
         self.assertFalse(self.state.exists())
 
     def test_reject_world_readable_or_blank_credentials(self):
@@ -336,7 +412,7 @@ tools = Path(os.environ["QWEN4_TOOLS"])
 if sys.argv[1] == "runtime":
     source, target = "flare", tools / "flare/flare"
 else:
-    source, target = "ignition", tools / "exporter/venv/bin/ignition"
+    source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
 if not target.exists():
     target.parent.mkdir(parents=True)
     shutil.copy2(source, target)
@@ -345,7 +421,7 @@ if not target.exists():
 ''')
         (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nHF_TOKEN=fixture-only\n')
         self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
-        self.env['PATH'] = os.defpath
+        self.env.update(PATH=os.defpath, CAPACITY='8')
         self.state = self.root / '.local/state/qwen4-hyperflare'
         self.assertIn('0.7.5', self.invoke('--dry-run'))
         self.assertFalse((self.root / 'work').exists())
@@ -353,12 +429,16 @@ if not target.exists():
         self.addCleanup(self.invoke, stop=True)
         self.assertIn('Hyperflare ready', self.invoke())
         process = self.record.read_bytes()
+        marker = self.state / 'core-dflash2-mxfp8-dari-batch-packed-images2.path'
+        command = json.loads(process)['command']
+        self.assertEqual(command[2], marker.read_text().strip())
+        self.assertEqual(command[command.index('--max-concurrency') + 1], '8')
         self.invoke()
         self.assertEqual(self.record.read_bytes(), process)
         self.env = dict(HOME=str(self.root), PATH=os.defpath)
         self.invoke(stop=True)
         self.assertFalse(self.record.exists())
-        self.assertIn('Hyperflare ready', self.invoke(HF_HUB_OFFLINE='1'))
+        self.assertIn('Hyperflare ready', self.invoke(HF_HUB_OFFLINE='1', CAPACITY='8'))
         self.assertEqual((self.root / 'installed').read_text(), 'flare\nignition\n')
         self.assertEqual((self.root / 'prepare-activity').read_text(), 'export\n')
 
@@ -398,7 +478,7 @@ if not target.exists():
         profile.write_text('[]')
         marker = self.state / 'core.path'
         marker.write_text(str(self.core))
-        self.env['FLARE_CORE'] = ''
+        self.env.update(FLARE_CORE='', FLARE_PROFILE='mtp')
         for line in self.invoke('--dry-run').splitlines():
             self.assertNotIn('--publisher-keys', shlex.split(line))
         marker.write_text(str(self.state / 'cores/model.safetensors'))
@@ -424,6 +504,44 @@ if not target.exists():
         self.invoke(ok=False, FLARE_BIN='/missing/runtime', errors=('FLARE_BIN',))
         self.invoke(prepare=True, ok=False, IGNITION_BIN='/missing/ignition', errors=('IGNITION_BIN',))
         self.assertFalse((self.root / 'work').exists())
+
+    def test_isolated_scheduler_timing_does_not_disable_gpu_prefix_reuse(self):
+        (self.root / '.env').write_text('SCHEDULER_COST_CACHE=0\n')
+        settings = dict(FLARE_PROFILE='dflash2', PARALLEL='4')
+        run = shlex.split(self.invoke('--dry-run', **settings).splitlines()[-1])
+        self.assertIn('--no-scheduler-cost-cache', run)
+        self.assertNotIn('--no-prefix-cache', run)
+        self.assertNotIn('--no-scheduler-cost-cache', self.invoke('--dry-run', SCHEDULER_COST_CACHE='1', **settings))
+        self.invoke('--dry-run', ok=False, SCHEDULER_COST_CACHE='never', errors=('SCHEDULER_COST_CACHE',))
+        self.assertFalse(self.state.exists())
+
+    def test_incompatible_runtime_blocks_cold_batch_export(self):
+        activity = self.configure_prepare()
+        self.invoke(ok=False, FLARE_CORE='', FLARE_PROFILE='dflash2-mxfp8',
+                    PARALLEL='8', PREFIX_COALESCE_MS='5000', errors=('PREFIX_COALESCE_MS',))
+        self.assertFalse(activity.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_prefix_wait_requires_capable_runtime_before_replacing_a_live_process(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_text()
+        settings = dict(CAPACITY='8', PARALLEL='4', PREFIX_COALESCE_MS='5000')
+        self.invoke('restart', ok=False, errors=('PREFIX_COALESCE_MS',), **settings)
+        self.assertEqual(self.record.read_text(), original)
+        self.invoke()
+        self.invoke('restart', **settings, COALESCE_SUPPORT='1')
+        command = json.loads(self.record.read_text())['command']
+        self.assertEqual(command[command.index('--scheduler-prefix-coalesce-max-wait-ms') + 1], '5000')
+
+    def test_prefix_wait_rejects_unsupported_configuration_before_setup(self):
+        (self.root / '.env').write_text('PARALLEL=4\nPREFIX_COALESCE_MS=5000\n')
+        self.invoke('--dry-run', ok=False, errors=('FLARE_BIN',), FLARE_BIN='')
+        self.invoke('--dry-run', '--parallel', '1', ok=False, errors=('PARALLEL',))
+        for invalid in ('-1', '15001', '2.5', 'nan'):
+            self.invoke('--dry-run', ok=False, errors=('PREFIX_COALESCE_MS',), PREFIX_COALESCE_MS=invalid)
+        self.assertNotIn('--scheduler-prefix-coalesce', self.invoke('--dry-run', PREFIX_COALESCE_MS='0'))
+        self.assertFalse(self.state.exists())
 
     def test_live_server_blocks_missing_profile_export_and_standalone_prepare(self):
         activity = self.configure_prepare()
@@ -584,7 +702,7 @@ if not target.exists():
     def test_cached_core_and_foreign_pid_protection(self):
         self.state.mkdir(mode=0o700)
         (self.state / 'core.path').write_text(str(self.core) + '\n')
-        self.env['FLARE_CORE'] = ''
+        self.env.update(FLARE_CORE='', FLARE_PROFILE='mtp')
         self.addCleanup(self.invoke, stop=True)
         self.invoke(PREPARE='0')
         record = self.state / 'service.json'

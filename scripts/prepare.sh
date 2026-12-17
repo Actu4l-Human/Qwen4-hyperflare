@@ -8,7 +8,22 @@ source ./scripts/config.sh
 hub="$HF_CACHE/hub"
 snapshot="$hub/models--${PINNED_MODEL//\//--}/snapshots/$PINNED_REVISION"
 view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
-managed_bin="$QWEN4_TOOLS/exporter/venv/bin"
+if (( PARALLEL == 1 )); then
+  [[ ${PACKED_PREFILL:-0} == 0 ]] || die 'PACKED_PREFILL requires PARALLEL >= 2'
+  batch_packed=0
+fi
+exporter=exporter
+if [[ $B12X_PROFILE != pinned ]]; then
+  [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
+  exporter="exporter-$B12X_PROFILE"
+elif [[ $batch_packed == 1 ]]; then
+  exporter=exporter-packed
+elif [[ $KV_CACHE_FORMAT != fp8 ]]; then
+  exporter=exporter-nvfp4-kv
+elif [[ $DFLASH_DRAFTER != radixark ]]; then
+  exporter=exporter-drafters
+fi
+managed_bin="$QWEN4_TOOLS/$exporter/venv/bin"
 ignition=${IGNITION_BIN:-"$managed_bin/ignition"}
 export_cmd=("$ignition" export "$view" --gpus 0 --max-concurrency "$PARALLEL")
 if [[ $FLARE_PROFILE != mtp ]]; then
@@ -17,11 +32,24 @@ if [[ $FLARE_PROFILE != mtp ]]; then
     CORE_MARKER=$BATCH_CORE_MARKER
     export_cmd+=(--image-concurrency "$DFLASH_IMAGE_SLOTS")
   fi
-  # Target projection conversion changes logits; keep it opt-in.
+  # Only the MXFP8 profiles convert all eligible target projections.
   scope=draft
-  if [[ $FLARE_PROFILE == dflash2-mxfp8 ]]; then scope=all; fi
-  export_cmd+=(--speculative-method dflash2 --mtp-draft-tokens 7 --online-mxfp8
+  method=dflash2
+  if [[ $FLARE_PROFILE == *-mxfp8 ]]; then scope=all; fi
+  if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
+    method=tether
+    tether_repo=Avifenesh/Qwen4-35B-A3B-Tether
+    tether_rev=c394ae253056d411d9d504c40720f21747ad2074
+    tether_dir="$hub/models--${tether_repo//\//--}/snapshots/$tether_rev"
+    export_cmd+=(--draft-checkpoint "$tether_dir" --tether-ple)
+  fi
+  export_cmd+=(--speculative-method "$method" --mtp-draft-tokens 7 --online-mxfp8
                --online-mxfp8-scope "$scope" --draft-head-quantization nvfp4)
+  if [[ $FLARE_PROFILE == dflash2-head ]]; then export_cmd+=(--target-head-quantization mxfp8); fi
+  if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
+  if [[ $PREFILL_CHUNK_SIZE != 4096 ]]; then export_cmd+=(--prefill-chunk-size "$PREFILL_CHUNK_SIZE"); fi
+  if [[ $batch_packed == 1 ]]; then export_cmd+=(--packed-prefill); fi
+  if [[ $KV_CACHE_FORMAT != fp8 ]]; then export_cmd+=(--kv-cache-format "$KV_CACHE_FORMAT"); fi
 else
   export_cmd+=(--mtp-expert-quantization nvfp4)
 fi
@@ -56,9 +84,20 @@ flock -n "$lock_fd" || die 'another start, stop or prepare is already running'
 
 if [[ -z ${IGNITION_BIN:-} ]]; then
   env -i PATH=/usr/bin:/bin QWEN4_TOOLS="$QWEN4_TOOLS" CUDA_HOME="${CUDA_HOME:-}" \
-    HF_HUB_OFFLINE="$HF_HUB_OFFLINE" "$launcher_python" -EBs tools/qwen4_setup.py exporter
+    HF_HUB_OFFLINE="$HF_HUB_OFFLINE" "$launcher_python" -EBs tools/qwen4_setup.py "$exporter"
 fi
 ignition=$(command -v -- "$ignition") || die "IGNITION_BIN not found: ${IGNITION_BIN:-$managed_bin/ignition}"
+download() {
+  local repo=$1 revision=$2 hf="${ignition%/*}/hf"
+  shift 2
+  [[ $HF_HUB_OFFLINE != 1 ]] || die 'checkpoint incomplete; unset HF_HUB_OFFLINE to download missing files'
+  if [[ ! -x $hf ]]; then
+    hf=$(command -v hf) || die 'hf is required beside IGNITION_BIN or on PATH to download missing files'
+  fi
+  log "Downloading $repo@$revision"
+  HF_HOME="$HF_CACHE" "$hf" download "$repo" --revision "$revision" --cache-dir "$hub" "$@"
+}
+
 checkpoint_view() { "$launcher_python" -I scripts/qwen4_view.py "$@"; }
 if verification=$(checkpoint_view --state "$STATE_DIR" "$snapshot" "$view" 2>&1); then
   printf '%s\n' "$verification"
@@ -67,16 +106,40 @@ else
   printf '%s\n' "$verification" >&2
   # Only missing pinned files are repairable; never overwrite mismatched cache items.
   [[ $status == 1 ]] || exit "$status"
-  [[ $HF_HUB_OFFLINE != 1 ]] || die 'checkpoint incomplete; unset HF_HUB_OFFLINE to download missing files'
-  hf="${ignition%/*}/hf"
-  if [[ ! -x $hf ]]; then
-    hf=$(command -v hf) || die 'hf is required beside IGNITION_BIN or on PATH to download missing files'
-  fi
   files=$(checkpoint_view --list-files)
   mapfile -t assets <<< "$files"
-  log "Downloading $PINNED_MODEL@$PINNED_REVISION"
-  HF_HOME="$HF_CACHE" "$hf" download "$PINNED_MODEL" --revision "$PINNED_REVISION" --cache-dir "$hub" "${assets[@]}"
+  download "$PINNED_MODEL" "$PINNED_REVISION" "${assets[@]}"
   checkpoint_view --state "$STATE_DIR" "$snapshot" "$view"
+fi
+
+if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
+  # Tether requires a local directory. Reject metadata that would take
+  # precedence over the verified single-file weights in Ignition.
+  check_tether() {
+    local asset expected actual
+    [[ ! -e $tether_dir/manifest.json && ! -e $tether_dir/model.safetensors.index.json ]] ||
+      die 'unexpected Tether manifest or shard index'
+    missing=()
+    for asset in config.json model.safetensors; do
+      if [[ ! -e $tether_dir/$asset && ! -L $tether_dir/$asset ]]; then
+        missing+=("$asset")
+        continue
+      fi
+      [[ -f $tether_dir/$asset ]] || die "invalid Tether asset: $asset"
+      case $asset in
+        config.json) expected=b7b418a7e3312b82abdd7658ea2e3990def4bbe8fe97de51f4347ac2530919f3 ;;
+        model.safetensors) expected=608e93b278412cdcc1c1660a747bbf073453b16c20d1f4119c6360f7115fdc3e ;;
+      esac
+      actual=$(sha256sum < "$tether_dir/$asset")
+      [[ ${actual%% *} == "$expected" ]] || die "Tether $asset SHA-256 mismatch"
+    done
+  }
+  check_tether
+  if (( ${#missing[@]} )); then
+    download "$tether_repo" "$tether_rev" "${missing[@]}"
+    check_tether
+    (( ${#missing[@]} == 0 )) || die 'Tether checkpoint incomplete after download'
+  fi
 fi
 
 output=$(mktemp "$STATE_DIR/.prepare.XXXXXXXX")
@@ -86,11 +149,16 @@ if [[ -z ${IGNITION_BIN:-} ]]; then
   # Ignition keeps the development signer beside its config. Never borrow another
   # installation's signing key, kernel cache or configured checkpoint source.
   "$launcher_python" -I - "$hub" "$STATE_DIR" > "$output.toml" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 hub, state = sys.argv[1], Path(sys.argv[2])
 print('[paths]')
-for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / 'kernels')]:
+kernels = 'kernels'
+if os.environ['B12X_PROFILE'] != 'pinned':
+    kernels += '-' + os.environ['B12X_PROFILE']
+if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':
+    kernels += '-deterministic'
+for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / kernels)]:
     print(f'{key} = {json.dumps(str(path), ensure_ascii=False)}')
 PY
   export_cmd+=(--config "$output.toml")

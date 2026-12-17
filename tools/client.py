@@ -6,7 +6,7 @@ set, is sent as a bearer token. A redirect is never followed and no proxy is eve
 server API_URL names, directly, and over plain HTTP only when that is loopback.
 MODEL overrides the model id, which is otherwise the first id of /v1/models.
 
-As a command:   tools/client.py [--stream] [--think] [--image FILE | --video FILE | --pdf FILE] "message"
+As a command:   tools/client.py [--stream | --choices N] [--think] [--image FILE | --video FILE | --pdf FILE] "message"
 prints the reply (and, on stderr, the prompt/cached/reply token counts and the server's timings).
 
 Thinking is off unless asked (chat_template_kwargs {"enable_thinking": false}). Errors are one line on stderr, never
@@ -607,8 +607,7 @@ def chat(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False
     return r
 
 
-def _choice(chunk, where, *, streaming=False):
-    """Validate one completion before any consumer reads its fields, including benchmark tools."""
+def _envelope(chunk, where):
     if not isinstance(chunk, dict):
         raise ApiError(f"{where}: expected a JSON object")
     for key in ("usage", "tensorfold", "speculative"):
@@ -617,7 +616,12 @@ def _choice(chunk, where, *, streaming=False):
     details = (chunk.get("usage") or {}).get("prompt_tokens_details")
     if details is not None and not isinstance(details, dict):
         raise ApiError(f"{where}: invalid prompt token details")
-    choices = chunk.get("choices", [])
+    return chunk.get("choices", [])
+
+
+def _choice(chunk, where, *, streaming=False):
+    """Single-reply consumers must never silently discard siblings."""
+    choices = _envelope(chunk, where)
     if streaming and choices == []:  # stats, progress or trailing usage
         return None
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
@@ -626,6 +630,11 @@ def _choice(chunk, where, *, streaming=False):
     index = choice.get("index", 0)
     if type(index) is not int or index != 0:
         raise ApiError(f"{where}: expected choice index 0")
+    _validate_choice(choice, where, streaming)
+    return choice
+
+
+def _validate_choice(choice, where, streaming):
     reason = choice.get("finish_reason")
     if reason is not None and (not isinstance(reason, str) or not reason.strip()):
         raise ApiError(f"{where}: invalid finish reason")
@@ -649,14 +658,28 @@ def _choice(chunk, where, *, streaming=False):
             slot = call.get("index", 0 if len(calls) == 1 else None)
             if type(slot) is not int or slot < 0:
                 raise ApiError(f"{where}: invalid tool index")
-    return choice
 
 
-def _parse_whole(raw) -> Reply:
-    choice = _choice(raw, "the reply")
+def completion_choices(raw, count):
+    """Validate all buffered chat choices before printing any. Usage belongs to the request."""
+    choices = _envelope(raw, "the reply")
+    if type(count) is not int or count < 1 or not isinstance(choices, list) or len(choices) != count:
+        raise ApiError("the reply has the wrong number of choices")
+    ordered = [None] * count
+    for choice in choices:
+        index = choice.get("index") if isinstance(choice, dict) else None
+        if type(index) is not int or not 0 <= index < count or ordered[index] is not None:
+            raise ApiError("completion choice indices are missing, duplicate, or out of range")
+        _validate_choice(choice, "the reply", False)
+        if choice["message"].get("role") != "assistant" or not choice.get("finish_reason"):
+            raise ApiError("expected a finished assistant message for each choice")
+        ordered[index] = choice
+    return ordered
+
+
+def _message_reply(choice):
     msg = choice["message"]
     r = Reply()
-    r.raw = raw
     r.content = msg.get("content") or ""
     r.reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
     for c in msg.get("tool_calls") or ():
@@ -664,6 +687,12 @@ def _parse_whole(raw) -> Reply:
         r.tool_calls.append({"id": c.get("id"), "name": fn["name"], "arguments": fn["arguments"]})
     # Cache measurements record missing evidence as UNCHECKED. chat() requires a complete reply.
     r.finish_reason = choice.get("finish_reason")
+    return r
+
+
+def _parse_whole(raw) -> Reply:
+    r = _message_reply(_choice(raw, "the reply"))
+    r.raw = raw
     r.usage = raw.get("usage") or {}
     if isinstance(raw.get("timings"), dict):
         r.timings = raw["timings"]
@@ -848,12 +877,23 @@ def run(main) -> None:
     sys.exit(code or 0)
 
 
+def _print_message(r):
+    if r.reasoning:
+        print("[reasoning] " + model_output(r.reasoning).strip())
+    print(model_output(r.content))
+    for c in r.tool_calls:
+        print(model_output(f"[tool call] {c['name']}({c['arguments']})"))
+
+
 def _cli() -> int:
     import media_input
 
     p = ArgumentParser(description="One chat request to the served model (thinking off unless --think).")
     p.add_argument("message")
-    p.add_argument("--stream", action="store_true", help="stream the reply")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("--stream", action="store_true", help="stream the reply")
+    output.add_argument("--choices", type=int, choices=range(1, 9), default=1,
+                        help="request multiple buffered answers sharing one prompt")
     p.add_argument("--think", action="store_true", help="enable thinking")
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--temperature", type=float, default=0.0)
@@ -861,12 +901,21 @@ def _cli() -> int:
     a = p.parse_args()
     media_input.validate_arguments(p, a)
     content = media_input.local_content(a, a.message)
-    r = chat([{"role": "user", "content": content}], a.max_tokens, a.think, a.temperature, a.stream)
-    if r.reasoning:
-        print("[reasoning] " + model_output(r.reasoning).strip())
-    print(model_output(r.content))
-    for c in r.tool_calls:
-        print(model_output(f"[tool call] {c['name']}({c['arguments']})"))
+    messages = [{"role": "user", "content": content}]
+    if a.choices > 1:
+        body = chat_body(messages, a.max_tokens, a.think, a.temperature, n=a.choices)
+        start = time.monotonic()
+        raw = post_json("/v1/chat/completions", body)
+        elapsed = time.monotonic() - start
+        for i, choice in enumerate(completion_choices(raw, a.choices), 1):
+            print(f"[choice {i}]")
+            _print_message(_message_reply(choice))
+        usage = raw.get("usage") or {}
+        print(_one_line(f"[{body['model']}] prompt {usage.get('prompt_tokens')} tok, "
+                        f"{usage.get('completion_tokens')} total reply tokens, {elapsed:.2f} s"), file=sys.stderr)
+        return PASS
+    r = chat(messages, a.max_tokens, a.think, a.temperature, a.stream)
+    _print_message(r)
     rate = r.timings.get('predicted_per_second', r.tensorfold.get('tokens_per_second'))
     stats = (f"[{model_id()}] prompt {r.prompt_tokens} tok, cached {r.cached_tokens}, reply "
              f"{r.usage.get('completion_tokens')} tok, finish {r.finish_reason}, {r.seconds:.2f} s"
