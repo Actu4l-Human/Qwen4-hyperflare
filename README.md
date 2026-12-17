@@ -20,7 +20,7 @@ install -m 600 .env.example .env
 
 The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. It uses `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9), packed short-text prefill and batch-dependent verification on stock Flare. The 262,144-token KV budget is shared. [Why two vision slots?](#concurrent-media)
 
-`./start.sh --dry-run` previews the plan without installing, downloading or starting anything. The default converts eligible target projections to MXFP8 during preparation; this can change answers. Set `FLARE_PROFILE=dflash2` for original target precision or `FLARE_PROFILE=mtp` for the previous lower-memory default. Existing `.env` settings still take precedence.
+`./start.sh --dry-run` previews the plan without installing, downloading or starting anything. The default converts eligible target projections to MXFP8 during preparation; this can change answers. Set `FLARE_PROFILE=dflash2` for original target precision or `FLARE_PROFILE=mtp` and `PARALLEL=1` for the previous lower-memory default. Existing `.env` settings still take precedence.
 
 **What to expect on first use:**
 
@@ -169,7 +169,7 @@ The default record is `$STATE_DIR/core-dflash2-mxfp8-dari-batch-packed-images2.p
 
 For **independent short text requests**, `PACKED_PREFILL=1` prepares a separate batch core. With eight simultaneous 93–97-token prompts, median time to first content fell from 466 ms to 181 ms and aggregate output rose from 143 to 312 tokens/s. The same improvement did not carry over to long prompts. See [packed short text](BENCHMARKS.md#packed-short-text) for queueing, quality and latency tradeoffs.
 
-The effective **concurrent image and agent defaults** are shown below. With managed preparation, leave `FLARE_CORE` and `IGNITION_BIN` unset. You do not need to copy these overrides into `.env`; leave them commented to switch profiles or lane counts automatically.
+The effective **concurrent image and agent defaults** are shown below. [.env.example](.env.example) sets the profile, lane count and vision slots explicitly. Leave `DFLASH_DRAFTER`, `PACKED_PREFILL` and `DFLASH_ALPHA` commented so they adapt to the profile and lane count. Managed preparation needs neither `FLARE_CORE` nor `IGNITION_BIN`.
 
 ```dotenv
 FLARE_PROFILE=dflash2-mxfp8
