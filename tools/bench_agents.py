@@ -21,6 +21,10 @@ from urllib.parse import urlsplit
 
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
+    if sys.argv[1:2] == ['--tasks']:
+        import bench_tasks
+
+        sys.exit(bench_tasks.main(sys.argv[2:]))
 
 import client
 from quality_cases import parse_json, same, tool_def
