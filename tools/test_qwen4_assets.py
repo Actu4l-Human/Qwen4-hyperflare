@@ -67,6 +67,27 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((self.root / "flare/LICENSE").read_bytes(), b"license")
         self.assertEqual((self.root / "THIRD_PARTY_NOTICES").read_bytes(), b"upstream notices")
 
+    def test_new_flare_version_selects_the_pinned_official_archive(self):
+        payload = _archive({"flare/flare": b"new runtime", "flare/LICENSE": b"license"})
+
+        def release(asset, target):
+            self.assertEqual(asset.url, "https://github.com/NVIDIA/hyperflare-inference/releases/"
+                                        "download/v0.7.7/flare-linux-arm64.tgz")
+            self.assertEqual(asset.sha256, "b87f314ceacc53db98f776704edd89122d93cc24e92825dfc4e45ce2d3357484")
+            target.write(payload)
+            target.seek(0)
+
+        with patch.object(assets, "_download", side_effect=release):
+            cli = assets.install_flare(self.root, version="0.7.7")
+        self.assertEqual(cli.read_bytes(), b"new runtime")
+        self.assertTrue(os.access(cli, os.X_OK))
+        self.assertEqual((cli.parent / "LICENSE").read_bytes(), b"license")
+
+    def test_unpinned_flare_version_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "Flare version"):
+            assets.install_flare(self.root, version="0.7.6")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_checksum_failure_leaves_no_extracted_files(self):
         self._serve("_FLARE", _archive({"flare/flare": b"different bytes"}), sha256="0" * 64)
         with self.assertRaisesRegex(RuntimeError, "SHA-256"):

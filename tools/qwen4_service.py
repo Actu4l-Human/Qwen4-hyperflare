@@ -28,6 +28,15 @@ from client import ApiError
 from hyperflare_ready import probe
 
 
+_LEGACY_FLARE = '0.7.5'
+_MODERN_FLARE = '0.7.7'
+_ALPHA_FLAG = '--mtp-adaptive-verification-alpha'
+_MAX_VERIFICATION_FLAG = '--mtp-max-verification-token-budget'
+_COST_CACHE_FLAG = '--no-scheduler-cost-cache'
+_POLICY_FLAG = '--scheduler-policy'
+_COALESCE_FLAG = '--scheduler-prefix-coalesce-max-wait-ms'
+
+
 class LaunchError(Exception):
     pass
 
@@ -86,12 +95,20 @@ def options():
     if env.get('PACKED_PREFILL') == '1' and args.parallel == 1:
         raise LaunchError('PACKED_PREFILL requires PARALLEL >= 2')
     args.parallel_draft = env['FLARE_PROFILE'] != 'mtp'
+    args.alpha_override = env.get('DFLASH_ALPHA')
+    args.version = env.get('FLARE_VERSION', _LEGACY_FLARE)
+    if args.version not in (_LEGACY_FLARE, _MODERN_FLARE):
+        raise LaunchError('FLARE_VERSION must be 0.7.5 or 0.7.7')
+    check_retired_tuning(args)
     if args.parallel_draft:
         concurrent = env['FLARE_PROFILE'] == 'dflash2-mxfp8' and args.parallel > 1
         default_alpha = '1:1.5,2:1.5,4:1.0,8:0.8' if concurrent else '1.5'
-        args.alpha = verification_alpha(env.get('DFLASH_ALPHA', default_alpha))
+        args.alpha = default_alpha if args.alpha_override is None else verification_alpha(args.alpha_override)
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])
     args.managed = not env.get('FLARE_BIN')
+    args.policy = env.get('FLARE_SCHEDULER_POLICY')
+    if args.policy not in (None, 'balanced', 'interactive', 'throughput'):
+        raise LaunchError('FLARE_SCHEDULER_POLICY must be balanced, interactive or throughput')
     if env.get('SCHEDULER_COST_CACHE', '1') not in ('0', '1'):
         raise LaunchError('SCHEDULER_COST_CACHE must be 0 or 1')
     args.no_cost_cache = env.get('SCHEDULER_COST_CACHE') == '0'
@@ -100,7 +117,8 @@ def options():
         number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
         if args.managed or args.parallel == 1:
             raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
-    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / 'flare/flare')
+    runtime_dir = 'flare' if args.version == _LEGACY_FLARE else f'flare-{args.version}'
+    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / runtime_dir / 'flare')
     args.trust_store = env.get('FLARE_TRUST_STORE')
     if args.managed and not args.trust_store:
         args.trust_store = str(Path(env['STATE_DIR']) / 'trust.toml')
@@ -168,6 +186,52 @@ def prepare_core(args, lock_fd=None):
     return core
 
 
+def check_retired_tuning(args):
+    if args.version == _MODERN_FLARE and args.alpha_override is not None:
+        raise LaunchError(f'Flare {_MODERN_FLARE} does not support DFLASH_ALPHA; unset it or use Flare {_LEGACY_FLARE}')
+
+
+def check_runtime(args, env):
+    """Validate capabilities before exporting a core or stopping an active server."""
+    probe = subprocess.run([args.binary, '--version'], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=args.inspect_timeout)
+    reported = probe.stdout.strip() if probe.returncode == 0 else b''
+    if args.managed or args.version == _MODERN_FLARE:
+        if reported != f'flare {args.version}'.encode():
+            raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
+    elif reported == f'flare {_MODERN_FLARE}'.encode():
+        args.version = _MODERN_FLARE
+    check_retired_tuning(args)
+    if args.managed:
+        return
+
+    required = {}
+    if args.parallel_draft and args.version != _MODERN_FLARE:
+        required[_ALPHA_FLAG] = 'DFLASH_ALPHA' if args.alpha_override is not None else 'DFlash2 verification'
+        if args.parallel == 1:
+            required[_MAX_VERIFICATION_FLAG] = 'single-lane DFlash2 verification'
+    if args.policy is not None:
+        required[_POLICY_FLAG] = 'FLARE_SCHEDULER_POLICY'
+    if args.coalesce != '0':
+        required[_COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
+    flags = set()
+    if required or args.no_cost_cache:
+        help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
+                                            stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
+        flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
+    for flag, setting in required.items():
+        if flag.encode() not in flags:
+            raise LaunchError(f'FLARE_BIN does not support {setting} ({flag})')
+    if args.no_cost_cache and _COST_CACHE_FLAG.encode() not in flags:
+        # 0.7.7 hides this option. Clap validates the flag before `--help`
+        # exits, without loading a core or starting serving.
+        probe = subprocess.run([args.binary, 'run', _COST_CACHE_FLAG, '--help'], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=args.inspect_timeout)
+        if probe.returncode != 0:
+            raise LaunchError(f'FLARE_BIN does not support SCHEDULER_COST_CACHE=0 ({_COST_CACHE_FLAG})')
+
+
 def commands(args, core):
     binary = args.binary
     common = [core, '--tensor-parallel', '1']
@@ -184,16 +248,19 @@ def commands(args, core):
            '--max-concurrency', str(args.parallel), '--kv-cache-limit', str(args.context)]
     if args.parallel_draft:
         run.extend(['--embedding-table-storage', 'ram'])
-        # This is a total row budget, not a per-lane limit. Let the scheduler
-        # select from the full packed catalog when batching requests.
-        if args.parallel == 1:
-            run.extend(['--mtp-max-verification-token-budget', '7'])
-        run.extend(['--mtp-adaptive-verification-alpha', args.alpha,
-                    '--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
+        if args.version != _MODERN_FLARE:
+            # This is a total row budget, not a per-lane limit. Let the scheduler
+            # select from the full packed catalog when batching requests.
+            if args.parallel == 1:
+                run.extend([_MAX_VERIFICATION_FLAG, '7'])
+            run.extend([_ALPHA_FLAG, args.alpha])
+        run.extend(['--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
+    if args.policy is not None:
+        run.extend([_POLICY_FLAG, args.policy])
     if args.no_cost_cache:
-        run.append('--no-scheduler-cost-cache')
+        run.append(_COST_CACHE_FLAG)
     if args.coalesce != '0':
-        run.extend(['--scheduler-prefix-coalesce-max-wait-ms', args.coalesce])
+        run.extend([_COALESCE_FLAG, args.coalesce])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -445,13 +512,20 @@ def start(args, state, record, active, lock_fd):
         raise LaunchError(f'missing core {core}; run scripts/prepare.sh or correct FLARE_CORE')
     if core is None and not args.auto:
         raise LaunchError('no prepared core; run scripts/prepare.sh or set FLARE_CORE')
+    if reuse and args.managed and args.binary != active.command[0]:
+        raise LaunchError('different serving settings; use ./start.sh restart')
     if args.managed and not reuse:
         setup_env = {k: os.environ[k] for k in ('QWEN4_TOOLS', 'HF_HUB_OFFLINE')}
-        subprocess.run([sys.executable, '-EBs', 'tools/qwen4_setup.py', 'runtime'], check=True, env=setup_env)
+        component = 'runtime' if args.version == _LEGACY_FLARE else f'runtime-{args.version}'
+        subprocess.run([sys.executable, '-EBs', 'tools/qwen4_setup.py', component], check=True, env=setup_env)
     binary = shutil.which(args.binary)
     if not binary:
         raise LaunchError(f'FLARE_BIN not found: {args.binary}')
     args.binary = os.path.abspath(binary)
+    env = os.environ.copy()
+    for name in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'API_KEY', 'SECOND_API_KEY', 'TENSORFOLD_API_KEY'):
+        env.pop(name, None)
+    check_runtime(args, env)
     if reuse:
         _, run = commands(args, core)
         if run != active.command:
@@ -462,16 +536,6 @@ def start(args, state, record, active, lock_fd):
             if exited(active.fd):
                 discard_record(record, active.snapshot)
         return None
-    env = os.environ.copy()
-    for name in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'API_KEY', 'SECOND_API_KEY', 'TENSORFOLD_API_KEY'):
-        env.pop(name, None)
-    if not args.managed and (args.coalesce != '0' or args.no_cost_cache):
-        # Fail before a costly first export or replacing the active process.
-        flags = subprocess.check_output([args.binary, 'run', '--help'], env=env, timeout=args.inspect_timeout).split()
-        if args.coalesce != '0' and b'--scheduler-prefix-coalesce-max-wait-ms' not in flags:
-            raise LaunchError('FLARE_BIN does not support PREFIX_COALESCE_MS; use a patched runtime or set it to 0')
-        if args.no_cost_cache and b'--no-scheduler-cost-cache' not in flags:
-            raise LaunchError('FLARE_BIN does not support SCHEDULER_COST_CACHE=0')
     if core is None:
         core = prepare_core(args, lock_fd)
     inspect, run = commands(args, core)
@@ -557,7 +621,7 @@ def main():
             print(f'Stop the managed Flare process recorded in {record}')
         else:
             if args.managed and not Path(args.binary).is_file():
-                print(f'Would install the verified Flare 0.7.5 runtime at {args.binary}')
+                print(f'Would install the verified Flare {args.version} runtime at {args.binary}')
             core = resolve_core(args) or prepare_core(args)
             for cmd in commands(args, core):
                 print(shlex.join(cmd))

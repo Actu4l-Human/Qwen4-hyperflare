@@ -30,13 +30,30 @@ if a[0] == 'inspect':
         core['publisher'] = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
     print(json.dumps({'model': {'max_active': int(os.getenv('CAPACITY', '1'))}, 'engram_tables': 1, 'core': core}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
-assert a[0] == 'run'
 assert 'HF_TOKEN' not in os.environ
-if a == ['run', '--help']:
-    print('--no-scheduler-cost-cache')
-    if os.getenv('COALESCE_SUPPORT'):
-        print('--scheduler-prefix-coalesce-max-wait-ms <MS>')
+version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
+new_runtime = version == '0.7.7'
+legacy = ('--mtp-max-verification-token-budget', '--mtp-adaptive-verification-alpha')
+if a == ['--version']:
+    print(f'flare {version}')
     sys.exit(0)
+assert a[0] == 'run'
+hidden_cost = new_runtime or bool(os.getenv('HIDDEN_COST_SUPPORT'))
+if a[-1] == '--help':
+    if a[1:-1] and (a[1:-1] != ['--no-scheduler-cost-cache'] or os.getenv('NO_SCHEDULER_SUPPORT')):
+        sys.exit(2)
+    if not os.getenv('NO_SCHEDULER_SUPPORT'):
+        print('      --scheduler-policy <MODE>')
+        if not hidden_cost:
+            print('      --no-scheduler-cost-cache')
+    if not new_runtime:
+        for flag in legacy:
+            print(f'      {flag} <VALUE>')
+    if os.getenv('COALESCE_SUPPORT'):
+        print('      --scheduler-prefix-coalesce-max-wait-ms <MS>')
+    sys.exit(0)
+if new_runtime:
+    assert not any(flag in a for flag in legacy)
 arg = lambda flag: a[a.index(flag) + 1]
 if os.getenv('REVIEW'):
     import tomllib
@@ -513,6 +530,109 @@ if not target.exists():
         self.assertNotIn('--no-prefix-cache', run)
         self.assertNotIn('--no-scheduler-cost-cache', self.invoke('--dry-run', SCHEDULER_COST_CACHE='1', **settings))
         self.invoke('--dry-run', ok=False, SCHEDULER_COST_CACHE='never', errors=('SCHEDULER_COST_CACHE',))
+        self.assertFalse(self.state.exists())
+
+    def test_managed_runtime_dry_run_keeps_versions_separate_without_running_flare(self):
+        for version, directory in (('0.7.5', 'flare'), ('0.7.7', 'flare-0.7.7')):
+            with self.subTest(version=version):
+                out = self.invoke('--dry-run', FLARE_VERSION=version, FLARE_BIN='', FLARE_PROFILE='dflash2')
+                run = shlex.split(out.splitlines()[-1])
+                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5' / directory / 'flare'))
+                self.assertIn(f'Would install the verified Flare {version}', out)
+                self.assertEqual('--mtp-max-verification-token-budget' in run, version == '0.7.5')
+                self.assertEqual('--mtp-adaptive-verification-alpha' in run, version == '0.7.5')
+                self.assertIn('--verify-weights', run)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_managed_runtime_switch_keeps_the_same_prepared_core(self):
+        # Replace only the download boundary; real staging paths and lifecycle
+        # operations must use the runtime selected for each launch.
+        flare = Path(self.env['FLARE_BIN'])
+        setup = self.root / 'tools/qwen4_setup.py'
+        setup.write_text(f'''import os, shutil, sys
+from pathlib import Path
+root = Path(os.environ['QWEN4_TOOLS'])
+component = sys.argv[1]
+assert component in ('runtime', 'runtime-0.7.7'), component
+path = root / ('flare' if component == 'runtime' else 'flare-0.7.7') / 'flare'
+path.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2({str(flare)!r}, path)
+''')
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke(FLARE_BIN='')
+        original = json.loads(self.record.read_text())
+        settings = dict(FLARE_BIN='', FLARE_VERSION='0.7.7', FIXTURE_FLARE_VERSION='0.7.7')
+        self.invoke(ok=False, errors=('restart',), **settings)
+        self.assertEqual(json.loads(self.record.read_text()), original)
+        self.invoke('restart', FLARE_BIN='', FIXTURE_FLARE_VERSION='0.7.7', ok=False, errors=('FLARE_VERSION',))
+        self.assertEqual(json.loads(self.record.read_text()), original)
+        self.invoke('restart', **settings)
+        updated = json.loads(self.record.read_text())
+        self.assertNotEqual(updated['pid'], original['pid'])
+        self.assertEqual(updated['command'][2], original['command'][2])
+        self.assertTrue(updated['command'][0].endswith('/flare-0.7.7/flare'))
+        self.assertNotIn('--mtp-adaptive-verification-alpha', updated['command'])
+        self.assertIn('Hyperflare ready', self.invoke(**settings))
+        self.invoke('restart', FLARE_BIN='')
+        self.assertEqual(json.loads(self.record.read_text())['command'], original['command'])
+
+    def test_custom_runtime_dry_run_uses_selected_version_without_probing(self):
+        path = self.root / 'unavailable-flare'
+        run = shlex.split(self.invoke('--dry-run', FLARE_VERSION='0.7.7', FLARE_BIN=str(path),
+                                     FLARE_PROFILE='dflash2').splitlines()[-1])
+        self.assertEqual(run[0], str(path))
+        self.assertNotIn('--mtp-max-verification-token-budget', run)
+        self.assertNotIn('--mtp-adaptive-verification-alpha', run)
+        self.invoke('--dry-run', FLARE_VERSION='0.7.7', DFLASH_ALPHA='1.5', ok=False, errors=('DFLASH_ALPHA',))
+        self.assertFalse(self.state.exists())
+
+    def test_native_new_runtime_omits_retired_flags_and_accepts_hidden_timing_opt_out(self):
+        self.addCleanup(self.invoke, stop=True)
+        settings = dict(FIXTURE_FLARE_VERSION='0.7.7', SCHEDULER_COST_CACHE='0', FLARE_PROFILE='dflash2',
+                        FLARE_SCHEDULER_POLICY='interactive')
+        self.invoke(**settings)
+        cmd = json.loads(self.record.read_text())['command']
+        self.assertEqual(cmd[cmd.index('--scheduler-policy') + 1], 'interactive')
+        self.assertIn('--no-scheduler-cost-cache', cmd)
+        self.assertIn('--verify-weights', cmd)
+        self.assertNotIn('--no-prefix-cache', cmd)
+        self.assertNotIn('--mtp-max-verification-token-budget', cmd)
+        self.assertNotIn('--mtp-adaptive-verification-alpha', cmd)
+        self.assertIn('Hyperflare ready', self.invoke(**settings))
+
+    def test_custom_runtime_can_accept_timing_opt_out_without_listing_it_in_help(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke(FIXTURE_FLARE_VERSION='0.7.5-custom', HIDDEN_COST_SUPPORT='1', SCHEDULER_COST_CACHE='0')
+        cmd = json.loads(self.record.read_text())['command']
+        self.assertIn('--no-scheduler-cost-cache', cmd)
+        self.assertIn('--mtp-max-verification-token-budget', cmd)
+        self.assertIn('--mtp-adaptive-verification-alpha', cmd)
+
+    def test_unsupported_explicit_tuning_cannot_replace_an_active_service(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        for settings, setting in [
+            ({'FIXTURE_FLARE_VERSION': '0.7.7', 'DFLASH_ALPHA': '1.5'}, 'DFLASH_ALPHA'),
+            ({'NO_SCHEDULER_SUPPORT': '1', 'SCHEDULER_COST_CACHE': '0'}, 'SCHEDULER_COST_CACHE'),
+            ({'FIXTURE_FLARE_VERSION': '0.7.7', 'NO_SCHEDULER_SUPPORT': '1',
+              'SCHEDULER_COST_CACHE': '0'}, 'SCHEDULER_COST_CACHE'),
+            ({'NO_SCHEDULER_SUPPORT': '1', 'FLARE_SCHEDULER_POLICY': 'balanced'}, 'FLARE_SCHEDULER_POLICY'),
+        ]:
+            with self.subTest(setting=setting):
+                self.invoke('restart', ok=False, errors=(setting,), **settings)
+                self.assertEqual(self.record.read_bytes(), original)
+        self.assertIn('Hyperflare ready', self.invoke())
+
+    def test_only_explicit_scheduler_policy_overrides_runtime_configuration(self):
+        run = shlex.split(self.invoke('--dry-run').splitlines()[-1])
+        self.assertNotIn('--scheduler-policy', run)
+        for policy in ('balanced', 'interactive', 'throughput'):
+            with self.subTest(policy=policy):
+                run = shlex.split(self.invoke('--dry-run', FLARE_SCHEDULER_POLICY=policy).splitlines()[-1])
+                self.assertEqual(run[run.index('--scheduler-policy') + 1], policy)
+        self.invoke('--dry-run', FLARE_SCHEDULER_POLICY='fastest', ok=False, errors=('FLARE_SCHEDULER_POLICY',))
         self.assertFalse(self.state.exists())
 
     def test_incompatible_runtime_blocks_cold_batch_export(self):
