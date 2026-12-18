@@ -50,7 +50,8 @@ class WorkflowTests(unittest.TestCase):
             result = chat.solve([{'role':'user','content':'Compute the count as JSON'}], schema=schema,
                                 validate=check, corrections=1, max_tokens=128)
         self.assertEqual(json.loads(result.reply.content)['count'], 4)
-        self.assertGreater(call.call_args_list[1].kwargs['thinking_budget'], call.call_args_list[0].kwargs['thinking_budget'])
+        self.assertGreater(call.call_args_list[1].kwargs['thinking_token_budget'],
+                           call.call_args_list[0].kwargs['thinking_token_budget'])
         self.assertIn('sum-mismatch',call.call_args_list[1].args[0][-1]['content'])
         self.assertNotIn('"count":4',str(call.call_args_list[1].args))
 

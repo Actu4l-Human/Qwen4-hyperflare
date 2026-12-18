@@ -55,6 +55,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])), parse_float=Decimal)
             server.last_post = request
         server.requests.append((self.path, self.headers.get('Authorization'), request.get('model')))
+        if self.command == 'DELETE':
+            server.deleted.append((self.path, self.headers.get('Authorization'), self.headers.get('Content-Length')))
         body = server.body
         if body is None:
             if self.path.endswith('/models'):
@@ -78,13 +80,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass  # expected if the client rejected the response partway through
 
-    do_GET = do_POST = answer
+    do_GET = do_POST = do_DELETE = answer
 
 
 class TransportTest(unittest.TestCase):
     def serve(self, model='custom-model'):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        server.model, server.requests = model, []
+        server.model, server.requests, server.deleted = model, [], []
         server.flare = server.last_post = None
         server.body, server.status, server.chunk, server.delay = None, 200, 65536, 0
         server.url = f'http://127.0.0.1:{server.server_port}'
@@ -249,6 +251,43 @@ class TransportTest(unittest.TestCase):
                     client.get_json(path, timeout=.12)
                 self.assertLess(time.monotonic() - start, .6)
 
+    def test_deletes_only_an_exact_safe_response_id_without_a_body(self):
+        for value in (None, '', '..', 'resp_a/b', 'resp_a%2fb', 'resp_a?b', 'resp_a\n', 'réponse', 'a' * 257):
+            with self.subTest(value=value), self.assertRaises(client.ApiError):
+                client.delete_response(value)
+        self.assertEqual(self.server.requests, [])
+        receipt = {'id': 'resp_abc-123', 'object': 'response.deleted', 'deleted': True}
+        self.server.body = json.dumps(receipt).encode()
+        with patch.dict(os.environ, API_KEY=KEY):
+            self.assertEqual(client.delete_response('resp_abc-123'), receipt)
+        self.assertEqual(self.server.deleted, [('/v1/responses/resp_abc-123', f'Bearer {KEY}', None)])
+
+    def test_cli_sends_the_thinking_cap_separately_from_the_total(self):
+        with patch.dict(os.environ, MODEL=self.server.model), patch.object(
+                sys, 'argv', ['client.py', '--effort', 'xhigh', '--thinking-budget', '63', '--max-tokens', '128', 'q']), \
+                patch.object(sys, 'stdout', io.StringIO()), patch.object(sys, 'stderr', io.StringIO()):
+            self.assertEqual(client._cli(), client.PASS)
+        sent = self.server.last_post
+        self.assertEqual((sent.get('reasoning_effort'), sent.get('thinking_token_budget'), sent['max_tokens'],
+                          sent['chat_template_kwargs']), ('xhigh', 63, 128, {'enable_thinking': True}))
+        self.assertNotIn('thinking_budget', sent)
+
+    def test_chat_body_rejects_the_obsolete_budget_field_without_discovering_a_model(self):
+        with patch.object(client, 'model_id', side_effect=AssertionError('network')):
+            with self.assertRaisesRegex(client.ApiError, 'thinking_token_budget'):
+                client.chat_body([], thinking=True, thinking_budget=5)
+
+    def test_cli_rejects_a_budget_without_room_for_an_answer(self):
+        for argv in (['--thinking-budget', '1'], ['--think', '--effort', 'off'], ['--think', '--thinking-budget', '0'],
+                     ['--effort', 'low', '--thinking-budget', '8', '--max-tokens', '8'],
+                     ['--max-tokens', '0'], ['--max-tokens', str(2 ** 31)]):
+            with self.subTest(argv=argv), patch.object(sys, 'argv', ['client.py', *argv, 'q']), \
+                    patch.object(sys, 'stderr', io.StringIO()):
+                with self.assertRaises(SystemExit) as stop:
+                    client._cli()
+                self.assertEqual(stop.exception.code, client.CANNOT_RUN)
+        self.assertEqual(self.server.requests, [])
+
     def test_helios_whole_and_stream_preserve_reasoning_usage_and_timings(self):
         # Helios sends null usage until its final, choice-less usage chunk. Timings travel there too.
         usage = {'prompt_tokens': 12, 'completion_tokens': 4, 'total_tokens': 16,
@@ -264,23 +303,49 @@ class TransportTest(unittest.TestCase):
                             'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
                                 'role': 'assistant', 'reasoning_content': 'thought', 'content': 'OK'}}]}
         streamed = events(chunk({'role': 'assistant', 'content': ''}), chunk({'reasoning_content': 'thought'}),
-                          chunk({'content': 'OK'}), chunk({}, 'stop'), envelope | {
+                          chunk({'content': '\n'}), chunk({'content': 'OK'}), chunk({}, 'stop'), envelope | {
                               'object': 'chat.completion.chunk', 'choices': [], 'usage': usage, 'timings': timings})
         for stream, data in ((False, json.dumps(whole).encode()), (True, streamed)):
             with self.subTest(stream=stream), patch.dict(os.environ, MODEL=self.server.model):
                 self.server.body = data
                 reply = client.chat([{'role': 'user', 'content': 'hi'}], thinking=True, stream=stream)
-                self.assertEqual((reply.content, reply.reasoning, reply.finish_reason), ('OK', 'thought', 'stop'))
+                self.assertEqual((reply.content, reply.reasoning, reply.finish_reason),
+                                 ('\nOK' if stream else 'OK', 'thought', 'stop'))
                 self.assertEqual((reply.prompt_tokens, reply.cached_tokens), (12, 8))
-                self.assertEqual(reply.usage['completion_tokens_details']['reasoning_tokens'], 2)
+                self.assertEqual((reply.completion_tokens, reply.reasoning_tokens, reply.non_reasoning_tokens), (4, 2, 2))
                 self.assertEqual(reply.prefill_seconds, .125)
                 if stream:
-                    self.assertIsNotNone(reply.first_token_s)
+                    self.assertEqual(reply.first_reasoning_s, reply.first_token_s)
+                    self.assertTrue(0 < reply.first_chunk_s < reply.first_reasoning_s < reply.first_visible_s
+                                    <= reply.last_token_s <= reply.seconds)
+                else:
+                    self.assertIsNone(reply.first_visible_s)
+                    self.assertIsNone(reply.last_token_s)
+
+    def test_first_visible_ignores_whitespace_chunks_and_the_final_usage_event(self):
+        def delta(**value):
+            return {'choices': [{'delta': value}]}
+        data = events(delta(role='assistant', content=''), delta(reasoning_content='think'), delta(content='\n '),
+                      delta(content='Hi'), delta(content=' there'), FINISH, USAGE)
+        with patch.dict(os.environ, MODEL='m'), patch.object(client, '_open', return_value=io.BytesIO(data)), \
+                patch.object(client.time, 'monotonic', side_effect=(10, 11, 12, 13, 14, 15, 16, 17, 18)):
+            reply = client.chat([], stream=True)
+        self.assertEqual((reply.first_chunk_s, reply.first_token_s, reply.first_visible_s, reply.last_token_s,
+                          reply.seconds), (1, 2, 4, 5, 8))
+        self.assertEqual(reply.content, '\n Hi there')
+
+    def test_unreported_or_contradictory_reasoning_usage_never_implies_a_split(self):
+        for detail in (None, {}, {'reasoning_tokens': True}, {'reasoning_tokens': -1}, {'reasoning_tokens': 5}):
+            raw = CHAT | {'usage': {'completion_tokens': 4, 'completion_tokens_details': detail}}
+            self.assertIsNone(client._parse_whole(raw).non_reasoning_tokens)
+        raw = CHAT | {'usage': {'completion_tokens': 4, 'completion_tokens_details': {'reasoning_tokens': 0}}}
+        self.assertEqual(client._parse_whole(raw).non_reasoning_tokens, 4)
 
     def test_cli_shares_one_buffered_request_and_prints_choices_in_order(self):
         choices = [{'index': i, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': text}}
                    for i, text in ((1, 'second'), (0, 'first'))]
-        self.server.body = json.dumps({'choices': choices, 'usage': {'prompt_tokens': 8, 'completion_tokens': 6}}).encode()
+        usage = {'prompt_tokens': 8, 'completion_tokens': 6, 'completion_tokens_details': {'reasoning_tokens': 2}}
+        self.server.body = json.dumps({'choices': choices, 'usage': usage}).encode()
         with patch.dict(os.environ, MODEL=self.server.model), patch.object(
                 sys, 'argv', ['client.py', '--choices', '2', 'hello']), patch.object(
                 sys, 'stdout', new_callable=io.StringIO) as out, patch.object(sys, 'stderr', new_callable=io.StringIO) as err:
@@ -288,6 +353,7 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(self.server.last_post['n'], 2)
         self.assertEqual(out.getvalue().splitlines(), ['[choice 1]', 'first', '[choice 2]', 'second'])
         self.assertIn('6 total reply tokens', err.getvalue())
+        self.assertIn('reasoning 2 tok, non-reasoning 4 tok', err.getvalue())
         self.assertNotIn('tok/s', err.getvalue())
 
     def test_clock_steps_do_not_change_elapsed_or_first_token_time(self):

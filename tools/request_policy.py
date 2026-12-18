@@ -5,6 +5,14 @@ PROFILES = {'instant': (None, 0), 'light': ('low', 128), 'standard': ('low', 256
             'extended': ('high', 1024), 'reasoning': ('high', 2048), 'deep': ('high', 8192), 'maximum': ('xhigh', 16384)}
 ROUTERS = ('auto', 'auto-v2', 'adaptive')
 
+# The pinned Qwen4 template accepts exactly these efforts. Keep the existing off template setting.
+EFFORTS = ('off', 'low', 'high', 'xhigh')
+MAX_WIRE_BUDGET = 2 ** 32 - 1
+MAX_OUTPUT_TOKENS = 2 ** 31 - 1
+# Reasoning allowance each effort gets when the caller names none; they equal the balanced, reasoning and maximum profiles.
+EFFORT_BUDGETS = {'off': 0, 'low': 512, 'high': 2048, 'xhigh': 16384}
+MAX_ESCALATIONS = 2
+
 # Signals are instructions and structure, never language alone, benchmark IDs, answers or prior grades.
 _MATH = re.compile(r'\$[^$\n]{1,500}\$|\\(?:frac|sum|sqrt|begin|log|binom)\b|'
                    r'\b(?:polynomial|permutation|probability|integral|residue|divisible|factorial|'
@@ -75,12 +83,73 @@ def select_profile(messages, *, tools=None, response_format=None):
     return 'instant'
 
 
-def reasoning(profile, answer_tokens, *, reserve=0):
-    """Map an answer allowance to the wire. With --thinking-reserve, never add the same tokens twice."""
-    effort, budget = PROFILES[profile]
-    if answer_tokens <= 0 or reserve < 0 or (reserve and budget and reserve < budget + 1):
-        raise ValueError('need a positive answer allowance and reserve room for the reasoning close')
-    settings = {'thinking': bool(budget), 'max_tokens': answer_tokens if reserve else answer_tokens + budget}
-    if budget:
-        settings.update(reasoning_effort=effort, thinking_budget=budget)
+def wire_reasoning(effort, budget=None):
+    """The chat fields for one effort, validated before any network use: {thinking, [reasoning_effort],
+    [thinking_token_budget]}. A budget is optional here (None sends no cap) and meaningless with effort off."""
+    if effort not in EFFORTS:
+        raise ValueError('effort must be one of ' + ', '.join(EFFORTS))
+    if budget is not None and (type(budget) is not int or not 1 <= budget <= MAX_WIRE_BUDGET):
+        raise ValueError('thinking budget must be a whole number from 1 to 4294967295')
+    if effort == 'off':
+        if budget is not None:
+            raise ValueError('a thinking budget needs effort low, high or xhigh')
+        return {'thinking': False}
+    settings = {'thinking': True, 'reasoning_effort': effort}
+    if budget is not None:
+        settings['thinking_token_budget'] = budget
     return settings
+
+
+def reasoning(profile, answer_tokens, *, reserve=0, effort=None, budget=None):
+    """Helios max_tokens counts reasoning and answer together. Only legacy answer-only servers use reserve > 0.
+
+    An explicit effort replaces the profile; its budget defaults to the preset for that effort."""
+    if effort is None:
+        if budget is not None:
+            raise ValueError('a thinking budget needs an explicit effort')
+        effort, default = PROFILES[profile]
+        effort, budget = effort or 'off', default or None
+    elif budget is None:
+        budget = EFFORT_BUDGETS.get(effort) or None
+    if type(answer_tokens) is not int or answer_tokens <= 0 or type(reserve) is not int or reserve < 0:
+        raise ValueError('need a positive answer allowance and a non-negative reserve')
+    settings = wire_reasoning(effort, budget)
+    cap = settings.get('thinking_token_budget', 0)
+    if reserve and cap and reserve <= cap:
+        raise ValueError('legacy reserve must have room for the reasoning close')
+    total = answer_tokens if reserve else answer_tokens + cap
+    if total > MAX_OUTPUT_TOKENS:
+        raise ValueError('combined generation limit cannot exceed 2147483647 tokens')
+    settings['max_tokens'] = total
+    return settings
+
+
+def check_escalation_limit(steps):
+    if type(steps) is not int or not 0 <= steps <= MAX_ESCALATIONS:
+        raise ValueError(f'escalation steps must be 0 to {MAX_ESCALATIONS}')
+
+
+def escalation_ladder(effort, budget, steps, *, fixed_budget=False):
+    """The starting effort, then up to `steps` higher efforts. An explicit cap applies to every attempt."""
+    check_escalation_limit(steps)
+    rank = EFFORTS.index(effort or 'off')
+    ladder = [(EFFORTS[rank], budget)]
+    for higher in EFFORTS[rank + 1:rank + 1 + steps]:
+        ladder.append((higher, budget if fixed_budget else max(EFFORT_BUDGETS[higher], budget)))
+    return ladder
+
+
+def escalation_reason(reply, check=None):
+    """Why a finished reply warrants another, higher attempt, else None. Only a turn that produced no visible answer
+    and no tool call qualifies, or one a caller's own check refuses. A reply with tool calls is never re-run, so a
+    call proposed once cannot be proposed (or executed by a caller) twice; neither is a visible answer that merely
+    ran out of room, which more reasoning would not lengthen."""
+    if reply.tool_calls or reply.finish_reason == 'tool_calls':
+        return None
+    if not reply.content.strip():
+        if reply.finish_reason == 'length':
+            return 'truncated-before-answer'
+        return 'empty' if reply.finish_reason == 'stop' else None
+    if reply.finish_reason == 'stop' and check is not None and check(reply) is not None:
+        return 'rejected'
+    return None

@@ -47,7 +47,7 @@ import visioncheck
 KIND = 'cache-long-v1'
 RETENTION_KIND = 'cache-long-retention-v1'
 FOLLOW_UP = 'Repeat that exact passphrase only.'
-SETTINGS = {'max_tokens': 64, 'seed': 4321, 'thinking': True, 'thinking_budget': 8}
+SETTINGS = {'max_tokens': 64, 'seed': 4321, 'thinking': True, 'thinking_token_budget': 8}
 DEPTH = 0.6                                      # where the passphrase sits in the text
 SEED = 7                                         # the conversation's text; the pressure uses another
 MIN_RESUMED = 0.5                                # of the follow-up's prompt, on the first resume
@@ -321,7 +321,7 @@ def cold_turn(v, label, row, secret):
         v.failures.append(f'{label}: finish {row["finish"]!r}, not \'stop\': a reply cut off at the limit is no reference')
     if row['reasoning_tokens'] is None or row['reasoning_tokens'] == 0:
         v.unchecked.append(f'{label}: no generated reasoning tokens reported for the thinking turn')
-    elif not 0 < row['reasoning_tokens'] <= SETTINGS['thinking_budget'] + 1:
+    elif not 0 < row['reasoning_tokens'] <= SETTINGS['thinking_token_budget'] + 1:
         v.failures.append(f'{label}: generated reasoning exceeds the thinking budget')
     if row['completion'] is None or row['completion'] <= 0:
         v.unchecked.append(f'{label}: no completion-token count')

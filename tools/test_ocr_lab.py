@@ -286,7 +286,7 @@ class Receipt(unittest.TestCase):
         self.assertEqual(code, client.PASS)
         for _, settings in self.posts:
             self.assertTrue(settings['thinking'])
-            self.assertEqual(settings['thinking_budget'], 512)
+            self.assertEqual(settings['thinking_token_budget'], 512)
             self.assertEqual(settings['response_format']['json_schema']['schema'],
                              {'type': 'array', 'items': {'type': 'string'}})
         self.assertEqual(self.doc()['settings']['max_tokens'], 1024 + 512)

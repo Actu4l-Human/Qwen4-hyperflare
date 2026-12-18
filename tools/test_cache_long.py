@@ -812,7 +812,7 @@ class RequestShape(LongRun):
         self.assertEqual([part['type'] for part in first[0]['content']], ['image_url', 'text'])
         self.assertIn(f'the secret passphrase is {SECRET}', first[0]['content'][1]['text'])
         body = calls[0].body
-        self.assertEqual((body['seed'], body['max_tokens'], body['temperature'], body['thinking_budget'],
+        self.assertEqual((body['seed'], body['max_tokens'], body['temperature'], body['thinking_token_budget'],
                           body['chat_template_kwargs']), (4321, 64, 0.0, 8, {'enable_thinking': True}))
         follow = calls[1].args[0]
         self.assertEqual([m['role'] for m in follow],

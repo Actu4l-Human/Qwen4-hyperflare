@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Opt-in Qwen4 request policies. The ordinary client and raw OpenAI API are unchanged.
+"""Opt-in Qwen4 request policies; ordinary text chat stays immediate by default.
 
   tools/smart_client.py --profile auto --drafts auto 'Explain a cache miss.'
+  tools/smart_client.py --effort high --thinking-budget 1500 --answer-tokens 400 --stream 'Prove it.'
+  tools/smart_client.py --effort low --escalate 2 'Hard question.'    # re-run at high, then xhigh, only if no answer
   tools/smart_client.py --pdf invoice.pdf --pages 1,3 --schema fields.json --retry 'Extract the charges.'
 
 Use Session.ask from Python for repeated calls and an optional domain validator. The application explicitly
@@ -16,17 +18,61 @@ import cache_parity
 import client
 import media_input
 import quality_cases as qc
-from request_policy import PROFILES, ROUTERS, reasoning, resolve
+from request_policy import (EFFORTS, EFFORT_BUDGETS, MAX_ESCALATIONS, PROFILES, ROUTERS, check_escalation_limit,
+                            escalation_ladder, escalation_reason, reasoning, resolve, wire_reasoning)
+
+
+def _attempt(reply, effort, budget, reason):
+    """One request's evidence, from the reply's own server fields; an unreported value stays None."""
+    return {'effort': effort, 'thinking_budget': budget or None, 'finish': reply.finish_reason,
+            'prompt_tokens': reply.prompt_tokens, 'cached_tokens': reply.cached_tokens,
+            'completion_tokens': reply.completion_tokens, 'reasoning_tokens': reply.reasoning_tokens,
+            'non_reasoning_tokens': reply.non_reasoning_tokens, 'seconds': reply.seconds,
+            'first_chunk_s': reply.first_chunk_s, 'first_token_s': reply.first_token_s,
+            'first_reasoning_s': reply.first_reasoning_s, 'first_visible_s': reply.first_visible_s,
+            'last_token_s': reply.last_token_s,
+            'reason': reason}
+
+
+def spent(reply):
+    """Everything a reply cost, earlier escalated requests included: {'requests', 'seconds', and the token sums}.
+    A sum is None unless every request reported that count."""
+    rows = reply.attempts or [_attempt(reply, None, None, None)]
+    def total(key):
+        values = [row[key] for row in rows]
+        return None if any(v is None for v in values) else sum(values)
+    return {'requests': len(rows), 'seconds': sum(row['seconds'] for row in rows),
+            **{k: total(k) for k in ('prompt_tokens', 'completion_tokens', 'reasoning_tokens', 'non_reasoning_tokens')}}
 
 
 class Session:
-    """A caller-owned session. Callers retain and append the returned assistant turns themselves."""
-    def __init__(self, *, profile='auto', drafts='server', reserve=0):
+    """A caller-owned session. Callers retain and append the returned assistant turns themselves.
+
+    effort ('off', 'low', 'high', 'xhigh') replaces the profile; thinking_budget (tokens, needs effort low, high or
+    xhigh) caps each request and is separate from the answer allowance. escalate (0–2, default off) lets a turn
+    that ends with no visible answer and no tool call, or that the caller's `check` refuses, be asked again at the
+    next higher efforts. Every request is bounded, listed in reply.attempts and counted by spent(); nothing is
+    doubled silently. A reply holding tool calls is never asked again, and tools are never executed here.
+    stream=True measures the first visible-answer time, but the client buffers the output. reserve is for a verified
+    legacy answer-only server; leave it at zero on Helios."""
+    def __init__(self, *, profile='auto', drafts='server', reserve=0, effort=None, thinking_budget=None,
+                 escalate=0, stream=False):
         if profile not in (*PROFILES, *ROUTERS) or drafts not in ('server', 'auto', 'on', 'off'):
             raise client.ApiError('unknown reasoning or drafting policy')
         if type(reserve) is not int or not 0 <= reserve <= 65535:
             raise client.ApiError('reserve must be the server THINKING_RESERVE (0–65535)')
+        if effort is None and thinking_budget is not None:
+            raise client.ApiError('a thinking budget needs an effort')
+        try:
+            if effort is not None:
+                wire_reasoning(effort, thinking_budget)
+            check_escalation_limit(escalate)
+        except ValueError as exc:
+            raise client.ApiError(str(exc)) from None
+        if type(stream) is not bool:
+            raise client.ApiError('stream must be true or false')
         self.profile, self.drafts, self.reserve = profile, drafts, reserve
+        self.effort, self.thinking_budget, self.escalate, self.stream = effort, thinking_budget, escalate, stream
         self._planner = self._documents = None
 
     def append_pdf(self, messages, data, question, *, pages=None, mode='auto'):
@@ -49,6 +95,8 @@ class Session:
         import structured
         if type(corrections) is not int or not 0 <= corrections <= 2:
             raise client.ApiError('choose zero, one or two corrections')
+        if self.effort is not None:
+            raise client.ApiError('an effort override does not combine with verified solving; use a profile')
         if self.drafts == 'auto' and candidates != 1:
             raise client.ApiError('parallel proposals require a fixed drafting policy')
         if sum(x is not None for x in (schema, tools, verify, vote)) != 1 or (validate and schema is None):
@@ -72,16 +120,28 @@ class Session:
             raise client.ApiError('reasoning reserve too small for the requested escalation')
         def send(history, effort, sample):
             sampling = {'seed':4321} if sample is None else {'seed':sample, 'temperature':1., 'top_p':.95, 'top_k':20}
-            return self.ask(history, max_tokens=max_tokens, profile=effort, deferrable=deferrable, **sampling, **fields)
+            return self.ask(history, max_tokens=max_tokens, profile=effort, deferrable=deferrable, escalate=0,
+                            **sampling, **fields)
         return verified.solve(send, messages, profile=profile, verify=verify, vote=vote, corrections=corrections,
                               candidates=candidates, seed=seed, allow_tools=tools is not None)
 
     def ask(self, messages, *, max_tokens=512, schema=None, validate=None, retry=False, deferrable=False,
-            temperature=0.0, profile=None, **extra):
+            temperature=0.0, profile=None, escalate=None, check=None, **extra):
+        """check(reply) -> None to accept or any value to refuse; it only decides escalation (it needs escalate > 0)."""
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65535:
             raise client.ApiError('answer tokens must be 1–65535')
-        if {'draft', 'thinking', 'thinking_budget', 'reasoning_effort', 'priority', 'chat_template_kwargs'} & extra.keys():
+        if {'draft', 'thinking', 'thinking_budget', 'thinking_token_budget', 'reasoning_effort', 'enable_thinking',
+                'reasoning', 'priority', 'chat_template_kwargs', 'max_completion_tokens'} & extra.keys():
             raise client.ApiError('use the session policies for reasoning, priority and drafting')
+        escalate = self.escalate if escalate is None else escalate
+        if check is not None and (not escalate or not callable(check)):
+            raise client.ApiError('a callable check needs escalation enabled')
+        if escalate and schema is not None and retry:
+            raise client.ApiError('choose schema retry or escalation, not both: the requests would multiply')
+        if profile is not None and self.effort is not None:
+            raise client.ApiError('the session effort already replaces the profile')
+        if self.stream:
+            extra.setdefault('stream', True)
         if schema is None and (retry or validate is not None):
             raise client.ApiError('validation and corrective retry require a schema')
         if schema is not None and any(k in extra for k in ('tools', 'tool_choice', 'response_format')):
@@ -90,29 +150,47 @@ class Session:
             extra['priority'] = 'background'
         if profile is not None and profile not in (*PROFILES, *ROUTERS):
             raise client.ApiError('unknown reasoning policy')
-        profile = resolve(profile or self.profile, messages, tools=extra.get('tools'),
-                          response_format={'type':'json_schema'} if schema is not None else extra.get('response_format'))
+        if self.effort is not None:
+            start = (self.effort, self.thinking_budget or EFFORT_BUDGETS[self.effort])
+        else:
+            profile = resolve(profile or self.profile, messages, tools=extra.get('tools'),
+                              response_format={'type':'json_schema'} if schema is not None else extra.get('response_format'))
+            effort, budget = PROFILES[profile]
+            start = (effort or 'off', budget)
+        try:
+            ladder = escalation_ladder(*start, escalate, fixed_budget=self.thinking_budget is not None)
+        except ValueError as exc:
+            raise client.ApiError(str(exc)) from None
 
         def send(history, *, max_tokens, **fields):
+            # Every attempt is validated before the first request, so a reserve too small for a later step fails
+            # here and not after tokens were spent.
             try:
-                settings = reasoning(profile, max_tokens, reserve=self.reserve)
+                plans = [reasoning(None, max_tokens, reserve=self.reserve, effort=e, budget=b or None) for e, b in ladder]
             except ValueError as exc:
                 raise client.ApiError(str(exc)) from None
-            if self.drafts == 'auto':
-                if self._planner is None:
-                    from draft_policy import DraftPolicy
-                    self._planner = DraftPolicy()
-                load = client.load_status()
-                running, _ = client.load_counts(load)
-                # An unknown budget is never proof that changing modes is safe.
-                settings['draft'] = self._planner.choose(history, max_tokens=settings['max_tokens'], running=running,
-                    lanes=load['lanes'], cached_session=cache_parity.funded() != 0, tools=extra.get('tools'),
-                    response_format=fields.get('response_format', extra.get('response_format')))
-            elif self.drafts != 'server':
-                settings['draft'] = self.drafts == 'on'
-            reply = client.chat(history, temperature=temperature, **settings, **extra, **fields)
-            if self._planner is not None:
-                self._planner.observe(reply)
+            attempts = []
+            for settings, (effort, budget) in zip(plans, ladder):
+                if self.drafts == 'auto':
+                    if self._planner is None:
+                        from draft_policy import DraftPolicy
+                        self._planner = DraftPolicy()
+                    load = client.load_status()
+                    running, _ = client.load_counts(load)
+                    # An unknown budget is never proof that changing modes is safe.
+                    settings['draft'] = self._planner.choose(history, max_tokens=settings['max_tokens'], running=running,
+                        lanes=load['lanes'], cached_session=cache_parity.funded() != 0, tools=extra.get('tools'),
+                        response_format=fields.get('response_format', extra.get('response_format')))
+                elif self.drafts != 'server':
+                    settings['draft'] = self.drafts == 'on'
+                reply = client.chat(history, temperature=temperature, **settings, **extra, **fields)
+                if self._planner is not None:
+                    self._planner.observe(reply)
+                reason = escalation_reason(reply, check) if escalate else None
+                attempts.append(_attempt(reply, effort, budget, reason))
+                if reason is None:
+                    break
+            reply.attempts = attempts
             return reply
 
         if schema is not None:
@@ -135,10 +213,16 @@ def read_input(path, limit):
 def main(argv=None):
     p = client.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('question')
-    p.add_argument('--profile', choices=[*ROUTERS, *PROFILES], default='auto')
+    p.add_argument('--profile', choices=[*ROUTERS, *PROFILES], help='default: auto')
+    p.add_argument('--effort', choices=EFFORTS, help='fixed reasoning effort instead of a profile')
+    p.add_argument('--thinking-budget', type=int, metavar='TOKENS',
+                   help='reasoning cap for --effort low, high or xhigh; the answer allowance is added to it')
+    p.add_argument('--escalate', type=int, choices=range(MAX_ESCALATIONS + 1), default=0,
+                   help='extra attempts at higher effort after an empty or reasoning-only reply; explicit cap is kept')
+    p.add_argument('--stream', action='store_true', help='measure first reasoning/answer times; print the buffered reply')
     p.add_argument('--drafts', choices=('server', 'auto', 'on', 'off'), default='server')
     p.add_argument('--answer-tokens', type=int, default=512)
-    p.add_argument('--reserve', type=int, default=0, help='match the launched server THINKING_RESERVE')
+    p.add_argument('--reserve', type=int, default=0, help='legacy servers with an independent answer cap only; 0 on Helios')
     p.add_argument('--background', action='store_true', help='let queued interactive work go first')
     p.add_argument('--schema', type=Path, help='local JSON schema, validated before and after generation')
     p.add_argument('--retry', action='store_true', help='one corrective attempt on invalid structured output')
@@ -167,7 +251,14 @@ def main(argv=None):
             p.error('retrieval needs --source or --pdf, with a 256–1000000 character budget')
     if args.ocr and (len(args.image) != 1 or args.detail):
         p.error('--ocr requires one PNG and cannot be combined with --detail')
-    session = Session(profile=args.profile, drafts=args.drafts, reserve=args.reserve)
+    if args.effort and args.profile:
+        p.error('--effort replaces --profile; choose one')
+    if args.thinking_budget is not None and args.effort in (None, 'off'):
+        p.error('--thinking-budget needs --effort low, high or xhigh')
+    if args.escalate and args.retry:
+        p.error('choose --retry or --escalate, not both')
+    session = Session(profile=args.profile or 'auto', drafts=args.drafts, reserve=args.reserve, effort=args.effort,
+                      thinking_budget=args.thinking_budget, escalate=args.escalate, stream=args.stream)
     from structured import InvalidOutput, parse_json
     try:
         schema = parse_json(read_input(args.schema, 64 << 10)) if args.schema else None
@@ -179,6 +270,8 @@ def main(argv=None):
     checked = args.candidates != 1 or args.corrections or args.checks or args.evidence or args.integer_vote or args.seed is not None
     if bool(args.checks) != bool(args.sandbox_image) or (args.evidence and not args.schema):
         p.error('--checks needs --sandbox-image; --evidence needs --schema')
+    if checked and (args.effort or args.escalate):
+        p.error('--effort and --escalate do not combine with verified solving; use --profile and --corrections')
     if checked and (args.retry or sum(bool(x) for x in (args.checks, args.schema, args.integer_vote)) != 1
                     or args.integer_vote and (args.candidates == 1 or args.corrections)):
         p.error('choose checks, a schema or a multi-answer vote; use --corrections rather than --retry')
@@ -259,7 +352,15 @@ def main(argv=None):
         print(f'smart_client: {client._one_line(exc, None)}', file=sys.stderr)
         return client.FAIL
     print(client.model_output(reply.content))
-    return client.PASS if reply.finish_reason == 'stop' else client.FAIL
+    if args.effort or args.escalate or args.stream:
+        for row in reply.attempts:
+            print(client._one_line('smart_client: ' + ', '.join(f'{k} {v}' for k, v in row.items() if v is not None), None),
+                  file=sys.stderr)
+        total = spent(reply)
+        print(client._one_line('smart_client: total ' + ', '.join(f'{k} {v:.2f}' if k == 'seconds' else f'{k} {v}'
+                                                                   for k, v in total.items() if v is not None), None),
+              file=sys.stderr)
+    return client.PASS if reply.finish_reason == 'stop' and (not args.escalate or reply.content.strip()) else client.FAIL
 
 
 if __name__ == '__main__':

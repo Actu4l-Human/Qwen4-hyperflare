@@ -6,7 +6,8 @@ set, is sent as a bearer token. A redirect is never followed and no proxy is eve
 server API_URL names, directly, and over plain HTTP only when that is loopback.
 MODEL overrides the model id, which is otherwise the first id of /v1/models.
 
-As a command:   tools/client.py [--stream | --choices N] [--think] [--image FILE | --video FILE | --pdf FILE] "message"
+As a command:   tools/client.py [--stream | --choices N] [--think | --effort off|low|high|xhigh] [--thinking-budget N]
+                                [--image FILE | --video FILE | --pdf FILE] "message"
 prints the reply (and, on stderr, the prompt/cached/reply token counts and the server's timings).
 
 Thinking is off unless asked (chat_template_kwargs {"enable_thinking": false}). Errors are one line on stderr, never
@@ -34,6 +35,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from request_policy import EFFORTS, MAX_OUTPUT_TOKENS, MAX_WIRE_BUDGET, wire_reasoning
 
 PASS, FAIL, CANNOT_RUN, UNCHECKED = 0, 1, 2, 3
 
@@ -347,7 +350,8 @@ def json_chunks(value, *, sort_keys=False):
         raise TypeError("expected a JSON value")
 
 
-def _open(path: str, body=None, timeout: float | _Deadline = 3600, *, url=None, anonymous=False, status_only=False):
+def _open(path: str, body=None, timeout: float | _Deadline = 3600, *, url=None, anonymous=False, status_only=False,
+          method=None):
     """Open one direct request. A caller can supply a shared budget and omit auth or server error text."""
     url = endpoint() if url is None else normalize_api_url(url)
     if anonymous:
@@ -363,7 +367,7 @@ def _open(path: str, body=None, timeout: float | _Deadline = 3600, *, url=None, 
             data = "".join(json_chunks(body)).encode()
     except (TypeError, ValueError, RecursionError):
         raise ApiError(f"{path}: request body must be finite JSON") from None
-    req = urllib.request.Request(url + path, data, headers, method="GET" if body is None else "POST")
+    req = urllib.request.Request(url + path, data, headers, method=method or ("GET" if body is None else "POST"))
     req.deadline = deadline = timeout if isinstance(timeout, _Deadline) else _Deadline(timeout)
     destination = 'API_URL' if status_only else url
     try:
@@ -427,6 +431,18 @@ def get_json(path: str, timeout: float = 30):
 
 def post_json(path: str, body: dict, timeout: float = 3600):
     return _json_request(path, body, timeout)
+
+
+def delete_response(response_id: str, timeout: float = 30) -> dict:
+    """Delete this one stored response using the protected, non-redirecting transport."""
+    if not isinstance(response_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", response_id):
+        raise ApiError("invalid stored response ID")
+    path = f"/v1/responses/{response_id}"
+    with _open(path, timeout=timeout, method="DELETE", status_only=True) as resp:
+        receipt = _decode_json(path, b"".join(_chunks(path, resp, JSON_LIMIT, resp.deadline)))
+    if not isinstance(receipt, dict):
+        raise ApiError(f"{path}: invalid deletion reply")
+    return receipt
 
 
 _MODEL = None       # the last model discovered
@@ -549,7 +565,35 @@ class Reply:
         self.speculative = {}
         self.seconds = 0.0            # wall time of the request
         self.first_token_s = None     # streamed: wall time to the first content/reasoning/tool delta
+        # Streamed only, seconds from the request start; None when the stream never produced the event (never zero).
+        self.first_chunk_s = None     # the first event that carries a choice, usually the text-free role header
+        self.first_reasoning_s = None # the first reasoning delta
+        self.first_visible_s = None   # the first content delta with non-whitespace text: the answer, not the thinking
+        self.last_token_s = None      # the last content/reasoning/tool delta; `seconds` also spans the usage event
+        self.attempts = []            # smart_client's escalation ledger: one summary per request behind this reply
         self.raw = None
+
+    def _count(self, group, name):
+        source = self.usage.get(group) if group else self.usage
+        n = source.get(name) if isinstance(source, dict) else None
+        return n if type(n) is int and n >= 0 else None
+
+    @property
+    def completion_tokens(self):
+        """usage.completion_tokens: every generated token, controls such as the reasoning close included."""
+        return self._count(None, "completion_tokens")
+
+    @property
+    def reasoning_tokens(self):
+        """usage.completion_tokens_details.reasoning_tokens as the server reports it; None when it does not."""
+        return self._count("completion_tokens_details", "reasoning_tokens")
+
+    @property
+    def non_reasoning_tokens(self):
+        """completion_tokens minus reasoning_tokens, only when both are reported and consistent. It is not the count
+        of visible answer text: the server counts control tokens (such as the end of turn) in the completion."""
+        total, thought = self.completion_tokens, self.reasoning_tokens
+        return total - thought if total is not None and thought is not None and thought <= total else None
 
     @property
     def prompt_tokens(self):
@@ -584,6 +628,12 @@ class Reply:
 
 
 def chat_body(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False, **extra) -> dict:
+    """The request body. Helios uses `thinking_token_budget` for an optional positive reasoning cap."""
+    if "thinking_budget" in extra:
+        raise ApiError("Helios uses thinking_token_budget, not thinking_budget")
+    cap = extra.get("thinking_token_budget")
+    if cap is not None and (type(cap) is not int or not 1 <= cap <= MAX_WIRE_BUDGET):
+        raise ApiError("thinking_token_budget must be a whole number from 1 to 4294967295")
     body = {"model": model_id(), "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": bool(thinking)}}
     if stream:
@@ -594,7 +644,7 @@ def chat_body(messages, max_tokens=256, thinking=False, temperature=0.0, stream=
 
 
 def chat(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False, timeout=3600, **extra) -> Reply:
-    """POST /v1/chat/completions. extra fields (tools, seed, draft, ...) go into the body as given."""
+    """POST /v1/chat/completions. For Helios, max_tokens is the total and thinking_token_budget caps reasoning."""
     body = chat_body(messages, max_tokens, thinking, temperature, stream, **extra)
     t0 = time.monotonic()
     if not stream:
@@ -757,6 +807,7 @@ def _stream(path, body, timeout, t0) -> Reply:
     try:
         with _open(path, body, timeout) as resp:
             for chunk in stream_events(path, resp):
+                at = time.monotonic() - t0
                 for key, attr in (("usage", "usage"), ("tensorfold", "tensorfold"), ("speculative", "speculative")):
                     if chunk.get(key):
                         setattr(r, attr, chunk[key])
@@ -764,13 +815,19 @@ def _stream(path, body, timeout, t0) -> Reply:
                     r.timings = chunk["timings"]
                 for choice in chunk.get("choices", ()):
                     delta, got = choice.get("delta") or {}, False
+                    if r.first_chunk_s is None:
+                        r.first_chunk_s = at
                     if delta.get("content"):
                         r.content += delta["content"]
                         got = True
+                        if r.first_visible_s is None and delta["content"].strip():
+                            r.first_visible_s = at
                     for k in ("reasoning_content", "reasoning"):
                         if delta.get(k):
                             r.reasoning += delta[k]
                             got = True
+                            if r.first_reasoning_s is None:
+                                r.first_reasoning_s = at
                     for c in delta.get("tool_calls") or []:
                         slot = calls.setdefault(c.get("index", 0), {"id": None, "name": None, "arguments": ""})
                         if c.get("id"):
@@ -781,8 +838,10 @@ def _stream(path, body, timeout, t0) -> Reply:
                         if fn.get("arguments"):
                             slot["arguments"] += fn["arguments"]
                         got = True
-                    if got and r.first_token_s is None:
-                        r.first_token_s = time.monotonic() - t0
+                    if got:
+                        r.last_token_s = at
+                        if r.first_token_s is None:
+                            r.first_token_s = at
                     if choice.get("finish_reason"):
                         r.finish_reason = choice["finish_reason"]
         r.tool_calls = [calls[i] for i in sorted(calls)]
@@ -885,43 +944,75 @@ def _print_message(r):
         print(model_output(f"[tool call] {c['name']}({c['arguments']})"))
 
 
+def _usage_split(reply):
+    reasoning, other = reply.reasoning_tokens, reply.non_reasoning_tokens
+    return ((f", reasoning {reasoning} tok" if reasoning is not None else "")
+            + (f", non-reasoning {other} tok" if other is not None else ""))
+
+
 def _cli() -> int:
     import media_input
 
-    p = ArgumentParser(description="One chat request to the served model (thinking off unless --think).")
+    p = ArgumentParser(description="One chat request to the served model (thinking off by default).")
     p.add_argument("message")
     output = p.add_mutually_exclusive_group()
-    output.add_argument("--stream", action="store_true", help="stream the reply")
+    output.add_argument("--stream", action="store_true", help="measure streamed events; print the buffered reply")
     output.add_argument("--choices", type=int, choices=range(1, 9), default=1,
                         help="request multiple buffered answers sharing one prompt")
-    p.add_argument("--think", action="store_true", help="enable thinking")
-    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--think", action="store_true", help="enable thinking (the template's default effort)")
+    p.add_argument("--effort", choices=EFFORTS, help="reasoning effort; off disables thinking, others enable it")
+    p.add_argument("--thinking-budget", type=int, metavar="TOKENS",
+                   help="cap the reasoning at this many tokens (sent as thinking_token_budget); separate from, and "
+                        "below, --max-tokens, which counts reasoning and answer together")
+    p.add_argument("--max-tokens", type=int, default=512, help="total generation limit, including all reasoning and controls")
     p.add_argument("--temperature", type=float, default=0.0)
     media_input.add_arguments(p)
     a = p.parse_args()
     media_input.validate_arguments(p, a)
+    if not 1 <= a.max_tokens <= MAX_OUTPUT_TOKENS:
+        p.error("--max-tokens must be between 1 and 2147483647")
+    if a.think and a.effort == "off":
+        p.error("--think conflicts with --effort off")
+    thinking = a.think or a.effort not in (None, "off")
+    if a.thinking_budget is not None and not thinking:
+        p.error("--thinking-budget needs --think or --effort low, high or xhigh")
+    try:
+        reasoning = wire_reasoning(a.effort or ("high" if thinking else "off"), a.thinking_budget)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not a.effort:
+        reasoning.pop("reasoning_effort", None)   # --think alone leaves the effort to the template
+    if a.thinking_budget is not None and a.thinking_budget >= a.max_tokens:
+        p.error("--thinking-budget must be below --max-tokens, which counts reasoning and answer together")
+    reasoning.pop("thinking")
     content = media_input.local_content(a, a.message)
     messages = [{"role": "user", "content": content}]
     if a.choices > 1:
-        body = chat_body(messages, a.max_tokens, a.think, a.temperature, n=a.choices)
+        body = chat_body(messages, a.max_tokens, thinking, a.temperature, n=a.choices, **reasoning)
         start = time.monotonic()
         raw = post_json("/v1/chat/completions", body)
         elapsed = time.monotonic() - start
         for i, choice in enumerate(completion_choices(raw, a.choices), 1):
             print(f"[choice {i}]")
             _print_message(_message_reply(choice))
-        usage = raw.get("usage") or {}
-        print(_one_line(f"[{body['model']}] prompt {usage.get('prompt_tokens')} tok, "
-                        f"{usage.get('completion_tokens')} total reply tokens, {elapsed:.2f} s"), file=sys.stderr)
+        aggregate = Reply()
+        aggregate.usage = raw.get("usage") or {}
+        print(_one_line(f"[{body['model']}] prompt {aggregate.prompt_tokens} tok, "
+                        f"{aggregate.completion_tokens} total reply tokens, {elapsed:.2f} s"
+                        + _usage_split(aggregate)), file=sys.stderr)
         return PASS
-    r = chat(messages, a.max_tokens, a.think, a.temperature, a.stream)
+    r = chat(messages, a.max_tokens, thinking, a.temperature, a.stream, **reasoning)
     _print_message(r)
     rate = r.timings.get('predicted_per_second', r.tensorfold.get('tokens_per_second'))
     stats = (f"[{model_id()}] prompt {r.prompt_tokens} tok, cached {r.cached_tokens}, reply "
-             f"{r.usage.get('completion_tokens')} tok, finish {r.finish_reason}, {r.seconds:.2f} s"
+             f"{r.completion_tokens} tok, finish {r.finish_reason}, {r.seconds:.2f} s"
+             + _usage_split(r)
              + (f", prefill {r.prefill_seconds:.3f} s" if r.prefill_seconds is not None else "")
              + (f", {rate:.1f} tok/s" if type(rate) in (int, float) else "")
-             + (f", first token {r.first_token_s:.2f} s" if r.first_token_s is not None else ""))
+             + (f", first token {r.first_token_s:.2f} s" if r.first_token_s is not None else "")
+             + (f", first reasoning {r.first_reasoning_s:.2f} s" if r.first_reasoning_s is not None else "")
+             + (f", first answer {r.first_visible_s:.2f} s" if r.first_visible_s is not None else "")
+             + (f", last token {r.last_token_s:.2f} s" if r.last_token_s is not None else ""))
     print(_escape_controls(_redact(stats), multiline=False), file=sys.stderr)
     return PASS
 

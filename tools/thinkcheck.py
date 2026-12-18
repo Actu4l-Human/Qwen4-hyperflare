@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""thinking_budget: the reply stops thinking at the budget and still answers.
+"""thinking_token_budget: the reply stops thinking at the budget and still answers.
 
 Usage: tools/thinkcheck.py [--budgets 8,32,128]
 API_URL / PORT / MODEL / API_KEY as in client.py. Greedy, thinking on, one fixed arithmetic question.
@@ -102,7 +102,7 @@ def main() -> int:
         print(f"  free: {used} reasoning tokens without a budget")
 
     for budget in budgets:
-        settings = dict(max_tokens=1024, thinking=True, thinking_budget=budget)
+        settings = dict(max_tokens=1024, thinking=True, thinking_token_budget=budget)
         whole = client.chat(ASK, **settings)
         completion, reasoning = counts(whole)
         n = number(reasoning)
@@ -145,7 +145,7 @@ def main() -> int:
             uncheck(f"budget {budget}: the replies agree, but the streamed reply reports no {missing(streamed)}, "
                     "so the counts are not compared")
 
-    off = client.chat(ASK, max_tokens=64, thinking=False, thinking_budget=budgets[0])
+    off = client.chat(ASK, max_tokens=64, thinking=False, thinking_token_budget=budgets[0])
     problem = count_problem(off)
     if problem:
         fail(f"off: {problem}")

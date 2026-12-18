@@ -281,7 +281,7 @@ def send(spec, arm, policy=None, salt=None, cached=False):
         on, reason = choice.draft, choice.reason
     settings = SETTINGS
     if spec['name'] == 'reasoning':
-        settings = SETTINGS | dict(thinking=True, thinking_budget=REASONING_TOKENS, reasoning_effort='high')
+        settings = SETTINGS | dict(thinking=True, thinking_token_budget=REASONING_TOKENS, reasoning_effort='high')
     if spec['name'].startswith('short-'):
         settings = SETTINGS | dict(ignore_eos=True)
     body = client.chat_body(spec['messages'], spec['max_tokens'], **settings, draft=on,

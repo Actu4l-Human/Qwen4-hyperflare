@@ -16,7 +16,7 @@ class ReasoningTest(unittest.TestCase):
                 opts = lab.options(name, seed, 512)
                 self.assertEqual(opts['max_tokens'], 512 + limit)
                 self.assertEqual(opts['thinking'], bool(limit))
-                self.assertEqual(opts.get('thinking_budget', 0), limit)
+                self.assertEqual(opts.get('thinking_token_budget', 0), limit)
                 self.assertEqual(opts.get('reasoning_effort'), effort)
                 if seed is not None:
                     self.assertEqual([opts[k] for k in ('temperature', 'top_p', 'top_k', 'seed')], [1, .95, 20, seed])

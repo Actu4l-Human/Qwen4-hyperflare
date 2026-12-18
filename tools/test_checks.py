@@ -327,7 +327,7 @@ class LengthCheckTest(unittest.TestCase):
 class ThinkCheckTest(unittest.TestCase):
     def verdict(self, argv=(), **wrong):
         def chat(messages, **kw):
-            budget, thinking = kw.get("thinking_budget"), kw.get("thinking")
+            budget, thinking = kw.get("thinking_token_budget"), kw.get("thinking")
             if not thinking:
                 return reply("Seventeen.", reasoning_tokens=0)
             used = 469 if budget is None else budget + 1

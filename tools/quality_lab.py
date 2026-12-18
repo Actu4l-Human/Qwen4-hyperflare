@@ -268,7 +268,7 @@ def workloads(args):
 
 def check_reserve():
     """A label alone cannot establish the server's independent answer cap."""
-    r = client.chat(thinkcheck.ASK, max_tokens=8, thinking=True, thinking_budget=16, reasoning_effort='low',
+    r = client.chat(thinkcheck.ASK, max_tokens=8, thinking=True, thinking_token_budget=16, reasoning_effort='low',
                     ignore_eos=True, timeout=120)
     n, thoughts = thinkcheck.counts(r)
     if (r.finish_reason != 'length' or thinkcheck.count_problem(r) or not thoughts or not n or n - thoughts != 8):

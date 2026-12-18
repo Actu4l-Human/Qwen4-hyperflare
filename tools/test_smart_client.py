@@ -4,6 +4,7 @@ from decimal import Decimal
 import io
 import os
 from pathlib import Path
+import sys
 import signal
 import subprocess
 import tempfile
@@ -29,7 +30,9 @@ class RequestPolicyTest(unittest.TestCase):
             chat.ask([{'role': 'user', 'content': [{'type': 'file'}]}], max_tokens=80, deferrable=True)
             settings = send.call_args.kwargs
             self.assertEqual(settings['priority'], 'background')
-            self.assertEqual((settings['max_tokens'], settings['thinking_budget']), (592, 512))
+            self.assertEqual((settings['max_tokens'], settings['thinking_token_budget'], settings['reasoning_effort']),
+                             (592, 512, 'low'))
+            self.assertNotIn('thinking_budget', settings)
 
     def test_explicit_profile_controls_the_request_not_the_prompt(self):
         with patch.object(client, 'chat', return_value=client.Reply()) as send:
@@ -113,7 +116,7 @@ class RequestPolicyTest(unittest.TestCase):
             result = smart_client.Session().ask([{'role': 'user', 'content': 'Count them.'}], max_tokens=48, schema=schema)
             self.assertEqual(json.loads(result.content), {'count': 4})
             self.assertEqual(send.call_args.kwargs['response_format']['json_schema']['schema'], schema)
-            self.assertEqual(send.call_args.kwargs['thinking_budget'], 512)
+            self.assertEqual(send.call_args.kwargs['thinking_token_budget'], 512)
             reply.content = '{"count":true}'
             with self.assertRaises(client.ApiError):
                 smart_client.Session().ask([], max_tokens=48, schema=schema)
@@ -179,6 +182,162 @@ class RequestPolicyTest(unittest.TestCase):
         self.assertEqual(result.rounds[0]['strategy'], 'mixed')
         self.assertEqual([(p['ordinal'], p['mode']) for p in result.rounds[0]['proposals']], [(0, 'greedy'), (1, 'sampled')])
         self.assertEqual(result.reply.content, 'ANSWER: 4')
+
+    def test_effort_levels_send_the_helios_fields_and_keep_the_budget_apart_from_the_answer(self):
+        for kwargs, want in (
+                (dict(effort='off'), dict(thinking=False, max_tokens=400)),
+                (dict(effort='low'), dict(thinking=True, reasoning_effort='low', thinking_token_budget=512, max_tokens=912)),
+                (dict(effort='high', thinking_budget=1500),
+                 dict(thinking=True, reasoning_effort='high', thinking_token_budget=1500, max_tokens=1900)),
+                (dict(effort='xhigh'), dict(thinking=True, reasoning_effort='xhigh', thinking_token_budget=16384,
+                                            max_tokens=16784)),
+                (dict(effort='high', thinking_budget=1500, reserve=1501),
+                 dict(thinking=True, reasoning_effort='high', thinking_token_budget=1500, max_tokens=400))):
+            with self.subTest(kwargs=kwargs), patch.object(client, 'chat', return_value=client.Reply()) as send:
+                smart_client.Session(**kwargs).ask([{'role': 'user', 'content': 'q'}], max_tokens=400)
+                sent = send.call_args.kwargs
+                controls = {'thinking', 'reasoning_effort', 'thinking_budget', 'thinking_token_budget', 'max_tokens'}
+                self.assertEqual({k: v for k, v in sent.items() if k in controls}, want)
+
+    def test_invalid_effort_budget_and_reserve_are_refused_before_any_request(self):
+        for kwargs in (dict(effort='medium'), dict(thinking_budget=100), dict(effort='off', thinking_budget=100),
+                       dict(effort='high', thinking_budget=0), dict(effort='high', thinking_budget=True),
+                       dict(effort='high', thinking_budget=2 ** 32), dict(escalate=3), dict(escalate=True),
+                       dict(stream=1)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(client.ApiError):
+                smart_client.Session(**kwargs)
+        with patch.object(client, 'chat', side_effect=AssertionError('sent')):
+            with self.assertRaises(client.ApiError):      # the reserve cannot hold a 1500-token reasoning close
+                smart_client.Session(effort='high', thinking_budget=1500, reserve=1500).ask([], max_tokens=10)
+            with self.assertRaises(client.ApiError):      # an escalated step must fit too, before any step runs
+                smart_client.Session(effort='low', escalate=1, reserve=600).ask([], max_tokens=10)
+            for extra in (dict(thinking_token_budget=5), dict(thinking_budget=5), dict(reasoning_effort='low'),
+                          dict(max_completion_tokens=9999)):
+                with self.assertRaises(client.ApiError):
+                    smart_client.Session().ask([], max_tokens=10, **extra)
+            with self.assertRaises(client.ApiError):      # native total output must fit a signed 32-bit cap
+                smart_client.Session(effort='high', thinking_budget=2 ** 31 - 1).ask([], max_tokens=10)
+            with self.assertRaises(client.ApiError):      # a check only decides escalation
+                smart_client.Session().ask([], max_tokens=10, check=lambda r: None)
+            with self.assertRaises(client.ApiError):      # retry and escalation would multiply requests
+                smart_client.Session(escalate=1).ask([], max_tokens=10, schema={'type': 'integer'}, retry=True)
+            with self.assertRaises(client.ApiError):
+                smart_client.Session(effort='low').solve([], vote=lambda r: 1)
+
+    @staticmethod
+    def reply(content='', finish='stop', completion=None, reasoning=None, tool_calls=(), seconds=1.0):
+        r = client.Reply()
+        r.content, r.finish_reason, r.seconds, r.tool_calls = content, finish, seconds, list(tool_calls)
+        if completion is not None:
+            r.usage = {'prompt_tokens': 10, 'completion_tokens': completion,
+                       'completion_tokens_details': {'reasoning_tokens': reasoning}}
+        return r
+
+    def test_escalation_reruns_only_a_turn_with_no_answer_at_the_next_efforts(self):
+        replies = [self.reply('', 'length', 100, 100, seconds=2.0), self.reply('', 'stop', 50, 50, seconds=1.5),
+                   self.reply('done', 'stop', 40, 30, seconds=1.0)]
+        with patch.object(client, 'chat', side_effect=replies) as send:
+            out = smart_client.Session(effort='low', escalate=2).ask([{'role': 'user', 'content': 'q'}], max_tokens=64)
+        self.assertEqual([(c.kwargs['reasoning_effort'], c.kwargs['thinking_token_budget'], c.kwargs['max_tokens'])
+                          for c in send.call_args_list], [('low', 512, 576), ('high', 2048, 2112), ('xhigh', 16384, 16448)])
+        self.assertEqual(out.content, 'done')
+        self.assertEqual([(a['effort'], a['reason']) for a in out.attempts],
+                         [('low', 'truncated-before-answer'), ('high', 'empty'), ('xhigh', None)])
+        self.assertEqual(smart_client.spent(out), {'requests': 3, 'seconds': 4.5, 'prompt_tokens': 30,
+                                                   'completion_tokens': 190, 'reasoning_tokens': 180,
+                                                   'non_reasoning_tokens': 10})
+
+    def test_escalation_is_bounded_and_is_off_unless_requested(self):
+        empty = lambda: self.reply('', 'length')
+        for session, calls in ((smart_client.Session(effort='low'), 1), (smart_client.Session(effort='low', escalate=1), 2),
+                               (smart_client.Session(effort='xhigh', escalate=2), 1),   # nothing higher exists
+                               (smart_client.Session(profile='instant', escalate=2), 3)):   # off, low, high
+            with self.subTest(calls=calls), patch.object(client, 'chat', side_effect=lambda *a, **k: empty()) as send:
+                out = session.ask([], max_tokens=8)
+                self.assertEqual((send.call_count, len(out.attempts)), (calls, calls))
+                self.assertEqual(out.finish_reason, 'length')      # the last attempt is returned, never hidden
+
+    def test_escalation_never_reruns_tool_calls_or_an_answer_that_only_ran_out_of_room(self):
+        call = {'id': 'c', 'name': 'f', 'arguments': '{}'}
+        for reply in (self.reply('', 'tool_calls', tool_calls=[call]), self.reply('', 'length', tool_calls=[call]),
+                      self.reply('partial answer', 'length'), self.reply('', 'content_filter')):
+            with self.subTest(finish=reply.finish_reason, text=reply.content), \
+                    patch.object(client, 'chat', return_value=reply) as send:
+                out = smart_client.Session(effort='low', escalate=2).ask([], max_tokens=8, tools=[{'type': 'function'}])
+                self.assertEqual(send.call_count, 1)
+                self.assertIsNone(out.attempts[0]['reason'])
+
+    def test_a_callers_check_can_refuse_an_answer_and_escalate_it(self):
+        replies = [self.reply('wrong'), self.reply('right')]
+        with patch.object(client, 'chat', side_effect=replies) as send:
+            out = smart_client.Session(effort='low', escalate=1).ask(
+                [], max_tokens=8, check=lambda r: None if r.content == 'right' else 'does-not-expose-check-text')
+        self.assertEqual((out.content, send.call_count, out.attempts[0]['reason']), ('right', 2, 'rejected'))
+
+    def test_verified_solving_keeps_its_own_corrections_and_adds_no_escalation(self):
+        import verified
+        with patch.object(client, 'chat', side_effect=lambda *a, **k: self.reply('', 'stop')) as send:
+            with self.assertRaises(verified.Rejected):
+                smart_client.Session(escalate=2).solve([{'role': 'user', 'content': 'q'}], vote=verified.integer_vote)
+        self.assertEqual(send.call_count, 1)
+
+    def test_interrupted_stream_does_not_trigger_a_second_request(self):
+        data = io.BytesIO(b'data: {"choices": [{"delta": {"reasoning_content": "start"}}]}\n\n')
+        with patch.dict(os.environ, MODEL='m'), patch.object(client, '_open', return_value=data) as send:
+            with self.assertRaisesRegex(client.ApiError, r'before \[DONE\]'):
+                smart_client.Session(effort='low', escalate=2, stream=True).ask([])
+        self.assertEqual(send.call_count, 1)
+
+    def test_streaming_escalation_reaches_the_wire_with_the_helios_budget_field(self):
+        def sse(*chunks):
+            return io.BytesIO(b''.join(b'data: ' + json.dumps(c).encode() + b'\n\n' for c in chunks) + b'data: [DONE]\n\n')
+        def chunk(delta, finish=None):
+            return {'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
+        usage = lambda n, r: {'choices': [], 'usage': {'prompt_tokens': 5, 'completion_tokens': n,
+                                                       'completion_tokens_details': {'reasoning_tokens': r}}}
+        streams = [sse(chunk({'role': 'assistant', 'content': ''}), chunk({'reasoning_content': 'hmm'}),
+                       chunk({}, 'length'), usage(20, 20)),
+                   sse(chunk({'role': 'assistant', 'content': ''}), chunk({'reasoning_content': 'ok'}),
+                       chunk({'content': '\n'}), chunk({'content': 'Hi'}), chunk({}, 'stop'), usage(9, 4))]
+        bodies = []
+        def open_(path, body, timeout):
+            bodies.append(body)
+            return streams[len(bodies) - 1]
+        with patch.dict(os.environ, MODEL='m'), patch.object(client, '_open', side_effect=open_):
+            out = smart_client.Session(effort='low', escalate=1, stream=True).ask([], max_tokens=16)
+        self.assertEqual([(b['stream'], b['reasoning_effort'], b['thinking_token_budget'], b['max_tokens'],
+                           b['chat_template_kwargs']) for b in bodies],
+                         [(True, 'low', 512, 528, {'enable_thinking': True}),
+                          (True, 'high', 2048, 2064, {'enable_thinking': True})])
+        self.assertTrue(all('thinking_budget' not in b for b in bodies))
+        self.assertEqual((out.content, out.reasoning_tokens, out.non_reasoning_tokens), ('\nHi', 4, 5))
+        self.assertTrue(0 < out.first_reasoning_s < out.first_visible_s <= out.last_token_s <= out.seconds)
+        self.assertIsNone(out.attempts[0]['first_visible_s'])       # the first stream never produced an answer
+        self.assertIsNotNone(out.attempts[1]['first_visible_s'])
+
+    def test_cli_effort_flags_reach_the_request_and_conflicts_stop_before_it(self):
+        with (patch.object(client, 'API_URL', 'http://127.0.0.1:1'),
+              patch.object(client, 'chat', side_effect=[self.reply('', 'length', 9, 9), self.reply('fine', 'stop', 12, 7)]) as send,
+              patch.object(sys, 'stderr', io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out):
+            code = smart_client.main(['--effort', 'low', '--thinking-budget', '300', '--answer-tokens', '40',
+                                      '--escalate', '1', '--stream', 'q'])
+        self.assertEqual(code, client.PASS)
+        self.assertEqual(out.getvalue(), 'fine\n')
+        first, second = (c.kwargs for c in send.call_args_list)
+        self.assertEqual((first['reasoning_effort'], first['thinking_token_budget'], first['max_tokens'], first['stream']),
+                         ('low', 300, 340, True))
+        self.assertEqual((second['reasoning_effort'], second['thinking_token_budget'], second['max_tokens']),
+                         ('high', 300, 340))
+        self.assertIn('total requests 2', err.getvalue())
+        self.assertIn('reason truncated-before-answer', err.getvalue())
+        for argv in (['--effort', 'low', '--profile', 'balanced'], ['--thinking-budget', '5'],
+                     ['--effort', 'off', '--thinking-budget', '5'], ['--escalate', '1', '--retry'],
+                     ['--effort', 'low', '--candidates', '2', '--integer-vote']):
+            with (self.subTest(argv=argv), patch.object(client, 'API_URL', 'http://127.0.0.1:1'),
+                  patch.object(client, 'chat', side_effect=AssertionError('sent')),
+                  patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as stop):
+                smart_client.main([*argv, 'q'])
+            self.assertEqual(stop.exception.code, client.CANNOT_RUN)
 
     def test_cli_escapes_model_content_on_a_tty_only(self):
         reply = client.Reply()
