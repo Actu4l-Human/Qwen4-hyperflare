@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import re
+import selectors
 import socketserver
 import threading
 import time
@@ -14,9 +15,11 @@ import time
 if __package__:
     from .client import ApiError, json_chunks
     from .media_input import MediaCache, MediaUnavailable, adapt_chat
+    from .prefix_stage import PrefixEvents, PrefixStages
 else:
     from client import ApiError, json_chunks
     from media_input import MediaCache, MediaUnavailable, adapt_chat
+    from prefix_stage import PrefixEvents, PrefixStages
 
 
 LOOPBACK = '127.0.0.1'
@@ -26,6 +29,9 @@ HEALTH = '/health'
 MAX_WIRE_REQUEST = 96 << 20
 MAX_EXPANDED_REQUEST = 128 << 20
 MAX_CONNECTIONS = 4
+_TEXT_WIRE_REQUEST = 1 << 20
+_TEXT_CONNECTIONS = 8
+_PREFIX_WAIT_S = 10
 REQUEST_TIMEOUT = 30
 CONTROL_TIMEOUT = 5
 CHAT_TIMEOUT = 1800
@@ -60,14 +66,20 @@ def _remaining(deadline):
 class _TimedReader(io.RawIOBase):
     """Apply the wall-clock budget below buffering, including header and chunk lines."""
 
-    def __init__(self, raw, sock, deadline, idle):
+    def __init__(self, raw, sock, deadline, idle, watch=None):
         self.raw, self.sock, self.deadline, self.idle = raw, sock, deadline, idle
+        self.watch = watch
 
     def readable(self):
         return True
 
     def readinto(self, buffer):
-        self.sock.settimeout(min(self.idle, _remaining(self.deadline)))
+        timeout = min(self.idle, _remaining(self.deadline))
+        if self.watch is not None and not self.watch.wave.ready.is_set():
+            deadline = min(self.deadline, time.monotonic() + timeout)
+            self.watch.until_readable(deadline)
+            timeout = _remaining(deadline)
+        self.sock.settimeout(timeout)
         return self.raw.readinto(buffer)
 
     def close(self):
@@ -77,8 +89,27 @@ class _TimedReader(io.RawIOBase):
             super().close()
 
 
+class _WatchClient:
+    """Fail open on downstream EOF while the staged leader is blocked on an upstream read."""
+
+    def __init__(self, wave, selector):
+        self.wave, self.selector = wave, selector
+
+    def until_readable(self, deadline):
+        # The client may have half-closed its writes but still be reading our response. Only release
+        # the wave; don't consume client input, cancel the upstream, or alter the leader's relay.
+        wait = min(deadline, self.wave.deadline) - time.monotonic()
+        if wait > 0:
+            for key, _ in self.selector.select(wait):
+                if key.data == 'client':
+                    self.wave.release()
+                    return
+        if time.monotonic() >= self.wave.deadline:
+            self.wave.release()
+
+
 @contextmanager
-def _upstream(port, method, path, auth, body=None):
+def _upstream(port, method, path, auth, body=None, wave=None, downstream=None):
     timeout, idle = (CHAT_TIMEOUT, CHAT_IDLE_TIMEOUT) if path == CHAT else (CONTROL_TIMEOUT, CONTROL_TIMEOUT)
     deadline = time.monotonic() + timeout
     headers = {'Connection': 'close', 'Accept': 'application/json, text/event-stream'}
@@ -90,17 +121,25 @@ def _upstream(port, method, path, auth, body=None):
 
     def response(sock, *args, **kwargs):
         reply = http.client.HTTPResponse(sock, *args, **kwargs)
-        reply.fp = io.BufferedReader(_TimedReader(reply.fp.detach(), sock, deadline, idle))
+        reply.fp = io.BufferedReader(_TimedReader(reply.fp.detach(), sock, deadline, idle, watch))
         return reply
 
     conn.response_class = response
+    selector = watch = None
     try:
         conn.connect()
+        if wave is not None:
+            selector = selectors.DefaultSelector()
+            selector.register(downstream, selectors.EVENT_READ, 'client')
+            selector.register(conn.sock, selectors.EVENT_READ, 'upstream')
+            watch = _WatchClient(wave, selector)
         conn.sock.settimeout(min(idle, _remaining(deadline)))
         conn.request(method, path, body, headers)
         with conn.getresponse() as reply:
             yield reply
     finally:
+        if selector is not None:
+            selector.close()
         conn.close()
 
 
@@ -135,6 +174,11 @@ def _unique_object(pairs):
 
 def _invalid_constant(_):
     raise ValueError
+
+
+def _decode_json(wire):
+    return json.loads(wire.decode('utf-8'), object_pairs_hook=_unique_object,
+                      parse_constant=_invalid_constant, parse_float=Decimal)
 
 
 def _needs_adapter(body):
@@ -221,7 +265,8 @@ class _Handler(socketserver.StreamRequestHandler):
             raise _Rejected(411, 'Content-Length is required')
         if not _LENGTH.fullmatch(length):
             raise _Rejected(400, 'Invalid Content-Length')
-        if len(length) > len(str(MAX_WIRE_REQUEST)) or int(length) > MAX_WIRE_REQUEST:
+        limit = _TEXT_WIRE_REQUEST if self.server.text_only else MAX_WIRE_REQUEST
+        if len(length) > len(str(limit)) or int(length) > limit:
             raise _Rejected(413, 'Request is too large')
         if not _JSON_CONTENT.fullmatch(headers.get('content-type', '')):
             raise _Rejected(415, 'Content-Type must be application/json with UTF-8 encoding')
@@ -230,8 +275,7 @@ class _Handler(socketserver.StreamRequestHandler):
         if len(wire) != size:
             raise _Rejected(400, 'Incomplete request body')
         try:
-            body = json.loads(wire.decode('utf-8'), object_pairs_hook=_unique_object,
-                              parse_constant=_invalid_constant, parse_float=Decimal)
+            body = _decode_json(wire)
             if not isinstance(body, dict):
                 raise ValueError
         except (ValueError, InvalidOperation, RecursionError):
@@ -268,14 +312,20 @@ class _Handler(socketserver.StreamRequestHandler):
         except (ApiError, TypeError, ValueError, RecursionError):
             raise _Rejected(400, 'Media request could not be processed') from None
 
-    def _relay(self, method, path, auth, wire):
-        with _upstream(self.server.upstream_port, method, path, auth, wire) as reply:
+    def _relay(self, method, path, auth, wire, wave):
+        with _upstream(self.server.upstream_port, method, path, auth, wire, wave, self.request) as reply:
             kind = _upstream_type(reply, path)
             bodyless = reply.status in (204, 205)
             limit = _STREAM_LIMIT if kind == 'text/event-stream' else _JSON_LIMIT
             length = 0 if bodyless else reply.length
             if length is not None and length > limit:
                 raise _Rejected(502, 'Upstream response is too large')
+            observer = None
+            if wave is not None and not wave.ready.is_set():
+                if kind == 'text/event-stream' and not bodyless:
+                    observer = PrefixEvents(_decode_json)
+                else:
+                    wave.release()
             self._start(reply.status, kind, length)
             if bodyless:
                 return
@@ -289,6 +339,9 @@ class _Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(part)
                 if length is None:
                     self.wfile.write(b'\r\n')
+                if observer is not None and (wave.ready.is_set() or observer.feed(part)):
+                    wave.release()
+                    observer = None
             if reply.length:
                 raise _Rejected(502, 'Upstream response ended early')
             if length is None:
@@ -304,16 +357,36 @@ class _Handler(socketserver.StreamRequestHandler):
                 return
             method, path, auth, wire, body = request
             del request  # Do not retain a second reference to a large input body through adaptation or streaming.
+            wave = None
             try:
-                if body is not None and _needs_adapter(body):
-                    del wire
-                    wire = self._adapt(body, auth)
+                stages = self.server._prefix_stages
+                key = None
+                if body is not None:
+                    needs_adapter = _needs_adapter(body)
+                    if self.server.text_only and (needs_adapter or body.get('modalities', ['text']) != ['text']
+                                                  or 'audio' in body
+                                                  or any('audio' in msg for msg in body.get('messages', []))):
+                        raise _Rejected(400, 'Only text requests are supported by this gateway')
+                    if needs_adapter:
+                        del wire
+                        wire = self._adapt(body, auth)
+                    elif stages is not None:
+                        key = stages.key(body, auth, self.server.upstream_port)
                 del body
-                self._relay(method, path, auth, wire)
+                if key is not None:
+                    entered, leader = stages.arrive(key)
+                    if leader:
+                        wave = entered
+                    else:
+                        stages.wait(entered)
+                self._relay(method, path, auth, wire, wave)
             except TimeoutError:
                 raise _Rejected(504, 'Gateway exchange timed out') from None
             except (http.client.HTTPException, OSError, ValueError):
                 raise _Rejected(502, 'Upstream exchange failed') from None
+            finally:
+                if wave is not None:
+                    wave.release()
         except _Rejected as exc:
             self._error(*exc.args)
 
@@ -325,20 +398,31 @@ class GatewayServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     request_queue_size = 8
 
-    def __init__(self, port, upstream_port, *, adapter=adapt_chat, cache_bytes=0):
+    def __init__(self, port, upstream_port, *, adapter=adapt_chat, cache_bytes=0,
+                 stage_prefix_chars=0, text_only=False):
         if not 0 <= port <= 65535 or not 1 <= upstream_port <= 65535 or port == upstream_port:
             raise ValueError('Gateway and upstream must use distinct valid ports')
         self.upstream_port = upstream_port
         self.adapter = adapter
         if not 0 <= cache_bytes <= 256 << 20:
             raise ValueError('Media cache must be between 0 and 256 MiB')
-        self.cache = MediaCache(cache_bytes) if cache_bytes else None
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        if type(stage_prefix_chars) is not int or not 0 <= stage_prefix_chars <= MAX_WIRE_REQUEST:
+            raise ValueError('Prefix staging threshold must be an integer from 0 to 100663296')
+        self.text_only = text_only
+        self.cache = MediaCache(cache_bytes) if cache_bytes and not text_only else None
+        self._prefix_stages = PrefixStages(stage_prefix_chars, _PREFIX_WAIT_S) if stage_prefix_chars else None
+        self._slots = threading.BoundedSemaphore(_TEXT_CONNECTIONS if text_only else MAX_CONNECTIONS)
         super().__init__((LOOPBACK, port), _Handler)
         bound = self.server_address[1]
         self.authorities = {f'{LOOPBACK}:{bound}'}
         if bound == 80:
             self.authorities.add(LOOPBACK)
+
+    def prefix_stage_counts(self):
+        """Return cumulative counts of leader elections, waits joined, and waits expired."""
+        if self._prefix_stages is None:
+            return dict(leaders=0, followers=0, wait_timeouts=0)
+        return self._prefix_stages.counts()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -378,6 +462,10 @@ def main(argv=None):
     parser.add_argument('--upstream-port', type=_port, default=8888, help='runtime port (default: 8888)')
     parser.add_argument('--cache-mib', default='0',
                         help='keep up to 256 MiB of converted attachments in memory (default: 0, disabled)')
+    parser.add_argument('--stage-prefix-chars', default='0',
+                        help='stage shared system prefixes at least this many characters long (0 disables)')
+    parser.add_argument('--text-only', action='store_true',
+                        help='reject attachments, allow up to 8 concurrent connections and 1 MiB per request')
     args, extra = parser.parse_known_args(argv)
     if extra:
         parser.error('unrecognized arguments')
@@ -385,8 +473,11 @@ def main(argv=None):
         parser.error('gateway and upstream must use distinct ports')
     if not re.fullmatch(r'[0-9]{1,3}', args.cache_mib) or int(args.cache_mib) > 256:
         parser.error('--cache-mib must be an integer from 0 to 256')
+    if not re.fullmatch(r'[0-9]{1,9}', args.stage_prefix_chars) or int(args.stage_prefix_chars) > MAX_WIRE_REQUEST:
+        parser.error('--stage-prefix-chars must be an integer from 0 to 100663296')
     try:
-        with GatewayServer(args.port, args.upstream_port, cache_bytes=int(args.cache_mib) << 20) as server:
+        with GatewayServer(args.port, args.upstream_port, cache_bytes=int(args.cache_mib) << 20,
+                           stage_prefix_chars=int(args.stage_prefix_chars), text_only=args.text_only) as server:
             server.serve_forever()
     except KeyboardInterrupt:
         return 0
