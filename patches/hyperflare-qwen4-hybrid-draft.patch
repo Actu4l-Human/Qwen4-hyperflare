@@ -1,0 +1,579 @@
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -168,6 +168,12 @@
+         return self.parameters.target_head_quantization
+ 
+     @property
++    def hybrid_draft_options(self):
++        return (getattr(self.parameters, "dflash2_hybrid_draft", "off"),
++                getattr(self.parameters, "dflash2_cutoff_model", None),
++                getattr(self.parameters, "dflash2_draft_trace", False))
++
++    @property
+     def stream_overlap(self) -> bool:
+         return self.parameters.stream_overlap.enabled
+ 
+@@ -232,6 +238,12 @@
+             raise ValueError("online_mxfp8_scope requires online_mxfp8")
+         if self.speculative_method not in ("mtp", "dflash2", "tether"):
+             raise ValueError("speculative method must be mtp, dflash2 or tether")
++        from .hybrid_draft_config import validate_hybrid
++
++        validate_hybrid(*self.hybrid_draft_options,
++                        dflash2=self.geometry is QWEN4_35B_GEOMETRY and self.mtp and self.speculative_method == "dflash2",
++                        world_size=len(self.devices or (self.device,)),
++                        draft_tokens=max(self.speculative_widths, default=1) - 1)
+         if self.mtp and self.speculative_method == "dflash2":
+             if self.draft_snapshot is None:
+                 raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
+@@ -427,6 +439,9 @@
+                     config.tiered_moe_offload, world_size=world_size,
+                 )
+             )
++        hybrid = config.hybrid_draft_options
++        if hybrid != ("off", None, False):
++            value["dflash2_hybrid_draft"] = hybrid
+         value["draft"] = None
+         if config.mtp:
+             value["draft"] = dict(method=config.speculative_method,
+@@ -970,6 +985,8 @@
+     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
+     # Both tuning and compiled forwards depend on the projection layout and checkpoint.
+     tether_identity = _tether_identity(config, draft_config) if has_tether else None
++    hybrid_options = config.hybrid_draft_options
++    use_hybrid = hybrid_options != ("off", None, False)
+     session = preparation_session(
+         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
+         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+@@ -989,7 +1006,8 @@
+                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
+                    **({} if config.target_head_quantization is None else {
+                        "target_head_quantization": config.target_head_quantization})},
+-        forward_namespace=tiered.identity_fields(),
++        forward_namespace={**tiered.identity_fields(),
++                           **({"dflash2_hybrid_draft": hybrid_options} if use_hybrid else {})},
+         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+     session.__enter__()
+     graphs = {}
+@@ -1103,6 +1121,8 @@
+                                          logprob_runtime=logprob_gather_collective)
+                     if has_tether:
+                         draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=g.valid_vocab_size)
++                    elif use_hybrid:
++                        draft_options.update(hybrid_draft_options=hybrid_options)
+                 else:
+                     from .speculative_model import SpeculativePreparation
+                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
+@@ -1435,6 +1455,7 @@
+         from .export import disposable_ranges
+ 
+         export_zero_ranges = disposable_ranges(cache=final_cache)
++        hybrid_draft = getattr(speculation, "hybrid_draft", None)
+         # Omit the duplicated draft_head root when it shares weights.lm_head so every
+         # MXFP8LinearWeight leaf tensor is declared once in the export manifest.
+         declared_draft_head = None if draft_head is weights.lm_head else draft_head
+@@ -1452,6 +1473,7 @@
+             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
+                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
+                                 *(tether_channel.zero_ranges() if tether_channel else ()),
++                                *(hybrid_draft.zero_ranges() if hybrid_draft is not None else ()),
+                                 *tiered.zero_ranges()),
+             export_events=export_table.events(),
+             grammar_delivery=grammar_delivery,
+--- a/hyperflare_recipes/recipes/qwen38/dflash.py
++++ b/hyperflare_recipes/recipes/qwen38/dflash.py
+@@ -205,8 +205,9 @@
+ 
+ 
+ class PreparedQwenContextAbsorption:
+-    def __init__(self, decoder, context, *, session):
++    def __init__(self, decoder, context, *, session, copy_history=None):
+         self.decoder, self.context = decoder, context.functional()
++        self.copy_history = copy_history
+         self.compilation_variant = (
+             "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
+         )
+@@ -241,6 +242,8 @@
+             )
+         _, _, auxiliary, _ = decoder(runtime)
+         self.context(auxiliary.draft_features, metadata.lengths, metadata)
++        if self.copy_history is not None:
++            self.copy_history.append_packed(runtime.ple.token_ids, metadata.starts, metadata.query_start_loc)
+ 
+ 
+ class SpeculativePreparation(DFlash2Preparation):
+@@ -251,7 +254,8 @@
+                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
+                  shortlist_runtime=None, qsa_gather_runtime=None,
+                  block_proposal_broadcast=False, shortlist_only=False,
+-                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None):
++                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
++                 hybrid_draft_options=("off", None, False)):
+         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
+         self.context, self.max_cache_pages = context, max_cache_pages
+         self.qsa_gather_runtime = qsa_gather_runtime
+@@ -259,6 +263,15 @@
+         self.decoders, self.owners = [], []
+         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
+         self.draft_tables = None
++        self.hybrid_draft = None
++        if hybrid_draft_options != ("off", None, False):
++            from .hybrid_draft import HybridDraft
++            from .hybrid_draft_config import parse_cutoff
++
++            if vocabulary_top_k is None or weights.shard.world_size != 1:
++                raise ValueError("hybrid draft requires the TP1 bounded sparse target verifier")
++            mode, model, trace = hybrid_draft_options
++            self.hybrid_draft = HybridDraft(mode, None if model is None else parse_cutoff(model), trace, inputs, requests)
+         g = weights.geometry
+         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
+         key_heads = g.linear_num_key_heads // weights.shard.world_size
+@@ -285,6 +298,17 @@
+             valid_vocabulary=getattr(g, "valid_vocab_size", g.vocab_size),
+             head_activation_mode="a16" if draft_head is not None else "auto")
+ 
++    def round(self, batch, width, name, *, target_token_capacity=None):
++        if self.hybrid_draft is None:
++            return super().round(batch, width, name, target_token_capacity=target_token_capacity)
++        from .hybrid_draft import PreparedHybridDraftRound
++
++        operation = PreparedHybridDraftRound(self, batch, width, name,
++            target_token_capacity=target_token_capacity, forwards=self.forwards)
++        operation.prepare()
++        self.owners.append(operation)
++        return operation
++
+     def buffers(self):
+         return {}
+ 
+@@ -302,7 +326,8 @@
+             session=self.session, name=name + ".context", workspace=self.workspace,
+             runtime=self.gather_runtime, coordinator=self.collectives["coordinator"],
+             compact_prefill=True, examples=self.examples)
+-        operation = PreparedQwenContextAbsorption(decoder, context, session=self.session)
++        operation = PreparedQwenContextAbsorption(decoder, context, session=self.session,
++            copy_history=self.hybrid_draft if self.hybrid_draft is not None and self.hybrid_draft.copy else None)
+         self.owners.append(operation)
+         return operation
+ 
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -47,6 +47,7 @@
+ from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
+ from .draft_config import DRAFTERS, draft_spec
+ from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
++from .hybrid_draft_config import MODES as HYBRID_DRAFT_MODES, validate_hybrid
+ 
+ # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
+ _TARGET_PAGE_LAYERS = 12
+@@ -655,6 +656,20 @@
+         False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+         requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
+     )
++    dflash2_hybrid_draft: str = param(
++        "off", flag="--dflash2-hybrid-draft", choices=HYBRID_DRAFT_MODES,
++        group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_hybrid_draft", help="select Qwen4 DFlash2 copy drafting and/or learned cutoff",
++    )
++    dflash2_cutoff_model: str | None = param(
++        None, flag="--dflash2-cutoff-model", metavar="MODEL", value_type=str,
++        group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_cutoff_model", help="calibrated numeric model from tools/fit_draft.py (learned/both)",
++    )
++    dflash2_draft_trace: bool = param(
++        False, flag="--dflash2-draft-trace", group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_draft_trace", help="capture confidence-only trace data for cutoff calibration",
++    )
+ 
+     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+         size = super().adjust_weights_bytes(weights_bytes, context)
+@@ -679,6 +694,13 @@
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        spec = self.speculation
++        try:
++            validate_hybrid(self.dflash2_hybrid_draft, self.dflash2_cutoff_model, self.dflash2_draft_trace,
++                            dflash2=spec is not None and spec.method == "dflash2", world_size=context.world_size,
++                            draft_tokens=0 if spec is None else spec.draft_tokens)
++        except ValueError as exc:
++            raise UsageError(str(exc)) from exc
+         if self.dflash2_drafter is not None and (self.speculation is None or self.speculation.method != "dflash2"):
+             raise UsageError("--dflash2-drafter requires --speculative-method dflash2")
+         if self.speculation is None or self.speculation.method != "tether":
+--- /dev/null
++++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft.py
+@@ -0,0 +1,228 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Optional TP1 DFlash2 policy for the ordinary sparse target verifier."""
++
++import torch
++import triton
++import triton.language as tl
++
++from ignition.preparation.persistent import persistent_zeros
++from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
++
++
++_HISTORY = 2048
++_MIN_MATCH = 8
++_MAX_MATCH = 24
++# Leave Qwen's control/EOS/vision tokens out of copy matches and continuations.
++_TEXT_LIMIT = 248044
++# Matches Helios' optional completion trace; model_reserved is otherwise -1.
++_TRACE_TAG = 0x5144 << 48
++
++
++@triton.jit
++def _remember(Tokens, Starts, Boundaries, Counts, Slots, Generations, History, Extents,
++              RING: tl.constexpr, ROW_WIDTH: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0)
++    slot = tl.load(Slots + row)
++    if ROW_WIDTH:
++        count = tl.load(Counts + row)
++        base = row * ROW_WIDTH
++    else:
++        base = tl.load(Boundaries + row)
++        count = tl.load(Boundaries + row + 1) - base
++    if (count > 0) & (slot >= 0) & (slot < CAPACITY):
++        generation = tl.load(Generations + row)
++        start = tl.load(Starts + row)
++        extent = Extents + slot * 3
++        contiguous = (tl.load(extent) == generation) & (tl.load(extent + 2) == start)
++        end = start + count
++        first = tl.maximum(start, end - RING)
++        for chunk in range(tl.cdiv(end - first, BLOCK)):
++            p = first + chunk * BLOCK + tl.arange(0, BLOCK)
++            token = tl.load(Tokens + base + p - start, p < end, other=-1)
++            tl.store(History + slot * RING + p % RING, token.to(tl.int32), p < end)
++        tl.store(extent, generation)
++        tl.store(extent + 1, tl.maximum(end - RING, tl.where(contiguous, tl.load(extent + 1), start)))
++        tl.store(extent + 2, end)
++
++
++@triton.jit
++def _find_copy(History, Extents, slot, generation, pos, pending,
++               RING: tl.constexpr, MIN_MATCH: tl.constexpr, MAX_MATCH: tl.constexpr, TEXT_LIMIT: tl.constexpr):
++    begin = tl.load(Extents + slot * 3 + 1)
++    last = tl.full((), -1, tl.int64)
++    if (tl.load(Extents + slot * 3) == generation) & (tl.load(Extents + slot * 3 + 2) == pos):
++        history = History + slot * RING
++        # The pending token is not in the history yet. At least two proposed
++        # tokens must follow the old match, and both must already be committed.
++        at = pos - RING + tl.arange(0, RING).to(tl.int64)
++        eligible = (at >= begin + MIN_MATCH - 1) & (at + 2 < pos)
++        a = tl.load(history + at % RING, eligible, other=-1)
++        eligible &= (a == pending) & (a >= 0) & (a < TEXT_LIMIT)
++        best = tl.max(tl.where(eligible, at, -1), axis=0)
++        for back in range(1, MAX_MATCH):
++            if (best >= 0) & (pos - back >= begin):
++                token = tl.load(history + (pos - back) % RING)
++                eligible &= at - back >= begin
++                old = tl.load(history + (at - back) % RING, eligible, other=-1)
++                eligible &= (old == token) & (old >= 0) & (old < TEXT_LIMIT)
++                best = tl.max(tl.where(eligible, at, -1), axis=0)
++                if (back + 1 >= MIN_MATCH) & (best >= 0):
++                    last = best  # Longest match, then most recent.
++    return last
++
++
++@triton.jit
++def _rewrite(History, Extents, Slots, Generations, Grammar, Before, Active, Scheduled,
++             Candidates, Drafts, Valid, SupportIds, SupportProbs, Limits, Trace, Copied,
++             W: tl.constexpr, K: tl.constexpr, KPAD: tl.constexpr, DPAD: tl.constexpr,
++             RING: tl.constexpr, MIN_MATCH: tl.constexpr, MAX_MATCH: tl.constexpr, TEXT_LIMIT: tl.constexpr,
++             COPY: tl.constexpr, LEARNED: tl.constexpr, TRACE: tl.constexpr,
++             BIAS: tl.constexpr, PEAK: tl.constexpr, DEPTH: tl.constexpr, CROSS: tl.constexpr, TAU: tl.constexpr):
++    row = tl.program_id(0)
++    scheduled = tl.load(Scheduled + row)
++    active = tl.load(Active + row) != 0
++    count = scheduled - 1
++    trace = tl.full((), 0, tl.int64)
++    copied = tl.full((), False, tl.int1)
++    offsets = tl.arange(0, DPAD)
++    support = tl.arange(0, KPAD)
++    if active:
++        slot = tl.load(Slots + row)
++        unconstrained = tl.load(Grammar + slot) == 0
++        if COPY:
++            if (count >= 2) & unconstrained:
++                pos = tl.load(Before + row)
++                pending = tl.load(Candidates + row * W)
++                last = _find_copy(History, Extents, slot, tl.load(Generations + row), pos, pending,
++                                  RING, MIN_MATCH, MAX_MATCH, TEXT_LIMIT)
++                if last >= 0:
++                    following = last + 1 + offsets
++                    tokens = tl.load(History + slot * RING + following % RING,
++                                     (offsets < count) & (following < pos), other=-1)
++                    stop = (tokens < 0) | (tokens >= TEXT_LIMIT)
++                    length = tl.minimum(count, tl.min(tl.where(stop, offsets, W), axis=0))
++                    if length >= 2:
++                        copied = tl.full((), True, tl.int1)
++                        count = length
++                        # Exact q = delta(copy token); no neural probability can enter the residual.
++                        prefix = offsets < count
++                        tl.store(Candidates + row * W + 1 + offsets, tokens.to(tl.int64), prefix)
++                        tl.store(Drafts + row * (W - 1) + offsets, tokens.to(tl.int64), prefix)
++                        tl.store(Valid + row * (W - 1) + offsets, True, prefix)
++                        cells = (row * (W - 1) + offsets[:, None]) * K + support[None, :]
++                        mask = prefix[:, None] & (support[None, :] < K)
++                        first = support[None, :] == 0
++                        tl.store(SupportIds + cells, tl.where(first, tokens[:, None], 0).to(tl.int64), mask)
++                        tl.store(SupportProbs + cells, tl.where(first, 1., 0.), mask)
++        if LEARNED or TRACE:
++            if not copied:
++                survival = tl.full((), 1., tl.float32)
++                # At i, support probabilities depend on the committed prefix and x_<i,
++                # never x_i or target randomness. Once stopped, no later row can affect the cut.
++                for i in tl.static_range(W - 1):
++                    if i < count:
++                        probs = tl.load(SupportProbs + (row * (W - 1) + i) * K + support,
++                                        support < K, other=0.)
++                        peak = tl.minimum(15, tl.maximum(0, (15. * tl.max(probs, axis=0) + .5).to(tl.int32)))
++                        if LEARNED:
++                            if unconstrained:
++                                x = peak.to(tl.float32) / 15.
++                                y = i / 6.
++                                logit = BIAS + PEAK * x + DEPTH * y + CROSS * x * y
++                                survival *= 1. / (1. + tl.exp(logit))
++                                count = tl.where(survival < TAU, i, count)
++                        if TRACE:
++                            trace |= peak.to(tl.int64) << (4 * i)
++    tl.store(Limits + row, tl.where(active, count + 1, scheduled))
++    tl.store(Trace + row, trace)
++    tl.store(Copied + row, copied)
++
++
++@triton.jit
++def _report(Records, Frame, Slots, Counts, Peaks, Copied,
++            CAPACITY: tl.constexpr, FIELDS: tl.constexpr, TAG: tl.constexpr, TRACE: tl.constexpr):
++    row = tl.program_id(0)
++    slot = tl.load(Slots + row)
++    if (tl.load(Counts + row) > 0) & (slot >= 0) & (slot < CAPACITY):
++        record = Records + (tl.load(Frame) * CAPACITY + slot) * FIELDS
++        offered = tl.load(record + 9).to(tl.int32)
++        if tl.load(Copied + row):
++            tl.store(record + 11, (1 << offered) - 1)
++        if TRACE:
++            bits = (tl.full((), 1, tl.int64) << (4 * offered)) - 1
++            tl.store(record + 12, TAG | (tl.load(Peaks + row) & bits))
++
++
++class HybridDraft:
++    def __init__(self, mode, model, trace, inputs, requests):
++        self.copy = mode in ("copy", "both")
++        self.model = model
++        self.trace = trace
++        self.inputs, self.requests = inputs, requests
++        self.history = self.extents = None
++        if self.copy:
++            device = inputs.row_slot_ids.device
++            self.history = persistent_zeros((requests.capacity, _HISTORY), torch.int32, device)
++            self.extents = persistent_zeros((requests.capacity, 3), torch.int64, device)
++
++    def zero_ranges(self):
++        return tuple((tensor.data_ptr(), tensor.nbytes) for tensor in (self.history, self.extents)
++                     if tensor is not None)
++
++    def append_packed(self, tokens, starts, boundaries):
++        self._append(tokens, starts, boundaries, boundaries, 0)
++
++    def append_committed(self, proposal, committed):
++        counts = committed.emitted_count
++        self._append(committed.committed_input_ids, proposal.before, counts, counts, proposal.candidates.shape[1])
++
++    def _append(self, tokens, starts, boundaries, counts, width):
++        torch.library.wrap_triton(_remember)[(starts.numel(),)](
++            tokens, starts, boundaries, counts, self.inputs.row_slot_ids, self.inputs.row_generations,
++            self.history, self.extents, _HISTORY, width, self.requests.capacity, 128, num_warps=4)
++
++    def rewrite(self, proposal, batch, width):
++        device = proposal.drafts.device
++        scheduled = self.inputs.query_lengths[:batch]
++        limits = torch.empty_like(scheduled)
++        trace = torch.empty((batch,), dtype=torch.int64, device=device)
++        copied = torch.empty((batch,), dtype=torch.bool, device=device)
++        k = proposal.support_probabilities.shape[-1]
++        dummy = self.inputs.row_slot_ids
++        torch.library.wrap_triton(_rewrite)[(batch,)](
++            self.history if self.copy else dummy, self.extents if self.copy else dummy,
++            self.inputs.row_slot_ids, self.inputs.row_generations, self.requests.grammar_enabled,
++            proposal.before, proposal.active, scheduled,
++            proposal.candidates, proposal.drafts, proposal.valid, proposal.support_ids,
++            proposal.support_probabilities, limits, trace, copied,
++            width, k, triton.next_power_of_2(k), triton.next_power_of_2(width - 1),
++            _HISTORY, _MIN_MATCH, _MAX_MATCH, _TEXT_LIMIT, self.copy, self.model is not None, self.trace,
++            *(self.model if self.model is not None else (0., 0., 0., 0., 0.)),
++            num_warps=4, enable_fp_fusion=False)
++        return limits, trace, copied
++
++    def report(self, completion, frame, committed, trace, copied, batch):
++        torch.library.wrap_triton(_report)[(batch,)](
++            completion.records, frame, self.inputs.row_slot_ids, committed.emitted_count, trace, copied,
++            self.requests.capacity, completion.records.shape[2], _TRACE_TAG, self.trace, num_warps=1)
++
++
++class PreparedHybridDraftRound(PreparedParallelDraftRound):
++    def _round(self):
++        policy = self.owner.hybrid_draft
++        proposal = self.propose(probabilities=None, defer_early_embed_prefetch=True)
++        if self.width == 1:
++            result = self.verify(probabilities=None, proposal=proposal)
++        else:
++            limits, trace, copied = policy.rewrite(proposal, self.batch, self.width)
++            # The admitted prefix contains pending + all offered drafts. At the cut,
++            # the last retained input produces the bonus (full target) distribution.
++            result = self.verify(probabilities=None, proposal=proposal,
++                                 token_limits=limits if policy.copy or policy.model is not None else None)
++            if policy.trace or policy.copy:
++                policy.report(self.owner.completion, self.owner.frame, result[2], trace, copied, self.batch)
++        if policy.copy:
++            policy.append_committed(proposal, result[2])
++        return proposal, result
+--- /dev/null
++++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py
+@@ -0,0 +1,34 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""Export-time policy validation (does not import CUDA dependencies)."""
++
++import math
++
++
++MODES = ("off", "copy", "learned", "both")
++
++
++def parse_cutoff(source):
++    if not isinstance(source, str) or len(source) > 160 or not source.startswith("v1:"):
++        raise ValueError("--dflash2-cutoff-model requires a v1 numeric artifact from tools/fit_draft.py")
++    try:
++        values = tuple(float(x) for x in source[3:].split(","))
++    except ValueError as exc:
++        raise ValueError("--dflash2-cutoff-model requires finite numeric values") from exc
++    if (len(values) != 5 or not all(math.isfinite(x) and abs(x) <= 64. for x in values[:4])
++            or not 0. < values[4] <= 1.):
++        raise ValueError("--dflash2-cutoff-model has invalid coefficients or cutoff")
++    return values
++
++
++def validate_hybrid(mode, model, trace, *, dflash2, world_size, draft_tokens):
++    if mode not in MODES:
++        raise ValueError(f"--dflash2-hybrid-draft must be one of {', '.join(MODES)}")
++    if mode != "off" or trace or model is not None:
++        if not dflash2 or world_size not in (None, 1) or not 1 <= draft_tokens <= 7:
++            raise ValueError("hybrid draft options require TP1 Qwen4 DFlash2 with 1–7 draft tokens")
++    if mode in ("learned", "both"):
++        parse_cutoff(model)
++    elif model is not None:
++        raise ValueError("--dflash2-cutoff-model requires learned or both mode")
+--- /dev/null
++++ b/tests/recipes/test_qwen4_hybrid_draft.py
+@@ -0,0 +1,105 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++import os
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from hyperflare_recipes.recipes.qwen38.hybrid_draft import HybridDraft
++from hyperflare_recipes.recipes.qwen38.hybrid_draft_config import parse_cutoff
++
++
++def _verify(p, limits, target_ids, target_probs):
++    from ignition.components.sampling import DeviceRequestState, RUNNING
++    from hyperflare_recipes.components.speculation import SpeculativeRngState
++    from hyperflare_recipes.components.vocabulary_topk import PreparedSparseChainVerification
++
++    device = limits.device
++    state = DeviceRequestState.allocate(device, capacity=1, vocab_size=128)
++    state.generation.fill_(17)
++    state.status.fill_(RUNNING)
++    state.seed.fill_(5)
++    verifier = PreparedSparseChainVerification(
++        p.support_ids, p.support_probabilities, p.drafts,
++        torch.tensor([target_ids], dtype=torch.int64, device=device),
++        torch.tensor([target_probs], dtype=torch.float32, device=device),
++        state, torch.tensor([0], dtype=torch.int32, device=device),
++        torch.tensor([17], dtype=torch.int64, device=device),
++        torch.tensor([1], dtype=torch.int32, device=device),
++        rng=SpeculativeRngState.allocate(device, capacity=1), draft_valid=p.valid,
++        target_valid=torch.ones((1, len(target_ids)), dtype=torch.bool, device=device), token_limits=limits)
++    verifier.prepare()
++    return verifier()
++
++
++def test_cutoff_rejects_invalid_coefficients():
++    for source in ("v1:0,0,nan,0,0.1", "v1:0,0,0,0,0", "other:0,0,0,0,0.1", "v1:0,0,0,0,0.1,0"):
++        with pytest.raises(ValueError):
++            parse_cutoff(source)
++    assert parse_cutoff("v1:-1,2,-3,4,0.1") == (-1., 2., -3., 4., .1)
++
++
++def test_copy_uses_longest_match_replaces_entire_distribution_and_respects_generation():
++    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
++        pytest.skip("requires opt-in CUDA tests")
++    def tensor(data, dtype=torch.int64):
++        return torch.tensor(data, dtype=dtype, device="cuda")
++
++    args = SimpleNamespace(row_slot_ids=tensor([0], torch.int32), row_generations=tensor([17]),
++                           query_lengths=tensor([4], torch.int32))
++    state = SimpleNamespace(capacity=1, grammar_enabled=tensor([0], torch.int32))
++    policy = HybridDraft("copy", None, False, args, state)
++    first = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
++    # A farther 10-token match beats the newer 8-token match; continuation includes token 0.
++    prefix = [*first, 0, 31, 32, 99, *first[2:], 41, 42, 43, 98, *first[:-1]]
++    policy.append_packed(tensor(prefix), tensor([0]), tensor([0, len(prefix)], torch.int32))
++    def apply(generation, grammar=0):
++        args.row_generations.fill_(generation)
++        state.grammar_enabled.fill_(grammar)
++        p = SimpleNamespace(before=tensor([len(prefix)]), active=tensor([True], torch.bool),
++            candidates=tensor([[19, 61, 62, 63]]), drafts=tensor([[61, 62, 63]]),
++            valid=tensor([[True, True, True]], torch.bool),
++            support_ids=tensor([[[61, 70], [62, 71], [63, 72]]]),
++            support_probabilities=tensor([[[.5, .5], [.5, .5], [.5, .5]]], torch.float32))
++        limits, _, copy = policy.rewrite(p, 1, 4)
++        return p, limits, copy.tolist()
++
++    copy, limits, copied = apply(17)
++    assert limits.tolist() == [4] and copied == [True]
++    assert copy.candidates.tolist() == [[19, 0, 31, 32]]
++    assert copy.drafts.tolist() == [[0, 31, 32]]
++    assert copy.support_ids[:, :, 0].tolist() == [[0, 31, 32]]
++    assert copy.support_probabilities.tolist() == [[[1., 0.], [1., 0.], [1., 0.]]]
++    # First copy accepted, second has zero target mass and must be replaced by the full target.
++    verified = _verify(copy, limits, [[0], [70], [1], [1]], [[1.], [1.], [1.], [1.]])
++    assert verified.accepted_drafts.tolist() == [1]
++    assert verified.token_ids.tolist() == [[0, 70, -1, -1]]
++    assert apply(17, 1)[0].drafts.tolist() == [[61, 62, 63]]
++    assert apply(18)[0].drafts.tolist() == [[61, 62, 63]]
++
++
++def test_cutoff_uses_distribution_before_withdrawn_token_and_keeps_bonus_row():
++    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
++        pytest.skip("requires opt-in CUDA tests")
++    def tensor(data, dtype=torch.int64):
++        return torch.tensor(data, dtype=dtype, device="cuda")
++
++    args = SimpleNamespace(row_slot_ids=tensor([0], torch.int32), row_generations=tensor([17]),
++                           query_lengths=tensor([4], torch.int32))
++    state = SimpleNamespace(capacity=1, grammar_enabled=tensor([0], torch.int32))
++    policy = HybridDraft("learned", (7., -15., 0., 0., .75), True, args, state)
++    for drafts in ([61, 62, 63], [61, 71, 72]):
++        p = SimpleNamespace(before=tensor([12]), active=tensor([True], torch.bool),
++            candidates=tensor([[19, *drafts]]), drafts=tensor([drafts]),
++            valid=tensor([[True, True, True]], torch.bool),
++            support_ids=tensor([[[61, 70], [62, 71], [63, 72]]]),
++            support_probabilities=tensor([[[.95, .05], [.5, .5], [.99, .01]]], torch.float32))
++        limits, _, _ = policy.rewrite(p, 1, 4)
++        assert limits.tolist() == [2]
++        # Unreachable suffix deliberately places no valid distribution mass. The retained
++        # first token is accepted; row 1 must sample from target directly, not q's residual.
++        verified = _verify(p, limits, [[61], [62], [0], [0]], [[1.], [1.], [0.], [0.]])
++        assert verified.offered_drafts.tolist() == [1]
++        assert verified.token_ids.tolist() == [[61, 62, -1, -1]]
