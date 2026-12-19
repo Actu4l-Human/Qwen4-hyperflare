@@ -1,0 +1,214 @@
+# Mixed Qwen4 dispatch adapted from local-inference-lab/hyperflare-recipes PR #165.
+
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -71,6 +71,7 @@
+     MAX_SCALED_CONTEXT,
+     MODEL_ID,
+     REVISION,
++    TEXT_PREFIX,
+ )
+ from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
+ from .qsa_sharded import (
+@@ -773,6 +774,17 @@
+     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
+         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
+     g = manifest.geometry
++    routed = tuple(manifest.quantized_layers[f"{TEXT_PREFIX}.layers.{i}.mlp.experts"]
++                   for i in range(g.num_hidden_layers))
++    if any(entry.get("quant_algo") == "MXFP8" for entry in routed):
++        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
++            raise ValueError("Qwen MXFP8 routed experts require SM120/121")
++        if config.expert_scale_compression is not None:
++            raise ValueError("Qwen expert scale compression requires NVFP4 routed experts in every layer")
++        if config.tiered_moe_offload.uses_shared_extents:
++            raise ValueError("Qwen MXFP8 routed experts do not support tiered MoE offload")
++        if config.force_moe_decode_a16 and not any(entry.get("quant_algo") == "NVFP4" for entry in routed):
++            raise ValueError("force_moe_decode_a16 requires at least one calibrated NVFP4 routed-expert layer")
+     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+     from ignition.preparation import core_snapshot
+ 
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+@@ -246,16 +246,16 @@
+         fmt, mode = expert_format(quantization, f"{prefix}.experts")
+         if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
+             expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
++        elif fmt == "nvfp4_csf":
++            expert_quant = "CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF"
++        elif fmt == "nvfp4":
++            expert_quant = "W4A16_NVFP4" if mode == "a16" else "NVFP4"
++        elif fmt == "mxfp4":
++            expert_quant = "MXFP4"
++        elif fmt == "mxfp8" and not mtp:
++            expert_quant = "MXFP8"
+         else:
+-            expert_quant = (
+-                ("CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF")
+-                if fmt == "nvfp4_csf"
+-                else "MXFP4"
+-                if fmt == "mxfp4"
+-                else "W4A16_NVFP4"
+-                if mode == "a16"
+-                else "NVFP4"
+-            )
++            raise ValueError(f"{prefix}.experts: unsupported expert format {fmt!r}")
+     for proj, rows, columns in (
+         ("gate_proj", shared_intermediate, hidden),
+         ("up_proj", shared_intermediate, hidden),
+--- a/hyperflare_recipes/recipes/qwen38/moe.py
++++ b/hyperflare_recipes/recipes/qwen38/moe.py
+@@ -172,6 +172,17 @@
+             if tiered_packer is not None
+             else loader.load_experts(layer, scale_scratch=scale_scratch)
+         )
++        experts_a4_prefill = False
++        if loader.force_moe_decode_a16:
++            activation = getattr(getattr(experts, "plan", None), "activation", None)
++            if activation is not None and hasattr(activation, "a4_prefill"):
++                experts_a4_prefill = bool(activation.a4_prefill)
++            else:
++                # Offloaded weights may not retain a plan until their first use.
++                from ignition.preparation.quantization import expert_format
++
++                fmt, mode = expert_format(loader.quantization, f"{prefix}.experts")
++                experts_a4_prefill = fmt in ("nvfp4", "nvfp4_csf") and mode == "a4"
+         device = torch.device(loader.device)
+         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
+         shared_replicated = (
+@@ -182,7 +193,7 @@
+                 and tiered_packer is None
+                 and layer >= 1
+                 and loader.shard.world_size > 1
+-                and loader.force_moe_decode_a16
++                and experts_a4_prefill
+             )
+             else None
+         )
+@@ -190,7 +201,7 @@
+             router,
+             experts,
+             shared,
+-            experts_a4_prefill=loader.force_moe_decode_a16,
++            experts_a4_prefill=experts_a4_prefill,
+             shared_replicated=shared_replicated,
+             router_and_gate=router_and_gate,
+         )
+--- a/hyperflare_recipes/recipes/qwen38/weights.py
++++ b/hyperflare_recipes/recipes/qwen38/weights.py
+@@ -473,6 +473,14 @@
+                 expert_ids=ids,
+             )
+         fmt, mode = expert_format(self.quantization, prefix)
++        if fmt == "mxfp8":
++            if self.expert_scale_compression is not None:
++                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
++            return self.load_mxfp8_experts(
++                tuple(f"{prefix}.{expert}" for expert in ids),
++                hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
++                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
++            )
+         activation_options = {}
+         if self.force_moe_decode_a16:
+             if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
+--- a/tests/recipes/test_qwen38_decoder_capacity.py
++++ b/tests/recipes/test_qwen38_decoder_capacity.py
+@@ -564,6 +564,8 @@
+         device=torch.device("cuda", 0),
+         shard=TensorParallelShard(0, 2),
+         force_moe_decode_a16=True,
++        quantization={f"model.language_model.layers.{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
++                      for layer in (0, 1)},
+         load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+         load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+     )
+@@ -616,6 +618,7 @@
+             device=device,
+             shard=TensorParallelShard(0, world),
+             force_moe_decode_a16=a16,
++            quantization={"model.language_model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}},
+             load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+         )
+--- /dev/null
++++ b/tests/recipes/test_qwen4_hybrid_experts.py
+@@ -0,0 +1,79 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""CPU coverage for mixed Qwen4 routed expert schema and dispatch."""
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from hyperflare_recipes.components.parallel import TensorParallelShard
++from hyperflare_recipes.recipes.qwen38.checkpoint_schema import TEXT_PREFIX, _mlp
++from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
++from hyperflare_recipes.recipes.qwen38.moe import QwenMoeWeights, SharedExpertWeights
++from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
++
++
++def _prefix(layer):
++    return f"{TEXT_PREFIX}.layers.{layer}.mlp"
++
++
++def _quantization():
++    return {
++        f"{_prefix(0)}.experts": {"quant_algo": "NVFP4", "group_size": 16},
++        f"{_prefix(1)}.experts": {"quant_algo": "MXFP8", "group_size": 32},
++    }
++
++
++class HybridExpertsTest(unittest.TestCase):
++    def test_checkpoint_schema_expects_e4m3_weights_and_ue8m0_block_scales(self):
++        prefix = _prefix(1)
++        tensors = {name: (dtype, shape) for name, dtype, shape in _mlp(prefix, QWEN4_35B_GEOMETRY,
++                                                                      quantization=_quantization())}
++        projection = f"{prefix}.experts.255.down_proj"
++        self.assertEqual(tensors[f"{projection}.weight"], ("F8_E4M3", (2048, 512)))
++        self.assertEqual(tensors[f"{projection}.weight_scale"], ("U8", (2048, 16)))
++        self.assertNotIn(f"{projection}.input_scale", tensors)
++
++    def test_each_layer_uses_its_native_expert_loader(self):
++        loader = QwenWeightLoader.__new__(QwenWeightLoader)
++        loader.quantization = _quantization()
++        loader.geometry = QWEN4_35B_GEOMETRY
++        loader.shard = TensorParallelShard(0, 1)
++        loader.expert_scale_compression = None
++        loader.device = torch.device("cpu")
++        loader._sources = {}
++        loader._require_open = lambda: None
++        for proj in ("gate_proj", "up_proj", "down_proj"):
++            key = f"{_prefix(0)}.experts.255.{proj}"
++            loader._sources[f"{key}.weight_scale_2"] = torch.tensor(0.25)
++            loader._sources[f"{key}.input_scale"] = torch.tensor(0.5)
++        loader.load_fp4_experts = lambda paths, **kw: ("fp4", paths, kw)
++        loader.load_mxfp8_experts = lambda paths, **kw: ("mxfp8", paths, kw)
++        for force_a16 in (False, True):
++            with self.subTest(force_a16=force_a16):
++                loader.force_moe_decode_a16 = force_a16
++                actual, paths, opts = loader.load_experts(1, expert_ids=(255,))
++                self.assertEqual((actual, paths), ("mxfp8", (f"{_prefix(1)}.experts.255",)))
++                self.assertEqual(opts["intermediate_range"], (0, 512))
++                self.assertNotIn("a4_prefill", opts)
++                actual, paths, opts = loader.load_experts(0, expert_ids=(255,))
++                self.assertEqual((actual, paths), ("fp4", (f"{_prefix(0)}.experts.255",)))
++                self.assertEqual(opts["activation_mode"], "a16" if force_a16 else "a4")
++                self.assertIs(opts.get("a4_prefill", False), force_a16)
++                self.assertEqual(opts["scale_vectors"][2].item(), 2.0)
++        loader.expert_scale_compression = "csf"
++        with self.assertRaisesRegex(ValueError, "NVFP4 routed experts"):
++            loader.load_experts(1, expert_ids=(255,))
++
++    def test_force_a16_marks_only_compatible_layers_for_a4_prefill(self):
++        a4 = SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=True)))
++        a8 = SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=False)))
++        loader = SimpleNamespace(load_tensor=lambda name, **kwargs: name, quantization=_quantization(),
++                                 force_moe_decode_a16=True, device=torch.device("cpu"))
++        with patch.object(SharedExpertWeights, "load", return_value=object()):
++            for experts in ((a4, a8), (object(), object())):
++                with self.subTest(has_plan=hasattr(experts[0], "plan")):
++                    loader.load_experts = lambda layer, **kwargs: experts[layer]
++                    self.assertTrue(QwenMoeWeights.load(loader, 0).experts_a4_prefill)
++                    self.assertFalse(QwenMoeWeights.load(loader, 1).experts_a4_prefill)
