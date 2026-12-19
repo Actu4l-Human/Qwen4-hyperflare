@@ -11,12 +11,18 @@ import stat
 import client
 
 MAX_FILE_BYTES = 4 << 20
+MAX_FOCUS_LINES = 120
+MAX_FOCUS_CHARS = 8000
 # Use whole Unicode identifiers and numbers: A-709, A-709B and 1709 are not aliases.
 TOKEN = re.compile(r'\w+(?:[./-]\w+)*')
 DEFINITION = re.compile(r'^[ \t]*(?:(?:async|export|pub|public|static|private)[ \t]+)*'
                         r'(?:(?:class|def|function|fn|func|struct|enum|interface|const|let|var)[ \t]+(\w+)'
                         r'|(\w+)[ \t]*[:=])')
 PAGE = re.compile(r'^\s*\[?(?:document )?page\s+(\d+)\b', re.I)
+FOCUS_RANGE = re.compile(r'([0-9]{1,16})-([0-9]{1,16})')
+FOCUS_LAYOUT = re.compile(r"\\.|'''|\"\"\"|['\"`()\[\]{}#]")
+QUOTES = frozenset(('"', "'", '`', '"""', "'''"))
+CLOSERS = {'(': ')', '[': ']', '{': '}'}
 STOP = frozenset(('a an the of and or in at on for to from is its as are about i you it how what where does do '
                   'file files name show give only fields json return reply integer string key using which that '
                   'в во на из по о к для это или и с как только ответьте поле полями').split())
@@ -201,25 +207,164 @@ def _selection(blocks, fallback):
                      tuple((b.name,b.first,b.last,b.page) for b in blocks))
 
 
-def select(sources, question, *, budget=12000, embed=None):
-    """Select complete cited excerpts. Fall back to all input rather than drop exact evidence."""
+def _check_sources(sources):
     if not isinstance(sources, dict) or not sources or any(
             not isinstance(k,str) or not k.strip() or not k.isprintable() or
             not isinstance(v,str) or not v.strip() for k,v in sources.items()):
         raise client.ApiError('use nonempty text sources with single-line names')
+
+
+def _query(question):
+    return set(TOKEN.findall(question.casefold())) - STOP
+
+
+def _explicit_range(sources, focus):
+    name, _, span = focus.rpartition(':') if isinstance(focus, str) else ('', '', '')
+    match = FOCUS_RANGE.fullmatch(span) if name else None
+    if not match:
+        raise client.ApiError('use focus auto or NAME:FIRST-LAST (1-based inclusive lines)')
+    if name not in sources:
+        raise client.ApiError('focus NAME must exactly match a supplied source name')
+    return name, *map(int, match.groups())
+
+
+def _span(name, lines, first, last, page=''):
+    return Block(name, first, last, page, '\n'.join(lines[first-1:last]))
+
+
+def _focus_block(name, lines, first, last):
+    if not 1 <= first <= last <= len(lines):
+        raise client.ApiError('focus line range is outside the supplied source')
+    if (last-first+1 > MAX_FOCUS_LINES or
+            sum(len(lines[i]) for i in range(first-1, last)) + last-first > MAX_FOCUS_CHARS):
+        raise client.ApiError(f'choose a smaller focus range (at most {MAX_FOCUS_LINES} lines and '
+                              f'{MAX_FOCUS_CHARS} characters)')
+    page = ''
+    for i in range(first-1, -1, -1):
+        marker = PAGE.match(lines[i])
+        if marker:
+            page = marker[1]
+            break
+    if page and any((m := PAGE.match(lines[i])) and m[1] != page for i in range(first, last)):
+        page = ''
+    return _span(name, lines, first, last, page)
+
+
+def _auto_end(lines, start, indented_body):
+    """Bounded layout heuristic: keep indented bodies and delimited continuations intact."""
+    depth = len(lines[start]) - len(lines[start].lstrip(' \t'))
+    close = []
+    quote = ''
+    continued = False
+    end = start
+    size = 0
+    for i in range(start, len(lines)):
+        line = lines[i]
+        size += len(line) + (i != start)
+        if i != start and not (close or quote or continued):
+            if not indented_body:
+                break
+            body = line.lstrip(' \t')
+            if not body:
+                continue
+            if len(line)-len(body) <= depth:
+                break
+        if i-start >= MAX_FOCUS_LINES or size > MAX_FOCUS_CHARS:
+            return None
+        for match in FOCUS_LAYOUT.finditer(line):
+            token = match[0]
+            if quote:
+                if token == quote:
+                    quote = ''
+            elif token in QUOTES:
+                quote = token
+            elif token == '#':
+                break
+            elif token in CLOSERS:
+                close.append(CLOSERS[token])
+            elif token in (')', ']', '}') and (not close or close.pop() != token):
+                return None
+        continued = line.endswith('\\')
+        if quote in ('"', "'") and not continued:
+            return None
+        end = i
+    return None if close or quote or continued else end
+
+
+def _auto_focus(docs, query):
+    candidate = None
+    for name, lines in docs.items():
+        for i, line in enumerate(lines):
+            match = DEFINITION.match(line)
+            if match and not line.startswith('=', match.end()) and (match[1] or match[2]).casefold() in query:
+                if candidate is not None:
+                    return None
+                keyword = line[:match.start(1)].split()[-1] if match[1] else None
+                candidate = name, i, keyword not in (None, 'const', 'let', 'var')
+    if candidate is not None:
+        name, start, indented_body = candidate
+        lines = docs[name]
+        end = _auto_end(lines, start, indented_body)
+        if end is not None:
+            return _focus_block(name, lines, start+1, end+1)
+
+
+def focused_excerpt(sources, question, focus):
+    """Return only a bounded cited range from the current explicitly supplied sources."""
+    _check_sources(sources)
+    if not isinstance(question, str) or not question.strip():
+        raise client.ApiError('give a question')
+    if focus != 'auto':
+        name, first, last = _explicit_range(sources, focus)
+        block = _focus_block(name, sources[name].splitlines(), first, last)
+    else:
+        block = _auto_focus({name: text.splitlines() for name,text in sources.items()}, _query(question))
+        if block is None:
+            raise client.ApiError('auto focus needs one unambiguous small definition; use explicit NAME:FIRST-LAST')
+    return _selection((block,), False)
+
+
+def _subtract(first, last, focus):
+    if first < focus.first:
+        yield first, min(last, focus.first-1)
+    if last > focus.last:
+        yield max(first, focus.last+1), last
+
+
+def select(sources, question, *, budget=12000, embed=None, focus=None):
+    """Select cited evidence, optionally ending with an exact range or an unambiguous auto focus.
+
+    Fall back to all input rather than drop exact evidence. Unresolved auto focus leaves normal selection intact.
+    """
+    _check_sources(sources)
     if not isinstance(question,str) or not question.strip() or type(budget) is not int or budget < 1:
         raise client.ApiError('give a question and a positive character target')
     docs = {name:text.splitlines() for name,text in sources.items()}
+    target = None
+    query = None
+    if focus == 'auto':
+        query = _query(question)
+        target = _auto_focus(docs, query)
+    elif focus is not None:
+        name, first, last = _explicit_range(sources, focus)
+        target = _focus_block(name, docs[name], first, last)
 
     def whole(fallback=True):
-        return _selection([Block(n, 1, len(lines), '', '\n'.join(lines)) for n,lines in docs.items()], fallback)
+        complete = []
+        for name, lines in docs.items():
+            ranges = _subtract(1, len(lines), target) if target and name == target.name else ((1, len(lines)),)
+            complete.extend(_span(name, lines, first, last) for first,last in ranges)
+        if target:
+            complete.append(target)
+        return _selection(complete, fallback)
 
     if sum(map(len, sources.values())) <= budget:
         full = whole(False)
         if len(full.text) <= budget:
             return full
     blocks = [b for n,lines in docs.items() for b in _blocks(n, lines)]
-    query = set(TOKEN.findall(question.casefold())) - STOP
+    if query is None:
+        query = _query(question)
     ids = {word for word in query if '_' in word or any(c.isdigit() for c in word)}
     names = {n for n in docs if n.casefold() in query or os.path.basename(n).casefold() in query}
     # Score definitions first, retain exact references and all conflicting revisions together.
@@ -247,16 +392,30 @@ def select(sources, question, *, budget=12000, embed=None):
         if required or terms[i] or similarity:
             score = sum(math.log1p(len(blocks)/frequencies[t]) for t in sorted(terms[i]))
             ranked.append((not required, -(score + 3*similarity + 4*named + 6*definitions[i]), i))
-    chosen = []
+    chosen = {}
+    if target:
+        budget -= len(target.citation)+3+len(target.text)
+        if budget < 0:
+            return whole()
     for optional,_,i in sorted(ranked):
         block = blocks[i]
-        cost = len(block.citation)+3+len(block.text)+(2 if chosen else 0)
+        pieces = (block,)
+        if target and block.name == target.name and block.first <= target.last and block.last >= target.first:
+            pieces = tuple(_span(block.name, docs[block.name], first, last, block.page)
+                           for first,last in _subtract(block.first, block.last, target))
+        cost = sum(len(b.citation)+5+len(b.text) for b in pieces) - (2 if pieces and not (target or chosen) else 0)
         if cost > budget:
             if not optional:
                 return whole()
             continue
-        chosen.append(i)
+        chosen[i] = pieces
         budget -= cost
-    if not chosen or not names.issubset({blocks[i].name for i in chosen}):
+    selected_names = {blocks[i].name for i in chosen}
+    if target:
+        selected_names.add(target.name)
+    if not ranked or (not chosen and not target) or not names.issubset(selected_names):
         return whole()
-    return _selection([blocks[i] for i in sorted(chosen)], False)
+    selected = [b for i in sorted(chosen) for b in chosen[i]]
+    if target:
+        selected.append(target)
+    return _selection(selected, False)

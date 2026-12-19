@@ -66,6 +66,109 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaises(client.ApiError):
                 cs.select(docs, 'последний поезд', embed=lambda x: vectors, budget=85)
 
+    def test_explicit_focus_splits_a_single_full_source_and_goes_last(self):
+        sources = {'code:current.py': 'before\nreplace this\nafter'}
+        result = cs.select(sources, 'Make the edit', focus='code:current.py:2-2')
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.citations, ('code:current.py:1-1', 'code:current.py:3-3', 'code:current.py:2-2'))
+        self.assertEqual(result.text.count('replace this'), 1)
+        cs.verify(result, sources)
+
+    def test_focus_touches_multiple_ranked_ranges_without_repeating_lines(self):
+        sources = {'m.py': 'def left():\n    return signal_1\n\ndef right():\n    return signal_1\n',
+                   'filler': 'irrelevant ' * 40}
+        result = cs.select(sources, 'Trace signal_1', budget=150, focus='m.py:2-4')
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.citations, ('m.py:1-1', 'm.py:5-5', 'm.py:2-4'))
+        self.assertTrue(result.text.endswith('    return signal_1\n\ndef right():'))
+        self.assertLessEqual(len(result.text), 150)
+        cs.verify(result, sources)
+
+    def test_focus_keeps_full_fallback_when_required_conflicts_do_not_fit(self):
+        sources = {'old': 'Old AB-300 used 8080\nold unrelated line',
+                   'new': 'new unrelated line\nNew AB-300 uses 8100\nnew end'}
+        result = cs.select(sources, 'What port does AB-300 use?', budget=30, focus='new:2-2')
+        self.assertTrue(result.fallback)
+        self.assertEqual(result.citations, ('old:1-2', 'new:1-1', 'new:3-3', 'new:2-2'))
+        cs.verify(result, sources)
+
+    def test_focus_reserves_budget_before_optional_evidence(self):
+        sources = {'note': 'Background explains the policy for this deployment.',
+                   'code.py': 'obsolete ' * 100 + '\nsetting = 3'}
+        result = cs.select(sources, 'Explain the policy', budget=70, focus='code.py:2-2')
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.citations, ('code.py:2-2',))
+        cs.verify(result, sources)
+
+    def test_auto_focus_keeps_the_complete_dictionary_nearest_the_question(self):
+        sources = {'edit.py': 'previous = 42\n\nREGISTRY = {"alpha": 1,\n    "beta": {"value": 2},\n}\n\nnext_step = 3'}
+        result = cs.select(sources, 'Update REGISTRY', focus='auto')
+        self.assertEqual(result.citations, ('edit.py:1-2', 'edit.py:6-7', 'edit.py:3-5'))
+        self.assertTrue(result.text.endswith('REGISTRY = {"alpha": 1,\n    "beta": {"value": 2},\n}'))
+        cs.verify(result, sources)
+
+    def test_auto_dictionary_stops_after_closer_before_indented_notes(self):
+        sources = {'edit.py': 'notes before\n\nREGISTRY = {\n    "key": "literal } and #",\n}\n\n'
+                              + ' filler' * 2000}
+        result = cs.focused_excerpt(sources, 'Change REGISTRY', 'auto')
+        self.assertEqual(result.text, '[edit.py:3-5]\nREGISTRY = {\n    "key": "literal } and #",\n}')
+        cs.verify(result, sources)
+
+    def test_auto_excerpt_includes_function_body_from_current_source(self):
+        current = {'code.py': 'banner = "new header"\n\ndef render(\n    value,\n):\n    result = value + 2\n\n'
+                              '    return result\n\nother = 3'}
+        old = {'code.py': current['code.py'].replace('value + 2', 'value + 1')}
+        result = cs.focused_excerpt(current, 'Change render to return the revised value', 'auto')
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.citations, ('code.py:3-8',))
+        self.assertIn('    result = value + 2\n\n    return result', result.text)
+        cs.verify(result, current)
+        with self.assertRaises(client.ApiError):
+            cs.verify(result, old)
+
+    def test_unresolved_auto_does_not_promote_a_single_revision(self):
+        sources = {'a.py': 'REGISTRY = {"value": 1}', 'b.py': 'REGISTRY = {"value": 2}'}
+        for question in ('Change REGISTRY in a.py', 'Change ABSENT'):
+            with self.subTest(question=question):
+                result = cs.select(sources, question, budget=35, focus='auto')
+                self.assertEqual(result.citations, ('a.py:1-1', 'b.py:1-1'))
+                self.assertTrue(result.fallback)
+                with self.assertRaisesRegex(client.ApiError, 'explicit|NAME:FIRST-LAST'):
+                    cs.focused_excerpt(sources, question, 'auto')
+
+    def test_oversized_auto_does_not_send_a_truncated_definition(self):
+        sources = {'code.py': 'def process():\n' + '    pass\n' * 160}
+        self.assertEqual(cs.select(sources, 'Edit process', focus='auto').citations, ('code.py:1-161',))
+        with self.assertRaisesRegex(client.ApiError, 'explicit|NAME:FIRST-LAST'):
+            cs.focused_excerpt(sources, 'Edit process', 'auto')
+
+    def test_excerpt_can_cite_a_page_but_not_a_false_single_page_for_spanning_lines(self):
+        sources = {'book': 'Document page 1\nFirst page.\nDocument page 2\nSecond page.'}
+        for focus, citation in (('book:4-4', 'book:4-4 (page 2)'), ('book:2-4', 'book:2-4')):
+            with self.subTest(focus=focus):
+                result = cs.focused_excerpt(sources, 'Read the excerpt', focus)
+                self.assertEqual(result.citations, (citation,))
+                cs.verify(result, sources)
+
+    def test_none_keeps_the_ordinary_complete_source_order(self):
+        sources = {'a': 'start\ncenter\nend', 'b': 'second'}
+        result = cs.select(sources, 'Edit center', focus=None)
+        self.assertFalse(result.fallback)
+        self.assertEqual(result.text, '[a:1-3]\nstart\ncenter\nend\n\n[b:1-1]\nsecond')
+        cs.verify(result, sources)
+
+    def test_invalid_explicit_focus_fails_closed(self):
+        sources = {'src/code.py': 'ordinary\n' * 200 + 'x' * 10000}
+        for focus, reason in (('code.py:2-2', 'supplied source name'), ('src/code.py:0-1', 'line range'),
+                              ('src/code.py:3-1', 'line range'), ('src/code.py:2-202', 'line range'),
+                              ('src/code.py:1-180', 'smaller'), ('src/code.py:201-201', 'smaller'),
+                              ('src/code.py:1', 'NAME:FIRST-LAST'), (True, 'NAME:FIRST-LAST'),
+                              ('src/code.py:' + '9'*5000 + '-1', 'NAME:FIRST-LAST')):
+            for selector in (lambda: cs.select(sources, 'Edit', focus=focus),
+                             lambda: cs.focused_excerpt(sources, 'Edit', focus)):
+                with self.subTest(reason=reason), self.assertRaisesRegex(client.ApiError, reason):
+                    selector()
+
     def test_only_regular_nonsecret_files_are_opened(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
