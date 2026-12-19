@@ -1,3 +1,4 @@
+import argparse
 import base64
 import contextlib
 import copy
@@ -82,11 +83,28 @@ class InputChecks(unittest.TestCase):
 
     def test_cli_invalid_media_combinations(self):
         for args in (['--video', 'a', '--pdf', 'b'], ['--frames', '2'], ['--pages', '1'],
-                     ['--image', 'a', '--sampling', 'scene'], ['--pdf', 'a', '--detail', 'high']):
+                     ['--image', 'a', '--sampling', 'scene'], ['--pdf', 'a', '--detail', 'high'],
+                     ['--region', 'top-quarter'], ['--video', 'a', '--region', 'top-quarter'],
+                     ['--pdf', 'a', '--region', 'top-quarter'], ['--image', 'a', '--region', '0,0,NaN,1']):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), patch.object(
                     sys, 'argv', ['client.py', *args, 'why?']), self.assertRaises(SystemExit) as cm:
                 client._cli()
             self.assertEqual(cm.exception.code, client.CANNOT_RUN)
+
+    def test_gateway_rejects_invalid_regions_before_decoding(self):
+        invalid = (None, True, 'center', '0,0,NaN,1', [0, 0, float('inf'), 1], [0, 0, True, 1],
+                   [0, 0, '0.5', 1], [0, 0, 1], [-0.1, 0, 1, 1], [0, 0, 1, 1.1],
+                   [0.5, 0, 0.5, 1], [0, 0.6, 1, 0.5], [0, 0, 1, 0.000001])
+        cache = media.MediaCache(1 << 20)
+        for region in invalid:
+            part = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,@@', 'region': region}}
+            with self.subTest(region=region), self.assertRaisesRegex(client.ApiError, 'region'):
+                media.adapt_chat({'messages': [{'role': 'user', 'content': [part]}]}, cache=cache)
+        for kind, options in [('video_url', {'url': 'data:video/mp4;base64,YQ=='}),
+                              ('file', {'file_data': 'data:application/pdf;base64,YQ=='})]:
+            with self.subTest(kind=kind), self.assertRaisesRegex(client.ApiError, 'attachment options'):
+                media.adapt_chat({'messages': [{'role': 'user', 'content': [
+                    {'type': kind, kind: dict(options, region='top-quarter')}]}]})
 
     def test_local_reads_are_bounded_and_do_not_open_a_fifo_for_input(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -137,6 +155,136 @@ class RealMedia(unittest.TestCase):
                 self.assertGreater(new.getpixel((20,20))[0],200)
                 self.assertGreater(new.getpixel((20,new.height-20))[2],200)
 
+    def test_top_quarter_crops_after_exif_orientation_and_rounds_height_up(self):
+        from PIL import Image
+
+        im = Image.new('RGB', (11, 7))
+        for x in range(im.width):
+            for y in range(im.height):
+                im.putpixel((x, y), (x * 20, y * 30, 42))
+        exif = Image.Exif()
+        exif[274] = 6
+        raw = io.BytesIO()
+        im.save(raw, 'PNG', exif=exif)
+        png = media.region_png(raw.getvalue(), 'top-quarter')
+        with (self.image(media.image_part(raw.getvalue(), region='top-quarter')) as visual,
+              Image.open(io.BytesIO(png)) as ocr):
+            for result in (visual, ocr):
+                self.assertEqual(result.size, (7, 3))
+                self.assertEqual(result.getpixel((0, 0)), (0, 180, 42))
+                self.assertEqual(result.getpixel((6, 2)), (40, 0, 42))
+                self.assertNotIn(274, result.getexif())
+
+    def test_local_rectangle_keeps_exact_pixels_and_image_order(self):
+        from PIL import Image
+
+        parser = argparse.ArgumentParser()
+        media.add_arguments(parser)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(client, 'API_URL', 'http://127.0.0.1:8888'):
+            a, b = Path(tmp) / 'a.png', Path(tmp) / 'b.png'
+            im = Image.new('RGB', (100, 100), 'red')
+            im.paste('blue', (58, 7, 92, 30))
+            im.save(a)
+            Image.new('RGB', (100, 100), 'lime').save(b)
+            args = parser.parse_args(['--image', str(a), '--image', str(b), '--region', '0.58,0.071,0.919,0.3'])
+            media.validate_arguments(parser, args)
+            left, right, question = media.local_content(args, 'Which colors?')
+        with self.image(left) as first, self.image(right) as second:
+            self.assertEqual((first.size, second.size), ((34, 23), (34, 23)))
+            self.assertEqual(first.getcolors(), [(782, (0, 0, 255))])
+            self.assertEqual(second.getcolors(), [(782, (0, 255, 0))])
+        self.assertEqual(question, {'type': 'text', 'text': '\nWhich colors?'})
+
+    def test_detail_budget_is_applied_after_crop_only_when_selected(self):
+        from PIL import Image
+
+        raw = io.BytesIO()
+        Image.new('RGB', (1792, 1603), 'red').save(raw, 'PNG')
+        with (self.image(media.image_part(raw.getvalue(), region='top-quarter')) as auto,
+              self.image(media.image_part(raw.getvalue(), region='top-quarter', detail='low')) as low):
+            self.assertEqual(auto.size, (1792, 401))
+            self.assertGreater(round(auto.width / 32) * round(auto.height / 32), 256)
+            self.assertLessEqual(round(low.width / 32) * round(low.height / 32), 256)
+
+    def test_gateway_region_cache_separates_crops_full_images_and_authorization(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        im = Image.new('RGB', (8, 8), 'red')
+        im.paste('blue', (4, 0, 8, 8))
+        im.save(data, 'PNG')
+        url = 'data:image/png;base64,' + base64.b64encode(data.getvalue()).decode('ascii')
+        cache = media.MediaCache(1 << 20)
+
+        def prepare(scope, **opts):
+            part = {'type': 'image_url', 'image_url': dict(opts, url=url)}
+            return media.adapt_chat({'messages': [{'role': 'user', 'content': [part]}]}, cache=cache,
+                                    scope=scope)['messages'][0]['content'][0]
+
+        with patch.object(media, 'run_worker', wraps=media.run_worker) as convert:
+            with self.image(prepare('Bearer first', region='top-quarter')) as top:
+                self.assertEqual(top.size, (8, 2))
+            right = prepare('Bearer first', region=[0.5, 0, 1, 1])
+            with self.image(right) as crop:
+                self.assertEqual(crop.size, (4, 8))
+                self.assertEqual(crop.getcolors(), [(32, (0, 0, 255))])
+            with self.image(prepare('Bearer first')) as full:
+                self.assertEqual(full.size, (8, 8))
+                self.assertEqual(full.getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(prepare('Bearer first', region='0.5,0,1,1'), right)
+            self.assertEqual(convert.call_count, 3)
+            self.assertEqual(prepare('Bearer second', region=[0.5, 0, 1, 1]), right)
+            self.assertEqual(convert.call_count, 4)
+
+    def test_worker_rejects_invalid_regions_and_subpixel_or_extreme_crops(self):
+        from PIL import Image
+
+        data = io.BytesIO()
+        Image.new('L', (1024, 16)).save(data, 'PNG')
+        raw = data.getvalue()
+        with self.assertRaises(client.ApiError):
+            media.run_worker('image', raw, region=[0, False, 1, 1])
+        for region in ([0, 0, 0.0001, 1], [0, 0, 1, 0.125]):
+            with self.subTest(region=region), self.assertRaises(client.ApiError):
+                media.image_part(raw, region=region)
+
+    def test_region_png_renders_transparency_without_resampling(self):
+        from PIL import Image
+
+        raw = io.BytesIO()
+        im = Image.new('RGBA', (8, 4), (0, 0, 0, 0))
+        im.putpixel((3, 1), (255, 0, 0, 128))
+        im.save(raw, 'PNG')
+        with Image.open(io.BytesIO(media.region_png(raw.getvalue(), [0.25, 0, 0.75, 0.5]))) as crop:
+            self.assertEqual(crop.size, (4, 2))
+            self.assertEqual(crop.getpixel((0, 1)), (255, 255, 255))
+            self.assertEqual(crop.getpixel((1, 1)), (255, 127, 127))
+
+    def test_region_png_retains_jpeg_crop_above_vision_budget(self):
+        from PIL import Image
+
+        raw = io.BytesIO()
+        im = Image.new('RGB', (2400, 2401), 'black')
+        im.paste('white', (0, 600, 2400, 601))
+        im.save(raw, 'JPEG')
+        with Image.open(io.BytesIO(media.region_png(raw.getvalue(), 'top-quarter', mime='image/jpeg'))) as crop:
+            self.assertEqual(crop.format, 'PNG')
+            self.assertEqual(crop.size, (2400, 601))
+            self.assertLess(crop.getpixel((1234, 599))[0], 32)
+            self.assertGreater(crop.getpixel((1234, 600))[0], 223)
+
+    def test_crops_do_not_bypass_animation_or_source_dimensions(self):
+        from PIL import Image
+
+        gif, wide = io.BytesIO(), io.BytesIO()
+        Image.new('RGB', (64, 64), 'red').save(gif, 'GIF', save_all=True,
+                                                  append_images=[Image.new('RGB', (64, 64), 'blue')])
+        Image.new('L', (16385, 200)).save(wide, 'PNG')
+        for raw in (gif.getvalue(), wide.getvalue()):
+            for prepare in (media.image_part, lambda data, *, region: media.region_png(data, region)):
+                with self.subTest(raw=raw[:8], prepare=prepare), self.assertRaises(client.ApiError):
+                    prepare(raw, region=[0, 0, 0.25, 1])
+
     def test_still_codecs_preserve_content_and_composite_transparency(self):
         from PIL import Image
         for kind in ('JPEG', 'GIF', 'PNG', 'WEBP'):
@@ -154,6 +302,7 @@ class RealMedia(unittest.TestCase):
     def test_png_gray16_keeps_midtones_and_exact_transparency(self):
         import struct
         import zlib
+        from PIL import Image
 
         def chunk(kind, data):
             return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -164,9 +313,12 @@ class RealMedia(unittest.TestCase):
         for transparency in (b'', chunk(b'tRNS', struct.pack('>H', 1000))):
             raw = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + transparency
                    + chunk(b'IDAT', zlib.compress(line * 4)) + chunk(b'IEND', b''))
+            expected = [0, 4, 255 if transparency else 4, 4, 128, 255]
             with self.image(media.image_part(raw)) as result:
-                expected = [0, 4, 255 if transparency else 4, 4, 128, 255]
                 self.assertEqual([result.getpixel((x, 1)) for x in range(6)], [(v, v, v) for v in expected])
+            with Image.open(io.BytesIO(media.region_png(raw, 'top-quarter'))) as crop:
+                self.assertEqual(crop.size, (6, 1))
+                self.assertEqual([crop.getpixel((x, 0)) for x in range(6)], [(v, v, v) for v in expected])
 
     def test_multipicture_camera_jpeg_uses_primary_not_preview(self):
         from PIL import Image

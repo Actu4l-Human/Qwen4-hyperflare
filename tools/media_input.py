@@ -15,9 +15,11 @@ from urllib.parse import urlsplit
 if __package__:
     from . import client
     from .document_input import DocumentSession
+    from .image_worker import validate_region
 else:
     import client
     from document_input import DocumentSession
+    from image_worker import validate_region
 
 LIMITS = {'image': 16 << 20, 'pdf': 32 << 20, 'video': 64 << 20}
 DETAIL = ('auto', 'low', 'high')
@@ -97,11 +99,12 @@ def run_worker(kind, data, **opts):
         raise client.ApiError(f'cannot prepare {kind}: invalid decoder output') from None
 
 
-def _image(result):
+def _image_bytes(result, *, require_png=False):
     if not isinstance(result, dict):
         raise client.ApiError('invalid media frame')
     mime, value = result.get('mime'), result.get('data')
-    if mime not in ('image/png', 'image/jpeg') or not isinstance(value, str) or not value:
+    if (mime not in ('image/png', 'image/jpeg') or (require_png and mime != 'image/png') or
+            not isinstance(value, str) or not value):
         raise client.ApiError('invalid media frame')
     try:
         raw = base64.b64decode(value, validate=True)
@@ -109,13 +112,33 @@ def _image(result):
         raise client.ApiError('invalid media encoding') from None
     if not (raw.startswith(b'\x89PNG\r\n\x1a\n') if mime == 'image/png' else raw.startswith(b'\xff\xd8\xff')):
         raise client.ApiError('invalid media signature')
-    return {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{value}'}}
+    return raw
 
 
-def image_part(data, *, detail='auto', mime=None):
+def _image(result):
+    _image_bytes(result)
+    return {'type': 'image_url', 'image_url': {'url': f"data:{result['mime']};base64,{result['data']}"}}
+
+
+def _region(value):
+    try:
+        return validate_region(value)
+    except ValueError as error:
+        raise client.ApiError(str(error)) from None
+
+
+def image_part(data, *, detail='auto', mime=None, region=None):
+    """Prepare a vision part, optionally cropping in oriented image coordinates."""
     if detail not in DETAIL:
         raise client.ApiError('image detail must be auto, low or high')
-    return _image(run_worker('image', data, detail=detail, mime=mime))
+    if region is not None:
+        region = _region(region)
+    return _image(run_worker('image', data, detail=detail, mime=mime, region=region))
+
+
+def region_png(data, region, *, mime=None):
+    """Return a full-resolution crop as a PNG with transparency rendered on white."""
+    return _image_bytes(run_worker('image', data, mime=mime, region=_region(region), crop_png=True), require_png=True)
 
 
 def video_parts(data, *, frames=8, detail='auto', sampling='scene'):
@@ -240,14 +263,16 @@ def adapt_chat(body, *, cache=None, scope=''):
             if message.get('role') != 'user' or count > MAX_PARTS:
                 raise client.ApiError('only user messages can contain media; at most eight attachments per request')
             options = item.get(typ)
-            allowed = {'image_url': {'url', 'detail'}, 'video_url': {'url', 'detail', 'frames', 'sampling'},
+            allowed = {'image_url': {'url', 'detail', 'region'}, 'video_url': {'url', 'detail', 'frames', 'sampling'},
                        'file': {'filename', 'file_data', 'mode', 'pages'}}
             if not isinstance(options, dict) or options.keys() - allowed[typ]:
                 raise client.ApiError('invalid attachment options')
             kind = {'file': 'pdf', 'video_url': 'video', 'image_url': 'image'}[typ]
+            opts = {k: v for k, v in options.items() if k not in ('file_data', 'url', 'filename')}
+            if 'region' in opts:
+                opts['region'] = _region(opts['region'])
             raw, mime = _inline(options.get('file_data' if kind == 'pdf' else 'url'), kind, remaining)
             remaining -= len(raw)
-            opts = {k: v for k, v in options.items() if k not in ('file_data', 'url', 'filename')}
             converted = (_convert(kind, raw, mime, opts) if cache is None else
                          cache.convert(scope, kind, raw, mime, opts))
             for part in converted:
@@ -267,6 +292,7 @@ def add_arguments(parser, group=None):
     group.add_argument('--pdf', type=Path, help='local PDF')
     group.add_argument('--video', type=Path, help='local video (visual frames only, no audio)')
     parser.add_argument('--detail', choices=DETAIL, help='image or frame pixel budget (default: auto)')
+    parser.add_argument('--region', metavar='REGION', help='still-image crop: top-quarter or normalized LEFT,TOP,RIGHT,BOTTOM')
     parser.add_argument('--frames', type=int, help='maximum sampled video frames (2–16, default: 8)')
     parser.add_argument('--sampling', choices=SAMPLING, help='video sampling strategy (default: scene)')
     parser.add_argument('--pages', help='comma-separated one-based PDF page numbers')
@@ -278,6 +304,13 @@ def validate_arguments(parser, args):
         parser.error('--frames and --sampling require --video')
     if not (args.image or args.video) and args.detail:
         parser.error('--detail requires --image or --video')
+    if args.region is not None:
+        if not args.image:
+            parser.error('--region requires --image')
+        try:
+            args.region = validate_region(args.region)
+        except ValueError as error:
+            parser.error(str(error))
     if not args.pdf and (args.pages is not None or args.pdf_mode):
         parser.error('--pages and --pdf-mode require --pdf')
     if args.image and len(args.image) > MAX_PARTS:
@@ -306,7 +339,7 @@ def local_content(args, question):
         for path in args.image:
             raw = read_local(path, min(remaining, LIMITS['image']))
             remaining -= len(raw)
-            parts.append(image_part(raw, detail=args.detail or 'auto'))
+            parts.append(image_part(raw, detail=args.detail or 'auto', region=args.region))
     else:
         return question
     return [*parts, {'type': 'text', 'text': '\n' + question}]
