@@ -1,0 +1,173 @@
+diff --git a/hyperflare_recipes/recipes/qwen38/draft_config.py b/hyperflare_recipes/recipes/qwen38/draft_config.py
+--- a/hyperflare_recipes/recipes/qwen38/draft_config.py
++++ b/hyperflare_recipes/recipes/qwen38/draft_config.py
+@@ -5,6 +5,7 @@
+ 
+ from dataclasses import dataclass
+ import hashlib
++from pathlib import Path
+ 
+ REPOSITORY = "incoai/Qwen3.8-Flash-Next-DFlash2"
+ REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
+@@ -45,6 +46,10 @@
+                  _COMPACT, "2bf6c0c36ae899c1c60f3258c32ab7d6e2cf9589dd09f140069f7a797b2ab0db"),
+     "agent-v3": ("omkardamame/Qwen4-35B-A3B-DFlash2-v3", "4c7e1c7a86dfa934d8f7b74081807740d4adf964",
+                  _COMPACT, "2d323b4646c98f394ac182c3b47642cad2fda632d5828adfa711ee6ae901a5f2"),
++    # Native files are generated from this revision's BF16 GGUF, not downloaded from the Hub.
++    "agent-merge": ("ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge", "12bf66bee23b4d766aff8561c7956492831a5c85",
++                    "e211377cc322b6accdc2bd434506fc297f91ec552bb2c31e1d69d5a05dcaaf80",
++                    "62d74e59145b6fab4b75f6dbfb94515857c2b7d3e7556d1f318fa18f833fc91a"),
+     "quant-mind": ("quant-mind/Qwen4-35B-A3B-Dflash2-Uncensored-Agent", "f262c6699cda57acbd9230e90fd079b458ce2e50",
+                    _ORIGINAL, "8cee149f1f954958cba8750652266c45e9f6e18d73b5f0606b650bde41ac1255"),
+     "blackwellboy": ("BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2", "14b71c5b52cdb86c9b292becf24962f246e67927",
+@@ -61,17 +66,48 @@
+     weight_bytes: int
+     expected: dict
+     hashes: tuple[str, str] | None = None
++    converted_subdirectory: str | None = None
+ 
++    def _require_converted(self, snapshot):
++        if not snapshot.is_dir() or snapshot.is_symlink():
++            raise FileNotFoundError(f"Agent Merge requires a locally converted checkpoint at {snapshot}")
++        return snapshot
++
++    def resolve_preparation_snapshot(self, hub_cache):
++        if self.converted_subdirectory is not None:
++            if hub_cache is None:
++                from huggingface_hub.constants import HF_HUB_CACHE
++
++                hub_cache = HF_HUB_CACHE
++            return self._require_converted(Path(hub_cache).parent / "hyperflare-qwen4" / self.converted_subdirectory)
++        from huggingface_hub import snapshot_download
++
++        return Path(snapshot_download(self.repository, revision=self.revision, cache_dir=hub_cache,
++                                      allow_patterns=("config.json", "model.safetensors")))
++
++    def resolve_rank_snapshot(self, snapshot, *, rank, hosts):
++        if self.converted_subdirectory is not None:
++            # The published repository contains no native checkpoint for peers to download.
++            snapshot = self._require_converted(Path(snapshot))
++        else:
++            from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
++
++            snapshot = resolve_draft_snapshot(snapshot, repository=self.repository, revision=self.revision,
++                                              rank=rank, hosts=hosts)
++        self.verify(snapshot)
++        return snapshot
++
+     def verify(self, snapshot):
+         if self.hashes is None:
+             return
+         # Ignition resolves containers and shard indexes before the single weight file.
+         for name in ("manifest.json", "model.safetensors.index.json"):
+-            if (snapshot / name).exists():
++            path = snapshot / name
++            if path.exists() or path.is_symlink():
+                 raise ValueError(f"{self.repository}@{self.revision}: unexpected {name}")
+         for name, digest in zip(("config.json", "model.safetensors"), self.hashes, strict=True):
+             path = snapshot / name
+-            if not path.is_file():
++            if not path.is_file() or (self.converted_subdirectory is not None and path.is_symlink()):
+                 raise ValueError(f"{self.repository}@{self.revision}: missing regular file {name}")
+             with path.open("rb") as source:
+                 if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+@@ -84,7 +120,8 @@
+     if geometry is not None and geometry.name == QWEN4_35B_GEOMETRY.name:
+         if drafter is not None:
+             repo, revision, config, weights = DRAFTERS[drafter]
+-            return DraftSpec(repo, revision, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED, (config, weights))
++            return DraftSpec(repo, revision, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED, (config, weights),
++                             converted_subdirectory=f"agent-merge-{revision}" if drafter == "agent-merge" else None)
+         return DraftSpec(QWEN4_35B_REPOSITORY, QWEN4_35B_REVISION, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED)
+     return DraftSpec(REPOSITORY, REVISION, WEIGHT_BYTES, EXPECTED)
+ 
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -420,13 +420,8 @@
+     speculation = plan.speculation
+     draft_snapshot = None
+     if speculation is not None and speculation.method == "dflash2":
+-        from huggingface_hub import snapshot_download
+         spec = draft_spec(geometry, getattr(plan.parameters, "dflash2_drafter", None))
+-        draft_repo, draft_rev = spec.repository, spec.revision
+-        draft_snapshot = Path(snapshot_download(
+-            draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
+-            allow_patterns=("config.json", "model.safetensors"),
+-        ))
++        draft_snapshot = spec.resolve_preparation_snapshot(plan.hub_cache)
+     elif speculation is not None and speculation.method == "tether":
+         draft_snapshot = Path(plan.parameters.draft_checkpoint).expanduser().resolve(strict=True)
+     prep_kwargs = common_preparation_kwargs(
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -439,6 +439,8 @@
+             elif draft_config is not None:
+                 spec = draft_spec(geometry, getattr(config.parameters, "dflash2_drafter", None))
+                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
++                if spec.converted_subdirectory is not None:
++                    value["draft"]["sha256"] = spec.hashes[1]
+     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+ 
+ 
+@@ -905,18 +907,10 @@
+                 enable_ple_ngram=config.parameters.tether_ple)
+     elif has_parallel_draft:
+         from .draft_config import load as load_draft_config
+-        from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+         from hyperflare_recipes.components.dflash2_weights import DraftWeights
+ 
+         spec = draft_spec(g, getattr(config.parameters, "dflash2_drafter", None))
+-        draft_snapshot = resolve_draft_snapshot(
+-            config.draft_snapshot,
+-            repository=spec.repository,
+-            revision=spec.revision,
+-            rank=rank,
+-            hosts=config.hosts,
+-        )
+-        spec.verify(draft_snapshot)
++        draft_snapshot = spec.resolve_rank_snapshot(config.draft_snapshot, rank=rank, hosts=config.hosts)
+         draft_config = load_draft_config(draft_snapshot, geometry=g)
+         draft_config.validate_context(config.context)
+         with transient_storage_context(core_storage):
+diff --git a/tests/recipes/test_qwen4_35b_fp8_ple_mtp.py b/tests/recipes/test_qwen4_35b_fp8_ple_mtp.py
+--- a/tests/recipes/test_qwen4_35b_fp8_ple_mtp.py
++++ b/tests/recipes/test_qwen4_35b_fp8_ple_mtp.py
+@@ -197,9 +197,35 @@
+         cfg = PreparationConfig(geometry=QWEN4_35B_GEOMETRY, draft_snapshot=tmp_path,
+                                 parameters=dataclasses.replace(params, dflash2_drafter=name))
+         return _identity(manifest, config=cfg, draft_config=SimpleNamespace(text=spec.expected))
+-    assert len({identity(name) for name in (None, "agent-v1", "dari")}) == 3
++    assert len({identity(name) for name in (None, "agent-v1", "dari", "agent-merge")}) == 4
+ 
+ 
++def test_agent_merge_uses_only_the_converted_cache(tmp_path, monkeypatch):
++    import hashlib
++    import huggingface_hub
++
++    def unexpected_download(*args, **kwargs):
++        raise AssertionError("Agent Merge has no native weights to download")
++
++    monkeypatch.setattr(huggingface_hub, "snapshot_download", unexpected_download)
++    spec = draft_spec(QWEN4_35B_GEOMETRY, "agent-merge")
++    hub = tmp_path / "hub"
++    cache = tmp_path / "hyperflare-qwen4" / "agent-merge-12bf66bee23b4d766aff8561c7956492831a5c85"
++    with pytest.raises(FileNotFoundError, match="Agent Merge"):
++        spec.resolve_preparation_snapshot(hub)
++    with pytest.raises(FileNotFoundError):
++        spec.resolve_rank_snapshot(cache, rank=1, hosts=("host0", "host1"))
++    cache.mkdir(parents=True)
++    assert spec.resolve_preparation_snapshot(hub) == cache
++    (cache / "config.json").write_bytes(b"config")
++    (cache / "model.safetensors").write_bytes(b"weights")
++    with pytest.raises(ValueError, match="config.json SHA-256 mismatch"):
++        spec.resolve_rank_snapshot(cache, rank=1, hosts=("host0", "host1"))
++    digest = tuple(hashlib.sha256(data).hexdigest() for data in (b"config", b"weights"))
++    spec = dataclasses.replace(spec, hashes=digest)
++    assert spec.resolve_rank_snapshot(cache, rank=1, hosts=("host0", "host1")) == cache
++
++
+ def test_qwen4_dflash2_spec_and_config_accepts_radixark_fields():
+     spec = draft_spec(QWEN4_35B_GEOMETRY)
+     assert isinstance(spec, DraftSpec)
