@@ -5,7 +5,7 @@ Each prefill row uses different random prose. The benchmark rejects cache reuse 
 (44 tokens on v1.1.4). With --seed, the prompts also match across invocations: use a cold prompt cache when repeating a seed.
 Reports server prefill seconds and throughput over prompt tokens minus cached tokens, client TTFT, and server decode rate.
 
-Usage: tools/bench.py [label] [--seed N]
+Usage: tools/bench.py [label] [--seed N] [--strict-sampling]
 API_URL defaults to http://127.0.0.1:$PORT with PORT 8888. DECODE_ONLY=1 skips prefill. API_KEY, when set, is sent
 as a bearer token by tools/client.py, which checks the address, uses no proxy, and never follows a redirect.
 An incomplete, erroneous or non-SSE stream is not a timing.
@@ -68,34 +68,42 @@ def _finite_number(value) -> bool:
         return False
 
 
-def print_sampling(seed: int | None) -> None:
-    """Print requested settings and safe model metadata after model discovery."""
+def _sampling_request(temperature, seed):
+    fields = {} if temperature is None else {"temperature": temperature}
+    if seed is not None:
+        fields.update(seed=seed, top_p=_MATCHED_TOP_P, top_k=_MATCHED_TOP_K)
+    return fields
+
+
+def print_sampling(seed: int | None, *, strict=False) -> None:
+    """Print requested and model-card-implied settings before any timed request."""
     if seed is None:
         print("sampling requested: temperature=0 for single code and bursts; single chat/prefill omit temperature; "
               "top_p, top_k and seed omitted")
     else:
-        print(f"sampling requested (matched): temperature={_CODE_TEMPERATURE} for code/bursts, "
-              f"temperature={_CHAT_TEMPERATURE} for single chat and prefill; top_p={_MATCHED_TOP_P}, top_k={_MATCHED_TOP_K}, "
-              f"seed={seed} (base; add the repetition index for prefill and decode; "
-              "clients in the same burst share a seed)")
+        print(client._one_line(f"sampling requested (matched): temperature={_CODE_TEMPERATURE} for code/bursts, "
+                               f"temperature={_CHAT_TEMPERATURE} for single chat and prefill; "
+                               f"top_p={_MATCHED_TOP_P}, top_k={_MATCHED_TOP_K}, "
+                               f"seed={seed} (base; add the repetition index for prefill and decode; "
+                               "clients in the same burst share a seed)", None))
         print("matching --seed runs on the same server requires a cold prompt cache")
     print("thinking requested: off (chat_template_kwargs.enable_thinking=false)")
-    metadata = client.model_sampling()
-    defaults = metadata.get("sampling_defaults")
-    ranges = metadata.get("sampling_ranges")
-    default_fields, range_fields = [], []
-    for field in ("temperature", "top_p", "top_k"):
-        value = defaults.get(field) if isinstance(defaults, dict) else None
-        if _finite_number(value):
-            default_fields.append(f"{field}={value}")
-        bounds = ranges.get(field) if isinstance(ranges, dict) else None
-        if isinstance(bounds, dict):
-            lo, hi = bounds.get("min"), bounds.get("max")
-            if _finite_number(lo) and _finite_number(hi) and lo <= hi:
-                range_fields.append(f"{field}=[{lo}, {hi}]")
-    print("sampling advertised defaults: " + (", ".join(default_fields) or "unknown"))
-    print("sampling advertised ranges: " + (", ".join(range_fields) or "unknown"))
-    print("effective sampling not verified: the server may clamp requests or keep fixed settings")
+    metadata = client.model_sampling(lookup=strict)
+    for label, temperature in (("code/bursts", 0 if seed is None else _CODE_TEMPERATURE),
+                               ("single chat/prefill", None if seed is None else _CHAT_TEMPERATURE)):
+        request = _sampling_request(temperature, seed)
+        rows = client.sampling_summary(request, metadata=metadata)
+        if label == "code/bursts":
+            defaults = [f"{f}={r['default']}" for f, r in rows.items() if r['default'] is not None]
+            ranges = [f"{f}={r['bounds']}" for f, r in rows.items() if r['bounds'] is not None]
+            print(client._one_line("sampling advertised defaults: " + (", ".join(defaults) or "unknown"), None))
+            print(client._one_line("sampling advertised ranges: " + (", ".join(ranges) or "unknown"), None))
+        implied = [f"{f}={r['implied']} ({r['status']})" if r['implied'] is not None else f"{f}=unknown"
+                   for f, r in rows.items()]
+        print(client._one_line(f"sampling implied by /v1/models ({label}): " + ", ".join(implied), None))
+        if strict:
+            client.check_sampling(request, strict=True, metadata=metadata)
+    print("effective sampling is not confirmed by generation replies")
     print("timing: prefill is server time for uncached tokens; TTFT is client request start to first content or reasoning; "
           "native server decode rate uses inter-token intervals (generated tokens minus one)")
 
@@ -104,11 +112,7 @@ def run(prompt: str, max_tokens: int, temperature=None, *, seed: int | None = No
     """Time one streamed request. Callers resolve the model first and choose the workload temperature in matched mode."""
     body = {"model": client.model_id(), "stream": True, "max_tokens": max_tokens,
             "stream_options": {"include_usage": True}, "messages": [{"role": "user", "content": prompt}],
-            "chat_template_kwargs": {"enable_thinking": False}}
-    if temperature is not None:
-        body["temperature"] = temperature
-    if seed is not None:
-        body.update(seed=seed, top_p=_MATCHED_TOP_P, top_k=_MATCHED_TOP_K)
+            "chat_template_kwargs": {"enable_thinking": False}, **_sampling_request(temperature, seed)}
     start, first, tf, usage, timings = time.perf_counter(), None, {}, {}, {}
     try:
         with client._open("/v1/chat/completions", body, 3600) as response:
@@ -170,6 +174,7 @@ def main() -> None:
     p = client.ArgumentParser(description="Benchmark prefill and decode with thinking disabled.")
     p.add_argument("label", nargs="?", default="run")
     p.add_argument("--seed", type=int, metavar="N", help="match sampling and prefill prompts across runs (nonnegative)")
+    p.add_argument("--strict-sampling", action="store_true", help="refuse clamped or unverifiable sampling before timing")
     args = p.parse_args()
     seed = args.seed
     if seed is not None and seed < 0:
@@ -177,7 +182,7 @@ def main() -> None:
     try:
         client.model_id()  # the server and the model are checked and named before anything is timed
         print(f"== {client._one_line(args.label, limit=None)}")
-        print_sampling(seed)
+        print_sampling(seed, strict=args.strict_sampling)
     except client.ApiError as exc:
         sys.exit(str(exc))
     prompt_seed = time.time_ns() if seed is None else seed

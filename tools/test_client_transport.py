@@ -63,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 card = {'id': server.model}
                 if server.flare is not None:
                     card['flare'] = server.flare
-                body = json.dumps({'data': [card]}).encode()
+                body = json.dumps({'data': [card, *server.extra_models]}).encode()
             elif request.get('stream'):
                 body = events(DELTA, FINISH, USAGE | {'tensorfold': {'tokens_per_second': 42, 'prefill_seconds': .5},
                                                        'usage': USAGE['usage'] | {'prompt_tokens_details': {'cached_tokens': 0}}})
@@ -88,6 +88,7 @@ class TransportTest(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.model, server.requests, server.deleted = model, [], []
         server.flare = server.last_post = None
+        server.extra_models = []
         server.body, server.status, server.chunk, server.delay = None, 200, 65536, 0
         server.url = f'http://127.0.0.1:{server.server_port}'
         self.addCleanup(server.server_close)
@@ -104,7 +105,7 @@ class TransportTest(unittest.TestCase):
         self.enterContext(patch.object(client, 'API_URL', self.server.url))
         self.enterContext(patch.object(client, '_MODEL', None))
         self.enterContext(patch.object(client, '_MODEL_URL', None))
-        self.enterContext(patch.object(client, '_MODEL_SAMPLING', {}))
+        self.enterContext(patch.object(client, '_MODEL_CARDS', None))
 
     def tool(self, *args, **env):
         return subprocess.run([sys.executable, '-B', *args], cwd=TOOLS, capture_output=True, text=True, timeout=10,
@@ -155,6 +156,69 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(client.model_id(), 'other')
         self.assertEqual(client.model_sampling(), {})
         self.assertEqual(other.requests, [('/v1/models', None, None)])
+
+    def test_cli_strict_sampling_refuses_before_streaming_or_extra_choices(self):
+        self.server.flare = {'sampling_defaults': {'temperature': 1}, 'sampling_ranges': {'temperature': None}}
+        for mode in ([], ['--stream'], ['--choices', '2']):
+            with self.subTest(mode=mode):
+                self.server.requests.clear()
+                result = self.tool('client.py', '--strict-sampling', '--temperature', '0', *mode, 'hello')
+                self.assertEqual(result.returncode, client.CANNOT_RUN, result.stderr)
+                self.assertIn('temperature=0', result.stderr)
+                self.assertIn('clamp', result.stderr)
+                self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None)])
+
+    def test_cli_warns_about_clamps_without_rewriting_the_request(self):
+        self.server.flare = {'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}}}
+        result = self.tool('client.py', '--stream', '--temperature', '.1', 'hello')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('temperature=0.1', result.stderr)
+        self.assertIn('0.7', result.stderr)
+        self.assertIn('clamp', result.stderr)
+        self.assertNotIn(KEY, result.stdout + result.stderr)
+        self.assertEqual(self.server.last_post['temperature'], Decimal('.1'))
+        self.assertEqual(len(self.server.requests), 2)
+
+    def test_cli_strict_sampling_matches_override_not_first_model(self):
+        self.server.flare = {'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}}}
+        self.server.extra_models = [{'id': 'second', 'flare': {'sampling_ranges': {'temperature': {'min': .1, 'max': .3}}}}]
+        result = self.tool('client.py', '--strict-sampling', '--temperature', '.1', 'hello', MODEL='second')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('clamp', result.stderr)
+        self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None),
+                                               ('/v1/chat/completions', 'Bearer ' + KEY, 'second')])
+        self.server.requests.clear()
+        result = self.tool('client.py', '--strict-sampling', '--temperature', '.8', 'hello', MODEL=MARKER)
+        self.assertEqual(result.returncode, client.CANNOT_RUN)
+        self.assertIn('cannot verify', result.stderr)
+        self.assertNotIn(MARKER, result.stderr)
+        self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None)])
+
+    def test_library_sampling_check_uses_body_override_and_reuses_listing(self):
+        self.server.flare = {'sampling_ranges': {'top_k': {'min': 1, 'max': 100}}}
+        self.server.extra_models = [{'id': 'second', 'flare': {'sampling_defaults': {'top_k': 5},
+                                                              'sampling_ranges': {'top_k': None}}}]
+        with self.assertRaisesRegex(client.ApiError, 'top_k=20.*5'):
+            client.chat([], temperature=None, model='second', top_k=20, strict_sampling=True)
+        client.chat([], temperature=None, model='second', top_k=5, strict_sampling=True)
+        self.assertEqual(self.server.requests, [('/v1/models', None, None), ('/v1/chat/completions', None, 'second')])
+        self.assertEqual(self.server.last_post['top_k'], 5)
+
+    def test_no_sampling_lookup_with_no_nonnull_clampable_controls(self):
+        with patch.dict(os.environ, MODEL='unchecked'):
+            client.chat([], temperature=None, seed=0, top_p=None, strict_sampling=True)
+        self.assertEqual(self.server.requests, [('/v1/chat/completions', None, 'unchecked')])
+
+    def test_sampling_listing_does_not_cross_credentials(self):
+        self.server.flare = {'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}}}
+        with client.using_key(KEY):
+            self.assertEqual(client.model_id(), self.server.model)
+        self.assertEqual(client.model_sampling(), {})
+        self.server.flare = {'sampling_ranges': {'temperature': {'min': .1, 'max': .3}}}
+        client.chat([], temperature=.2, strict_sampling=True)
+        self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None),
+                                                ('/v1/models', None, None),
+                                                ('/v1/chat/completions', None, self.server.model)])
 
     def test_nonfinite_json_is_rejected_before_transport(self):
         path = '/v1/chat/completions'

@@ -7,8 +7,9 @@ server API_URL names, directly, and over plain HTTP only when that is loopback.
 MODEL overrides the model id, which is otherwise the first id of /v1/models.
 
 As a command:   tools/client.py [--stream | --choices N] [--think | --effort off|low|high|xhigh] [--thinking-budget N]
-                                [--image FILE | --video FILE | --pdf FILE] "message"
-prints the reply (and, on stderr, the prompt/cached/reply token counts and the server's timings).
+                                [--image FILE | --video FILE | --pdf FILE] [--strict-sampling] "message"
+prints the reply (and, on stderr, the prompt/cached/reply token counts and the server's timings). Explicit sampling
+options warn about model-card-implied clamps; --strict-sampling also refuses clamps or unverifiable bounds before sending.
 
 Thinking is off unless asked (chat_template_kwargs {"enable_thinking": false}). Errors are one line on stderr, never
 a traceback. Exit codes used by every tool here: 0 checked and passed, 1 checked and failed, 2 could not run (server
@@ -27,9 +28,11 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import random
 import re
+import struct
 import sys
 import time
 import urllib.error
@@ -447,38 +450,191 @@ def delete_response(response_id: str, timeout: float = 30) -> dict:
 
 _MODEL = None       # the last model discovered
 _MODEL_URL = None   # the server that listed it: a discovery is never reused for another endpoint
-_MODEL_SAMPLING = {}
+_MODEL_CARDS = None  # one (endpoint, credential, first id, exact-id metadata) snapshot
+_SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty")
+_FP32 = struct.Struct("!f")
+
+
+def _model_cards(url, key, *, lookup, refresh=False):
+    global _MODEL_CARDS
+    snapshot = _MODEL_CARDS
+    if not refresh and snapshot is not None and snapshot[:2] == (url, key):
+        return snapshot[2], snapshot[3]
+    if not lookup:
+        return None, {}
+    listing = get_json("/v1/models")
+    cards = listing.get("data") if isinstance(listing, dict) else None
+    if not isinstance(cards, list) or not cards:
+        raise ApiError("/v1/models lists no model")
+    first, by_id = None, {}
+    for i, card in enumerate(cards):
+        name = card.get("id") if isinstance(card, dict) else None
+        if not isinstance(name, str) or not name.strip() or not name.isprintable():
+            continue
+        if i == 0:
+            first = name
+        flare = card.get("flare")
+        by_id[name] = ({field: flare[field] for field in ("sampling_defaults", "sampling_ranges") if field in flare}
+                       if name not in by_id and isinstance(flare, dict) else {})
+    _MODEL_CARDS = (url, key, first, by_id)
+    return first, by_id
 
 
 def model_id() -> str:
-    """MODEL, else the first id the server API_URL names lists at /v1/models. The listing is asked once per
-    endpoint, outside any timed request: call this before the first measurement."""
-    global _MODEL, _MODEL_URL, _MODEL_SAMPLING
+    """MODEL, else the first id the server API_URL names lists at /v1/models, discovered before timing."""
+    global _MODEL, _MODEL_URL
     url = endpoint()
     override = os.environ.get("MODEL")
     if override:
         return override
     if _MODEL is None or (_MODEL_URL is not None and _MODEL_URL != url):
-        listing = get_json("/v1/models")
-        try:
-            card = listing["data"][0]
-            name = card["id"]
-        except (KeyError, IndexError, TypeError):
-            raise ApiError("/v1/models lists no model") from None
-        if not isinstance(name, str) or not name.strip() or not name.isprintable():
+        name, _ = _model_cards(url, current_key(), lookup=True, refresh=_MODEL_URL == url)
+        if name is None:
             raise ApiError("/v1/models lists no usable model")
-        flare = card.get("flare")
-        sampling = ({key: flare[key] for key in ("sampling_defaults", "sampling_ranges") if key in flare}
-                    if isinstance(flare, dict) else {})
-        _MODEL, _MODEL_URL, _MODEL_SAMPLING = name, url, sampling
+        _MODEL, _MODEL_URL = name, url
     return _MODEL
 
 
-def model_sampling() -> dict:
-    """Sampling metadata from model_id()'s discovery for this endpoint, without another request."""
-    if not _MODEL_SAMPLING or os.environ.get("MODEL") or _MODEL_URL != endpoint():
+def model_sampling(model: str | None = None, *, lookup=False) -> dict:
+    """Return this exact model's advertised sampling metadata; never resolve aliases or guess from the first card.
+
+    By default only reuse the listing for this endpoint and credential. Pass lookup=True to request a missing listing
+    when checking a named model (including MODEL overrides). Unavailable or ambiguous metadata is an empty dict.
+    """
+    url = endpoint()
+    if model is None:
+        model = os.environ.get("MODEL") or (_MODEL if _MODEL_URL == url else None)
+    if not isinstance(model, str) or not model:
         return {}
-    return _MODEL_SAMPLING.copy()
+    try:
+        _, cards = _model_cards(url, current_key(), lookup=lookup)
+    except ApiError:
+        return {}
+    return cards.get(model, {}).copy()
+
+
+def _sampling_number(field, value):
+    if field == "seed":
+        return value if type(value) is int and 0 <= value < 2**64 else None
+    if field == "top_k":
+        return value if type(value) is int and -2**63 <= value < 2**64 else None
+    if type(value) not in (int, float, Decimal):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if math.isfinite(number):
+        return number if type(value) is Decimal else value
+    return None
+
+
+def _fp32(number):
+    try:
+        return _FP32.unpack(_FP32.pack(number))[0]
+    except OverflowError:
+        return math.copysign(math.inf, number)
+
+
+def _sampling_bound(field, value):
+    number = _sampling_number(field, value)
+    if number is None or field == "seed":
+        return number
+    if field == "top_k":
+        return number if -1 <= number < 2**31 else None
+    return number if math.isfinite(_fp32(number)) else None
+
+
+def sampling_summary(request: dict, *, metadata: dict | None = None) -> dict:
+    """Describe request sampling vs. what the model card implies, not what a generation actually used.
+
+    Pass the exact model's model_sampling() metadata (or None if unavailable). The result is JSON-safe and contains
+    only known sampling fields. Each has requested, implied, status, default and bounds (inclusive [min, max] or
+    None). None for requested represents omission, null or an invalid value (status='invalid'). No I/O.
+    """
+    metadata = metadata if isinstance(metadata, dict) else {}
+    defaults, ranges = metadata.get("sampling_defaults"), metadata.get("sampling_ranges")
+    defaults = defaults if isinstance(defaults, dict) else {}
+    ranges = ranges if isinstance(ranges, dict) else {}
+    rows = {}
+    for field in (*_SAMPLING_FIELDS, "seed"):
+        value = request.get(field)
+        requested = _sampling_number(field, value)
+        default = _sampling_bound(field, defaults.get(field))
+        bounds, implied, status = None, None, "unknown"
+        if field in ranges and field != "seed":
+            bound = ranges[field]
+            if bound is None and default is not None:  # Helios explicitly reports range-free fields as null.
+                bounds = [default, default]
+            elif isinstance(bound, dict):
+                lo, hi = (_sampling_bound(field, bound.get(side)) for side in ("min", "max"))
+                if lo is not None and hi is not None and lo <= hi and (default is None or lo <= default <= hi):
+                    bounds = [lo, hi]
+        if value is None:
+            if default is not None:
+                implied, status = default, "default"
+        elif requested is None:
+            status = "invalid"
+        elif field == "seed":
+            implied, status = requested, "request-controlled"
+        elif bounds is not None:
+            lo, hi = bounds
+            # The server reports a clamp only when the requested and clamped values differ at core precision.
+            compare = requested if field == "top_k" else _fp32(requested)
+            lo_cmp, hi_cmp = (lo, hi) if field == "top_k" else (_fp32(lo), _fp32(hi))
+            if compare < lo_cmp:
+                implied, status = lo, "clamped"
+            elif compare > hi_cmp:
+                implied, status = hi, "clamped"
+            else:
+                implied, status = min(max(requested, lo), hi), "unchanged"
+        rows[field] = {"requested": requested, "implied": implied, "status": status, "default": default, "bounds": bounds}
+    return rows
+
+
+def check_sampling(request: dict, *, strict=False, metadata: dict | None = None) -> None:
+    """Warn about advertised clamps, or refuse clamps/unknowns if strict. Inspect only non-null wire values.
+
+    Without supplied metadata, look up the exact model named in the body when any clampable value is set.
+    """
+    explicit = [field for field in _SAMPLING_FIELDS if request.get(field) is not None]
+    if not explicit:
+        return
+    if metadata is None:
+        model = request.get("model")
+        metadata = model_sampling(model, lookup=True) if isinstance(model, str) else {}
+    rows = sampling_summary(request, metadata=metadata)
+    clamps, unknown, invalid = [], [], []
+    for field in explicit:
+        row = rows[field]
+        if row["status"] == "clamped":
+            clamps.append(f"{field}={row['requested']} would clamp to {row['implied']}")
+        elif row["status"] == "unknown":
+            unknown.append(field)
+        elif row["status"] == "invalid":
+            invalid.append(field)
+    if strict:
+        if unknown:
+            clamps.append("cannot verify advertised sampling bounds for " + ", ".join(unknown))
+        if invalid:
+            clamps.append("invalid sampling value for " + ", ".join(invalid))
+        if clamps:
+            raise ApiError("strict sampling: " + "; ".join(clamps))
+    elif clamps:
+        print(_one_line("sampling warning (/v1/models): " + "; ".join(clamps), None), file=sys.stderr)
+
+
+def add_sampling_arguments(parser) -> None:
+    """Add optional sampler overrides and preflight refusal to a chat CLI."""
+    for field in _SAMPLING_FIELDS:
+        parser.add_argument("--" + field.replace("_", "-"), type=int if field == "top_k" else float)
+    parser.add_argument("--strict-sampling", action="store_true",
+                        help="refuse before generation if a sent sampler value would clamp or its bounds are unknown")
+
+
+def sampling_arguments(args) -> dict:
+    """Return only the sampler settings supplied by the caller, not CLI defaults."""
+    return {field: value for field in _SAMPLING_FIELDS if (value := getattr(args, field)) is not None}
 
 
 def count_tokens(text: str):
@@ -634,7 +790,8 @@ def chat_body(messages, max_tokens=256, thinking=False, temperature=0.0, stream=
     cap = extra.get("thinking_token_budget")
     if cap is not None and (type(cap) is not int or not 1 <= cap <= MAX_WIRE_BUDGET):
         raise ApiError("thinking_token_budget must be a whole number from 1 to 4294967295")
-    body = {"model": model_id(), "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
+    model = extra["model"] if "model" in extra else model_id()
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": bool(thinking)}}
     if stream:
         body["stream"] = True
@@ -643,9 +800,12 @@ def chat_body(messages, max_tokens=256, thinking=False, temperature=0.0, stream=
     return body
 
 
-def chat(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False, timeout=3600, **extra) -> Reply:
-    """POST /v1/chat/completions. For Helios, max_tokens is the total and thinking_token_budget caps reasoning."""
+def chat(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False, timeout=3600, *,
+         warn_sampling=False, strict_sampling=False, **extra) -> Reply:
+    """POST /v1/chat/completions. Optional sampling preflight checks the final body, before timing the generation."""
     body = chat_body(messages, max_tokens, thinking, temperature, stream, **extra)
+    if warn_sampling or strict_sampling:
+        check_sampling(body, strict=strict_sampling)
     t0 = time.monotonic()
     if not stream:
         r = _parse_whole(post_json("/v1/chat/completions", body, timeout))
@@ -965,7 +1125,7 @@ def _cli() -> int:
                    help="cap the reasoning at this many tokens (sent as thinking_token_budget); separate from, and "
                         "below, --max-tokens, which counts reasoning and answer together")
     p.add_argument("--max-tokens", type=int, default=512, help="total generation limit, including all reasoning and controls")
-    p.add_argument("--temperature", type=float, default=0.0)
+    add_sampling_arguments(p)
     media_input.add_arguments(p)
     a = p.parse_args()
     media_input.validate_arguments(p, a)
@@ -987,8 +1147,11 @@ def _cli() -> int:
     reasoning.pop("thinking")
     content = media_input.local_content(a, a.message)
     messages = [{"role": "user", "content": content}]
+    sampling = sampling_arguments(a)
     if a.choices > 1:
-        body = chat_body(messages, a.max_tokens, thinking, a.temperature, n=a.choices, **reasoning)
+        body = chat_body(messages, a.max_tokens, thinking, n=a.choices, **sampling, **reasoning)
+        if sampling or a.strict_sampling:
+            check_sampling(body, strict=a.strict_sampling)
         start = time.monotonic()
         raw = post_json("/v1/chat/completions", body)
         elapsed = time.monotonic() - start
@@ -1001,7 +1164,8 @@ def _cli() -> int:
                         f"{aggregate.completion_tokens} total reply tokens, {elapsed:.2f} s"
                         + _usage_split(aggregate)), file=sys.stderr)
         return PASS
-    r = chat(messages, a.max_tokens, thinking, a.temperature, a.stream, **reasoning)
+    r = chat(messages, a.max_tokens, thinking, stream=a.stream, warn_sampling=bool(sampling),
+             strict_sampling=a.strict_sampling, **sampling, **reasoning)
     _print_message(r)
     rate = r.timings.get('predicted_per_second', r.tensorfold.get('tokens_per_second'))
     stats = (f"[{model_id()}] prompt {r.prompt_tokens} tok, cached {r.cached_tokens}, reply "

@@ -146,6 +146,7 @@ def main() -> int:
     failures += keyed_server()
     failures += model_discovery()
     failures += single_sampling()
+    failures += sampling_summary()
     failures += single_prefill_median()
     failures += native_decode_interval()
     return 1 if failures else 0
@@ -349,10 +350,10 @@ def single_sampling() -> int:
     env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "API_URL", "PORT", "DECODE_ONLY")}
     env["API_URL"] = f"http://127.0.0.1:{server.server_address[1]}"
 
-    def cli(*args, decode_only=False):
+    def cli(*args, decode_only=False, model=None):
         start = len(server.requests)
         r = subprocess.run([sys.executable, "-B", path, *args], capture_output=True, text=True, timeout=60,
-                           env={**env, **({"DECODE_ONLY": "1"} if decode_only else {})})
+                           env={**env, **({"DECODE_ONLY": "1"} if decode_only else {}), **({"MODEL": model} if model else {})})
         requests = server.requests[start:]
         posts = [json.loads(body) for method, _, _, body in requests if method == "POST"]
         one_listing = ([(m, route, bearer) for m, route, bearer, _ in requests]
@@ -366,6 +367,9 @@ def single_sampling() -> int:
         ok = (r.returncode == 0 and listed and len(posts) == 10 and r.stdout.startswith("== clamped\n")
               and "sampling advertised defaults: temperature=1.0" in lines
               and "sampling advertised ranges: temperature=[0.7, 1.0]" in lines
+              and any("code" in line and "temperature=0.7 (clamped)" in line for line in lines)
+              and any("chat" in line and "temperature=1.0 (default)" in line for line in lines)
+              and any("top_p=unknown" in line for line in lines)
               and "greedy" not in r.stdout.lower() and "fixture-" not in r.stdout and "\x1b" not in r.stdout
               and "TTFT" in r.stdout and "content or reasoning" in r.stdout and "inter-token" in r.stdout
               and all(b.get("temperature") == 0 for b in posts[:5])
@@ -393,6 +397,20 @@ def single_sampling() -> int:
                       for b in posts))
         failures += report(ok, "bench.py sends matched settings and distinct, reproducible prefill prefixes")
 
+        r, _, _, requests = cli("--strict-sampling", decode_only=True)
+        failures += report(r.returncode != 0 and "temperature=0" in r.stderr and "clamp" in r.stderr
+                           and [m for m, *_ in requests] == ["GET"],
+                           "bench.py strict sampling refuses a known clamp before prefill and decode")
+        r, _, _, requests = cli("--strict-sampling", "--seed", "0", decode_only=True)
+        failures += report(r.returncode != 0 and "cannot verify" in r.stderr and "top_p, top_k" in r.stderr
+                           and [m for m, *_ in requests] == ["GET"],
+                           "bench.py strict sampling refuses malformed bounds instead of guessing")
+
+        r, posts, _, requests = cli("override", decode_only=True, model="not-listed")
+        failures += report(r.returncode == 0 and len(posts) == 10 and all(m == "POST" for m, *_ in requests)
+                           and "temperature=unknown" in r.stdout and "(clamped)" not in r.stdout,
+                           "bench.py does not infer override metadata or fetch it unless checking is requested")
+
         r, _, _, requests = cli("--seed", "-1", decode_only=True)
         failures += report(r.returncode == 2 and "nonnegative" in r.stderr and not requests,
                            "bench.py refuses a negative seed before discovery")
@@ -400,6 +418,24 @@ def single_sampling() -> int:
         server.shutdown()
         server.server_close()
     return failures
+
+
+def sampling_summary() -> int:
+    import client
+
+    metadata = {'sampling_defaults': {'temperature': 1.0, 'top_k': 12, 'top_p': .95},
+                'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}, 'top_k': None,
+                                    'top_p': {'min': .99, 'max': .9}}}
+    rows = client.sampling_summary({'temperature': .69999999, 'top_k': 32, 'top_p': .95, 'seed': 0,
+                                   'min_p': 'fixture-secret', 'messages': 'fixture-secret'}, metadata=metadata)
+    selected = {key: (row['requested'], row['implied'], row['status']) for key, row in rows.items()}
+    expected = {'temperature': (.69999999, .7, 'unchanged'), 'top_p': (.95, None, 'unknown'),
+                'top_k': (32, 12, 'clamped'),
+                'min_p': (None, None, 'invalid'), 'repetition_penalty': (None, None, 'unknown'),
+                'presence_penalty': (None, None, 'unknown'), 'frequency_penalty': (None, None, 'unknown'),
+                'seed': (0, 0, 'request-controlled')}
+    return report(selected == expected and 'fixture-secret' not in repr(rows),
+                  'shared sampling summary handles FP32 boundaries, fixed fields and malformed metadata safely')
 
 
 def single_prefill_median() -> int:

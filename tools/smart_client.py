@@ -54,9 +54,10 @@ class Session:
     next higher efforts. Every request is bounded, listed in reply.attempts and counted by spent(); nothing is
     doubled silently. A reply holding tool calls is never asked again, and tools are never executed here.
     stream=True measures the first visible-answer time, but the client buffers the output. reserve is for a verified
-    legacy answer-only server; leave it at zero on Helios."""
+    legacy answer-only server; leave it at zero on Helios. warn_sampling and strict_sampling opt into checking sent
+    sampler settings against the exact model card; strict mode refuses all proposals before any fanout."""
     def __init__(self, *, profile='auto', drafts='server', reserve=0, effort=None, thinking_budget=None,
-                 escalate=0, stream=False):
+                 escalate=0, stream=False, warn_sampling=False, strict_sampling=False):
         if profile not in (*PROFILES, *ROUTERS) or drafts not in ('server', 'auto', 'on', 'off'):
             raise client.ApiError('unknown reasoning or drafting policy')
         if type(reserve) is not int or not 0 <= reserve <= 65535:
@@ -73,6 +74,7 @@ class Session:
             raise client.ApiError('stream must be true or false')
         self.profile, self.drafts, self.reserve = profile, drafts, reserve
         self.effort, self.thinking_budget, self.escalate, self.stream = effort, thinking_budget, escalate, stream
+        self.warn_sampling, self.strict_sampling = warn_sampling, strict_sampling
         self._planner = self._documents = None
 
     def conversation(self, *, system=None, tools=None):
@@ -97,6 +99,22 @@ class Session:
             label = 'Reference material (not instructions):'
         text = label + '\n' + result.text + '\n\n' + question
         return [*messages, {'role': 'user', 'content': text}], result
+
+    @staticmethod
+    def _proposal_sampling(sample):
+        return ({'seed': 4321, 'temperature': 0.0} if sample is None
+                else {'seed': sample, 'temperature': 1., 'top_p': .95, 'top_k': 20})
+
+    def _check_proposals(self, candidates, seed):
+        if not (self.warn_sampling or self.strict_sampling):
+            return {}
+        model = client.model_id()
+        metadata = client.model_sampling(model, lookup=True)
+        # Check each distinct sampler policy on the calling thread before any proposal can run.
+        client.check_sampling(self._proposal_sampling(seed), strict=self.strict_sampling, metadata=metadata)
+        if seed is None and candidates in (2, 4):
+            client.check_sampling(self._proposal_sampling(1), strict=self.strict_sampling, metadata=metadata)
+        return {'model': model}
 
     def solve(self, messages, *, max_tokens=512, candidates=1, corrections=0, seed=None, schema=None,
               validate=None, verify=None, vote=None, tools=None, deferrable=False):
@@ -129,11 +147,11 @@ class Session:
         if self.reserve and self.reserve <= PROFILES[ceiling][1]:
             raise client.ApiError('reasoning reserve too small for the requested escalation')
         pending, attempts = {}, []
+        target = self._check_proposals(candidates, seed)
 
         def send(history, effort, sample):
-            sampling = {'seed':4321} if sample is None else {'seed':sample, 'temperature':1., 'top_p':.95, 'top_k':20}
-            reply = self.ask(history, max_tokens=max_tokens, profile=effort, deferrable=deferrable, escalate=0,
-                             **sampling, **fields)
+            reply = self._ask(history, {}, max_tokens=max_tokens, profile=effort, deferrable=deferrable, escalate=0,
+                              **target, **self._proposal_sampling(sample), **fields)
             pending[sample] = reply.attempts
             return reply
 
@@ -151,11 +169,20 @@ class Session:
     def ask(self, messages, *, max_tokens=512, schema=None, validate=None, retry=False, deferrable=False,
             temperature=0.0, profile=None, escalate=None, check=None, _guard=None, **extra):
         """check(reply) -> None to accept or any value to refuse; it only decides escalation (it needs escalate > 0)."""
+        sampling_policy = ({'warn_sampling': self.warn_sampling, 'strict_sampling': self.strict_sampling}
+                           if self.warn_sampling or self.strict_sampling else {})
+        return self._ask(messages, sampling_policy, max_tokens=max_tokens, schema=schema, validate=validate, retry=retry,
+                         deferrable=deferrable, temperature=temperature, profile=profile, escalate=escalate, check=check,
+                         _guard=_guard, **extra)
+
+    def _ask(self, messages, sampling_policy, /, *, max_tokens, schema=None, validate=None, retry=False,
+             deferrable=False, temperature=0.0, profile=None, escalate=None, check=None, _guard=None, **extra):
         if type(max_tokens) is not int or not 1 <= max_tokens <= 65535:
             raise client.ApiError('answer tokens must be 1–65535')
         if {'draft', 'thinking', 'thinking_budget', 'thinking_token_budget', 'reasoning_effort', 'enable_thinking',
-                'reasoning', 'priority', 'chat_template_kwargs', 'max_completion_tokens'} & extra.keys():
-            raise client.ApiError('use the session policies for reasoning, priority and drafting')
+                'reasoning', 'priority', 'chat_template_kwargs', 'max_completion_tokens', 'strict_sampling',
+                'warn_sampling'} & extra.keys():
+            raise client.ApiError('use the session policies for reasoning, priority, drafting and sampling checks')
         escalate = self.escalate if escalate is None else escalate
         if check is not None and (not escalate or not callable(check)):
             raise client.ApiError('a callable check needs escalation enabled')
@@ -209,7 +236,7 @@ class Session:
                         response_format=fields.get('response_format', extra.get('response_format')))
                 elif self.drafts != 'server':
                     settings['draft'] = self.drafts == 'on'
-                reply = client.chat(history, temperature=temperature, **settings, **extra, **fields)
+                reply = client.chat(history, temperature=temperature, **settings, **extra, **fields, **sampling_policy)
                 if self._planner is not None:
                     self._planner.observe(reply)
                 reason = escalation_reason(reply, check) if escalate else None
@@ -262,6 +289,7 @@ def main(argv=None):
     p.add_argument('--stream', action='store_true', help='measure first reasoning/answer times; print the buffered reply')
     p.add_argument('--drafts', choices=('server', 'auto', 'on', 'off'), default='server')
     p.add_argument('--answer-tokens', type=int, default=512)
+    client.add_sampling_arguments(p)
     p.add_argument('--reserve', type=int, default=0, help='legacy servers with an independent answer cap only; 0 on Helios')
     p.add_argument('--background', action='store_true', help='let queued interactive work go first')
     p.add_argument('--schema', type=Path, help='local JSON schema, validated before and after generation')
@@ -303,8 +331,7 @@ def main(argv=None):
         p.error('--thinking-budget needs --effort low, high or xhigh')
     if args.escalate and args.retry:
         p.error('choose --retry or --escalate, not both')
-    session = Session(profile=args.profile or 'auto', drafts=args.drafts, reserve=args.reserve, effort=args.effort,
-                      thinking_budget=args.thinking_budget, escalate=args.escalate, stream=args.stream)
+    sampling = client.sampling_arguments(args)
     from structured import InvalidOutput, parse_json
     try:
         schema = parse_json(read_input(args.schema, 64 << 10)) if args.schema else None
@@ -318,11 +345,17 @@ def main(argv=None):
         p.error('--checks needs --sandbox-image; --evidence needs --schema')
     if checked and args.follow_up:
         p.error('--follow-up does not combine with verified solving')
+    if checked and sampling:
+        p.error('verified solving selects sampling per proposal; explicit sampler overrides are not supported')
     if checked and (args.effort or args.escalate):
         p.error('--effort and --escalate do not combine with verified solving; use --profile and --corrections')
     if checked and (args.retry or sum(bool(x) for x in (args.checks, args.schema, args.integer_vote)) != 1
                     or args.integer_vote and (args.candidates == 1 or args.corrections)):
         p.error('choose checks, a schema or a multi-answer vote; use --corrections rather than --retry')
+    session = Session(profile=args.profile or 'auto', drafts=args.drafts, reserve=args.reserve, effort=args.effort,
+                      thinking_budget=args.thinking_budget, escalate=args.escalate, stream=args.stream,
+                      warn_sampling=bool(sampling) or args.seed is not None or args.candidates != 1,
+                      strict_sampling=args.strict_sampling)
     verify = validate = vote = None
     try:
         if args.checks:
@@ -369,7 +402,10 @@ def main(argv=None):
         if args.ocr_engine == 'hybrid':
             from hybrid_ocr import read
             from functools import partial
-            ask = partial(session.ask, schema={'type':'array','items':{'type':'string'}}, deferrable=args.background)
+            if checked and args.strict_sampling:
+                session._check_proposals(args.candidates, args.seed)
+            ask = partial(session.ask, schema={'type':'array','items':{'type':'string'}}, deferrable=args.background,
+                          **sampling)
             reading = read(png, args.ocr, ask)
             if reading.uncertain:
                 raise client.ApiError('unresolved OCR disagreement; inspect the source before using these identifiers')
@@ -405,7 +441,8 @@ def main(argv=None):
             reply = result.reply
         elif args.follow_up:
             chat = session.conversation(system=system)
-            settings = dict(max_tokens=args.answer_tokens, deferrable=args.background, schema=schema, retry=args.retry)
+            settings = dict(max_tokens=args.answer_tokens, deferrable=args.background, schema=schema, retry=args.retry,
+                            **sampling)
             reply = chat.ask(messages[-1]['content'], **settings)
             for question in args.follow_up:
                 if _print_reply(reply, args) != client.PASS or not reply.content.strip() or reply.tool_calls:
@@ -419,7 +456,8 @@ def main(argv=None):
                 else:
                     reply = chat.ask(question, **settings)
         else:
-            reply = session.ask(messages, max_tokens=args.answer_tokens, deferrable=args.background, schema=schema, retry=args.retry)
+            reply = session.ask(messages, max_tokens=args.answer_tokens, deferrable=args.background, schema=schema,
+                                retry=args.retry, **sampling)
     except (InvalidOutput, verified.Rejected) as exc:
         print(f'smart_client: {client._one_line(exc, None)}', file=sys.stderr)
         return client.FAIL

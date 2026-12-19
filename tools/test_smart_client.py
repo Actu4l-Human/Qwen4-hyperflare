@@ -18,6 +18,50 @@ import smart_client
 
 
 class RequestPolicyTest(unittest.TestCase):
+    def test_cli_warns_for_explicit_temperature_and_strict_refuses_it(self):
+        card = {'data': [{'id': 'sampling-test', 'flare': {'sampling_ranges': {
+            'temperature': {'min': .7, 'max': 1}}}}]}
+        response = {'choices': [{'message': {'content': 'okay'}, 'finish_reason': 'stop'}]}
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.dict(os.environ, MODEL='sampling-test'), patch.object(client, 'API_URL', 'http://localhost:22001'),
+              patch.object(client, 'get_json', return_value=card) as listing,
+              patch.object(client, 'post_json', return_value=response) as send,
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            self.assertEqual(smart_client.main(['--temperature', '0.2', 'question']), client.PASS)
+            self.assertIn('temperature=0.2', err.getvalue())
+            self.assertIn('0.7', err.getvalue())
+            self.assertEqual(send.call_args.args[1]['temperature'], .2)
+            with self.assertRaisesRegex(client.ApiError, 'temperature=0.2.*0.7'):
+                smart_client.main(['--strict-sampling', '--temperature', '0.2', 'question'])
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(listing.call_count, 1)
+
+    def test_verified_strict_preflights_all_proposals_before_fanout(self):
+        import verified
+        card = {'data': [{'id': 'sampling-fanout', 'flare': {'sampling_defaults': {'top_k': 5}, 'sampling_ranges': {
+            'temperature': {'min': 0, 'max': 1}, 'top_p': {'min': .9, 'max': 1}, 'top_k': None}}}]}
+        with (patch.dict(os.environ, MODEL='sampling-fanout'), patch.object(client, 'API_URL', 'http://localhost:22002'),
+              patch.object(client, 'get_json', return_value=card) as listing,
+              patch.object(client, 'post_json', side_effect=AssertionError('generation started'))):
+            with self.assertRaisesRegex(client.ApiError, 'top_k=20.*5'):
+                smart_client.Session(strict_sampling=True).solve([], candidates=2, vote=verified.integer_vote)
+            self.assertEqual(listing.call_count, 1)
+
+    def test_verified_warning_checks_each_sampling_policy_once(self):
+        import verified
+        card = {'data': [{'id': 'sampling-warnings', 'flare': {'sampling_ranges': {
+            'temperature': {'min': .7, 'max': 1}, 'top_k': {'min': 1, 'max': 5}}}}]}
+        response = {'choices': [{'message': {'content': 'ANSWER: 4'}, 'finish_reason': 'stop'}]}
+        err = io.StringIO()
+        with (patch.dict(os.environ, MODEL='sampling-warnings'), patch.object(client, 'API_URL', 'http://localhost:22003'),
+              patch.object(client, 'get_json', return_value=card) as listing,
+              patch.object(client, 'post_json', return_value=response) as send, contextlib.redirect_stderr(err)):
+            smart_client.Session(warn_sampling=True).solve([], candidates=4, vote=verified.integer_vote)
+        self.assertEqual(err.getvalue().count('top_k=20 would clamp to 5'), 1)
+        self.assertEqual(err.getvalue().count('temperature=0.0 would clamp to 0.7'), 1)
+        self.assertEqual(listing.call_count, 1)
+        self.assertEqual(sorted(call.args[1]['temperature'] for call in send.call_args_list), [0, 1, 1, 1])
+
     def test_auto_leaves_normal_chat_immediate_but_reserves_reasoning_for_media(self):
         chat = smart_client.Session()
         reply = client.Reply()
