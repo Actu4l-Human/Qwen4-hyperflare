@@ -1,0 +1,64 @@
+--- a/hyperflare_recipes/recipes/qwen38/decoder.py
++++ b/hyperflare_recipes/recipes/qwen38/decoder.py
+@@ -19,7 +19,7 @@
+ from .checkpoint_schema import TEXT_PREFIX
+ from ignition.preparation.scratch import ScratchArena
+ 
+-from .geometry import QWEN38_GEOMETRY, QwenGeometry
++from .geometry import QWEN4_35B_GEOMETRY, QWEN38_GEOMETRY, QwenGeometry
+ from .hyperconnection import packed_down_projection, hyperconnection_extents
+ from .model import create_model_tree
+ from .moe import QwenMoeWeights
+@@ -2507,12 +2507,42 @@
+             (not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers)
+         )
+ 
+-    def __call__(self, runtime):
++    def __call__(self, runtime, *, deliver_ple=None, after_layer=None):
++        """Run the prepared forward; callbacks are only for standalone eager text execution."""
++        if deliver_ple is not None or after_layer is not None:
++            if (
++                self.geometry is not QWEN4_35B_GEOMETRY
++                or self.world_size != 1
++                or not getattr(self, "_functional_requested", False)
++                or self.workspaces.overlap
++                or self.reductions
++                or self.row_shard_dma
++                or self.pipelined_prefill
++                or self.verification
++                or not self.sample
++                or self.last_layer_cache_only
++                or self._tiered_moe is not None
++                or self.grammar_delivery is not None
++                or self.tether_ple_inactive is not None
++                or self.record_layout is not None
++                or self.scoring is not None
++                or self.context_capture is not None
++                or self.embedding_injection is not None
++                or self.state.pool.layout.speculative_tokens
++                or (self.state.mode == "prefill" and self.state.rows != 1)
++                or (after_layer is not None and self.state.mode != "prefill")
++                or deliver_ple is None
++                or torch.compiler.is_compiling()
++                or torch.cuda.is_current_stream_capturing()
++            ):
++                raise ValueError("eager callbacks require the single-device plain Qwen4 text decoder")
+         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+         hidden_size = self.geometry.hidden_size
+         residual_width = self.geometry.residual_width
+         self.ple.publish_lookahead(runtime.ple)
+         self.ple.embedding_lookup.publish(runtime.ple)
++        if deliver_ple is not None:
++            deliver_ple(self.ple.embedding_lookup)
+         if self.tether_ple_inactive is not None:
+             self.tether_ple_inactive.publish(self.tokens)
+         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
+@@ -2717,6 +2747,8 @@
+                     self.layer_outputs[index].copy_(residual)
+                 if not self.capture_mixed_input and index in self.context_layers:
+                     self._capture_context_layer(capture, index, residual)
++                if after_layer is not None:
++                    after_layer(index + 1)
+             if pending_pred[0] is not None:
+                 self._tiered_moe.join_pending_predict(pending_pred[0], residual)
+                 pending_pred[0] = None
