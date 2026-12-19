@@ -1,0 +1,1028 @@
+--- a/hyperflare_recipes/components/gdn_recovery.py
++++ b/hyperflare_recipes/components/gdn_recovery.py
+@@ -48,6 +48,9 @@
+ _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
+ _COMMIT_ROWS = 32
+ _COMMIT_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
++# Keep up to eight accepted records; reserve eight more positions for the next verification.
++_REPLAY_LIMIT = 8
++_REPLAY_WIDTH = 16
+ 
+ 
+ @triton.autotune(configs=[_CONFIG], key=[])
+@@ -90,12 +93,13 @@
+ @triton.jit
+ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, Keys, Decay, Beta,
+                               mixed_stride, a_stride, b_stride, slot_stride,
+-                              Projected, Weight, ConvState, ConvSlots, Fresh, Accepted, NumTokens,
++                              Projected, Weight, ConvState, ConvSlots, Fresh, Accepted, NumTokens, Cursor,
+                               KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
+                               WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
+                               INPUT_STRIDE: tl.constexpr, STATE_STRIDE: tl.constexpr,
+                               STATE_CHANNEL_STRIDE: tl.constexpr, STATE_POSITION_STRIDE: tl.constexpr,
+-                              STATE_COLUMNS: tl.constexpr, MAX_SEQS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_T: tl.constexpr):
++                              STATE_COLUMNS: tl.constexpr, MAX_SEQS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_T: tl.constexpr,
++                              REPLAY_LIMIT: tl.constexpr = 0):
+     _speculative_decode_short_conv_kernel(
+         Projected, Weight, Starts, ConvSlots, Fresh, Accepted, NumSeqs, NumTokens, ConvState, Mixed,
+         CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, STATE_CAPACITY=STATE_COLUMNS,
+@@ -110,10 +114,15 @@
+         slot = tl.load(Slots + request * slot_stride)
+         start = tl.load(Starts + request)
+         length = tl.load(Starts + request + 1) - start
+-        if slot != 0:
++        if (slot != 0) & ((REPLAY_LIMIT == 0) | (length > 0)):
+             positions = tl.arange(0, BLOCK_T)
+             live = positions < length
+             tokens = (start + positions).to(tl.int64)
++            record_owner, record_positions = request, positions
++            if REPLAY_LIMIT:
++                cursor = tl.load(Cursor + slot - 1)
++                record_owner = (slot - 1).to(tl.int32)
++                record_positions = ((cursor >> 8) + (cursor & 255) + positions) & (RECORD_WIDTH - 1)
+             if head < 2 * KEY_HEADS:
+                 channel = tl.arange(0, 128)
+                 value = tl.load(Mixed + tokens[:, None] * mixed_stride + head * 128 + channel[None, :],
+@@ -123,8 +132,8 @@
+                     tl.store(Queries + ((request * KEY_HEADS + head) * WINDOW + positions[:, None]) * 128
+                              + channel[None, :], normalized * SCALE, live[:, None])
+                 else:
+-                    tl.store(Keys + ((request * KEY_HEADS + head - KEY_HEADS) * RECORD_WIDTH
+-                             + positions[:, None]) * 128 + channel[None, :], normalized, live[:, None])
++                    tl.store(Keys + ((record_owner * KEY_HEADS + head - KEY_HEADS) * RECORD_WIDTH
++                             + record_positions[:, None]) * 128 + channel[None, :], normalized, live[:, None])
+             else:
+                 value_head = head - 2 * KEY_HEADS
+                 a_scale = tl.exp(tl.load(ALog + value_head).to(tl.float32))
+@@ -134,17 +143,85 @@
+                 decay = tl.exp(-a_scale * softplus)
+                 gate = tl.load(B + tokens * b_stride + value_head, live, other=0).to(tl.float32)
+                 beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
+-                tl.store(Decay + (request * VALUE_HEADS + value_head) * RECORD_WIDTH + positions, decay, live)
++                tl.store(Decay + (record_owner * VALUE_HEADS + value_head) * RECORD_WIDTH + record_positions, decay, live)
+                 tl.store(Beta + (request * VALUE_HEADS + value_head) * WINDOW + positions, beta, live)
+ 
+ 
++@triton.jit
++def _replay_prefix(state, Delta, Keys, Decay, k_base, d_base, origin, buffered, rows, keys,
++                   RING: tl.constexpr):
++    for offset in range(buffered):
++        position = (origin + offset) & (RING - 1)
++        k = tl.load(Keys + (k_base + position) * 128 + keys, eviction_policy="evict_last")
++        delta = tl.load(Delta + (d_base + position) * 128 + rows, eviction_policy="evict_last")
++        decay = tl.load(Decay + d_base + position, eviction_policy="evict_last")
++        state = state * decay
++        state = tl.fma(delta[:, None], k[None, :], state)
++    return state
++
++
++@triton.jit
++def _advance_replay_cursor(Cursor, Slots, Starts, Counts, NumSeqs, LIMIT: tl.constexpr, RING: tl.constexpr,
++                           SLOT_STRIDE: tl.constexpr = 1):
++    request = tl.program_id(0)
++    if request < tl.load(NumSeqs):
++        slot = tl.load(Slots + request * SLOT_STRIDE)
++        length = tl.load(Starts + request + 1) - tl.load(Starts + request)
++        if (slot > 0) & (length > 0):
++            cursor = tl.load(Cursor + slot - 1)
++            origin, buffered = cursor >> 8, cursor & 255
++            if buffered + length > LIMIT:
++                origin = (origin + buffered) & (RING - 1)
++                buffered = 0
++            accepted = tl.minimum(tl.maximum(tl.load(Counts + request), 0), length)
++            tl.store(Cursor + slot - 1, (origin << 8) | (buffered + accepted))
++
++
++@triton.jit
++def _clear_replay_cursor(Cursor, Slots, NumSeqs, Errors=None):
++    request = tl.program_id(0)
++    if request < tl.load(NumSeqs):
++        slot = tl.load(Slots + request)
++        live = slot > 0
++        if Errors is not None:
++            live &= tl.load(Errors + request) == 0
++        if live:
++            tl.store(Cursor + slot - 1, 0)
++
++
++@triton.jit
++def _materialize_replay(State, LayerOffsets, Cursor, Delta, Keys, Decay, Slots, NumSeqs,
++                        STATE_STRIDE: tl.constexpr, SLOT_STRIDE: tl.constexpr, SLOT_CAPACITY: tl.constexpr,
++                        KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, RING: tl.constexpr,
++                        ROWS: tl.constexpr):
++    tile, layer_head, request = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    if request < tl.load(NumSeqs):
++        slot = tl.load(Slots + request * SLOT_STRIDE).to(tl.int64)
++        if slot > 0:
++            cursor = tl.load(Cursor + slot - 1)
++            buffered = cursor & 255
++            if buffered > 0:
++                layer, head = layer_head // VALUE_HEADS, layer_head % VALUE_HEADS
++                key_head = head // (VALUE_HEADS // KEY_HEADS)
++                owner = layer * SLOT_CAPACITY + slot - 1
++                rows, keys = tile * ROWS + tl.arange(0, ROWS), tl.arange(0, 128)
++                ptrs = (State + tl.load(LayerOffsets + layer) + slot * STATE_STRIDE + head * 128 * 128
++                        + rows[:, None] * 128 + keys[None, :])
++                state = tl.load(ptrs, eviction_policy="evict_first")
++                state = _replay_prefix(state, Delta, Keys, Decay, (owner * KEY_HEADS + key_head) * RING,
++                    (owner * VALUE_HEADS + head) * RING, cursor >> 8, buffered, rows, keys, RING)
++                tl.store(ptrs, state)
++
++
+ @triton.autotune(configs=[_CONFIG], key=[])
+ @triton.jit
+ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, Delta, Keys, Decay, Queries, Beta,
+             mixed_stride, a_stride, b_stride, state_stride, slot_stride,
+-            KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, SCALE: tl.constexpr,
+-            WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr,
+-            IN_PLACE: tl.constexpr, PRECOMPUTED: tl.constexpr, EVICT_STATE: tl.constexpr = False):
++            Cursor=None,
++            KEY_HEADS: tl.constexpr = 1, VALUE_HEADS: tl.constexpr = 1, SCALE: tl.constexpr = 1.0,
++            WINDOW: tl.constexpr = 1, RECORD_WIDTH: tl.constexpr = 1, ROWS: tl.constexpr = 8,
++            IN_PLACE: tl.constexpr = False, PRECOMPUTED: tl.constexpr = False, EVICT_STATE: tl.constexpr = False,
++            REPLAY_LIMIT: tl.constexpr = 0):
+     tile, request_head = tl.program_id(0), tl.program_id(1)
+     request = request_head // VALUE_HEADS
+     head = request_head % VALUE_HEADS
+@@ -162,29 +239,47 @@
+                     token = (start + position).to(tl.int64)
+                     tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows,
+                              tl.zeros((ROWS,), tl.bfloat16))
+-        else:
++        elif (REPLAY_LIMIT == 0) | (end > start):
+             offsets = slot * state_stride + head * (128 * 128) + rows[:, None] * 128 + keys[None, :]
+             if EVICT_STATE:
+                 state = tl.load(State + offsets, eviction_policy="evict_first")
+             else:
+                 state = tl.load(State + offsets)
++            owner = request
++            if REPLAY_LIMIT:
++                cursor = tl.load(Cursor + slot - 1)
++                origin, buffered = cursor >> 8, cursor & 255
++                owner = (slot - 1).to(tl.int32)
++                if buffered > 0:
++                    state = _replay_prefix(state, Delta, Keys, Decay,
++                        (owner * KEY_HEADS + key_head) * RECORD_WIDTH, (owner * VALUE_HEADS + head) * RECORD_WIDTH,
++                        origin, buffered, rows, keys, RECORD_WIDTH)
++                    if buffered + (end - start) > REPLAY_LIMIT:
++                        # Materialize only previously accepted tokens, before evaluating any drafts.
++                        tl.store(State + offsets, state)
++                # Write new records behind the old prefix even when it folds. No CTA can overwrite
++                # records another CTA (or another value head sharing the same key) still needs.
++                append_at = origin + buffered
+             if not PRECOMPUTED:
+                 a_scale = tl.exp(tl.load(ALog + head).to(tl.float32))
+                 bias = tl.load(DtBias + head).to(tl.float32)
+             for position in tl.range(0, WINDOW, loop_unroll_factor=1):
+                 if position < end - start:
+                     token = (start + position).to(tl.int64)
++                    record_position = position
++                    if REPLAY_LIMIT:
++                        record_position = (append_at + position) & (RECORD_WIDTH - 1)
+                     if PRECOMPUTED:
+                         q = tl.load(
+                             Queries + ((request * KEY_HEADS + key_head) * WINDOW + position) * 128 + keys,
+                             eviction_policy="evict_last",
+                         )
+                         k = tl.load(
+-                            Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys,
++                            Keys + ((owner * KEY_HEADS + key_head) * RECORD_WIDTH + record_position) * 128 + keys,
+                             eviction_policy="evict_last",
+                         )
+                         decay = tl.load(
+-                            Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position,
++                            Decay + (owner * VALUE_HEADS + head) * RECORD_WIDTH + record_position,
+                             eviction_policy="evict_last",
+                         )
+                         beta = tl.load(
+@@ -208,13 +303,12 @@
+                     output = tl.sum(state * q[None, :], 1)
+                     tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, output.to(tl.bfloat16))
+                     if not IN_PLACE:
+-                        # Records are indexed by the request's row in the round, which the commit shares.
+-                        tl.store(Delta + ((request * VALUE_HEADS + head) * RECORD_WIDTH + position) * 128 + rows, delta)
++                        tl.store(Delta + ((owner * VALUE_HEADS + head) * RECORD_WIDTH + record_position) * 128 + rows, delta)
+                         if not PRECOMPUTED:
+                             if (tile == 0) & (head % (VALUE_HEADS // KEY_HEADS) == 0):
+-                                tl.store(Keys + ((request * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys, k)
++                                tl.store(Keys + ((owner * KEY_HEADS + key_head) * RECORD_WIDTH + record_position) * 128 + keys, k)
+                             if tile == 0:
+-                                tl.store(Decay + (request * VALUE_HEADS + head) * RECORD_WIDTH + position, decay)
++                                tl.store(Decay + (owner * VALUE_HEADS + head) * RECORD_WIDTH + record_position, decay)
+             if IN_PLACE:
+                 tl.store(State + offsets, state)
+ 
+@@ -365,6 +459,82 @@
+         for name, tensor in (("delta", records.delta), ("keys", records.keys), ("decay", records.decay))], records.layers))
+ 
+ 
++class PreparedGDNReplay:
++    """One FP32 correction ring per live state row and layer, shared across DFlash2 graphs.
++
++    State row zero is null; native assigns each live Qwen request one fixed positive state row.
++    Immutable prefix snapshots remain canonical and never address this live-only ring.
++    """
++
++    def __init__(self, backing, states, *, capacity, key_heads, value_heads):
++        from ignition.preparation.persistent import persistent_empty, persistent_zeros
++
++        self.limit = _REPLAY_LIMIT
++        self.capacity = capacity
++        self.key_heads, self.value_heads = key_heads, value_heads
++        layers = tuple(states)
++        device = backing.device
++        shape = (len(layers), capacity)
++        self.records = GDNLayerRecords(layers,
++            persistent_empty((*shape, value_heads, _REPLAY_WIDTH, 128), torch.float32, device),
++            persistent_empty((*shape, key_heads, _REPLAY_WIDTH, 128), torch.float32, device),
++            persistent_empty((*shape, value_heads, _REPLAY_WIDTH), torch.float32, device))
++        self.cursor = persistent_zeros((capacity,), torch.int32, device)
++        self.state = backing.view(torch.float32)
++        self.layer_offsets = persistent_empty((len(layers),), torch.int64, device)
++        self.layer_offsets.copy_(torch.tensor(
++            [states[layer].storage_offset() - self.state.storage_offset() for layer in layers], dtype=torch.int64))
++        self._launches = None
++
++    def prepare(self):
++        if self._launches is not None:
++            return
++        # Warmup does not touch the example values and never consumes graph-local metadata.
++        slots = torch.zeros((self.capacity,), dtype=torch.int64, device=self.state.device)
++        starts = torch.zeros((self.capacity + 1,), dtype=torch.int32, device=self.state.device)
++        counts = starts[:-1]
++        live = starts[:1]
++        errors = slots
++        advance = self._advance_operands(slots, starts, counts, live)
++        materialize = self._materialize_operands(slots, live)
++        self._launches = tuple(warmup_triton(kernel, args, grid, num_warps=warps, **options)
++            for kernel, args, grid, options, warps in (
++                (_advance_replay_cursor, *advance, 1), (_materialize_replay, *materialize, 4),
++                (_clear_replay_cursor, (self.cursor, slots, live, None), (slots.numel(), 1, 1), {}, 1),
++                (_clear_replay_cursor, (self.cursor, slots, live, errors), (slots.numel(), 1, 1), {}, 1)))
++
++    def _advance_operands(self, slots, starts, counts, live):
++        return ((self.cursor, slots, starts, counts, live), (slots.numel(), 1, 1),
++                {"LIMIT": self.limit, "RING": _REPLAY_WIDTH})
++
++    def _materialize_operands(self, slots, live):
++        r = self.records
++        return ((self.state, self.layer_offsets, self.cursor, r.delta, r.keys, r.decay, slots, live),
++                (128 // _COMMIT_ROWS, len(r.layers) * self.value_heads, slots.numel()),
++                {"STATE_STRIDE": self.state.stride(0), "SLOT_STRIDE": 1, "SLOT_CAPACITY": self.capacity,
++                 "KEY_HEADS": self.key_heads, "VALUE_HEADS": self.value_heads,
++                 "RING": _REPLAY_WIDTH, "ROWS": _COMMIT_ROWS})
++
++    def advance(self, slots, starts, counts, live):
++        args, grid, options = self._advance_operands(slots, starts, counts, live)
++        launch_triton(_advance_replay_cursor, self._launches[0], args, grid, num_warps=1, **options)
++
++    def clear(self, slots, live, errors=None):
++        launch_triton(_clear_replay_cursor, self._launches[2 if errors is None else 3],
++            (self.cursor, slots, live, errors), (slots.numel(), 1, 1), num_warps=1)
++
++    def flush(self, slots, live):
++        """Make the selected live backing rows canonical before a snapshot or eager forward."""
++        args, grid, options = self._materialize_operands(slots, live)
++        launch_triton(_materialize_replay, self._launches[1], args, grid, num_warps=4, **options)
++        self.clear(slots, live)
++
++    def zero_ranges(self):
++        # Empty at load; never serialize scratch contents from exporter warmup.
++        r = self.records
++        return tuple((t.data_ptr(), t.nbytes) for t in (r.delta, r.keys, r.decay, self.cursor))
++
++
+ class PreparedRecoveredRecurrence:
+     """One layer's verification over packed requests, recording instead of checkpointing.
+ 
+@@ -378,7 +548,7 @@
+     """
+ 
+     def __init__(self, *, mixed_qkv, a, b, A_log, dt_bias, state, metadata, output, records: GDNRecords | None,
+-                 key_heads: int, value_heads: int, convolution=None, buffers=None):
++                 key_heads: int, value_heads: int, convolution=None, buffers=None, replay_cursor=None):
+         sequences = metadata.query_start_loc.numel() - 1
+         width = metadata.state_indices.shape[1]
+         record_width = width if records is None else records.delta.shape[2]
+@@ -392,7 +562,11 @@
+                 or mixed_qkv.stride(1) != 1 or a.stride(1) != 1 or b.stride(1) != 1):
+             raise ValueError("recovered GDN verification requires packed FP32 state slots, contiguous BF16 "
+                              "output and per-request records for its head geometry")
++        if replay_cursor is not None and (records is None or record_width != _REPLAY_WIDTH
++                or width > _REPLAY_LIMIT or (width > 1 and convolution is None)):
++            raise ValueError("delayed GDN replay requires a correction ring and fused multi-token preparation")
+         slots = metadata.state_indices[:, 0]
++        self.replay_cursor = replay_cursor
+         # In place, the record operands are never stored through; the state stands in for them.
+         delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
+         precomputed = records is not None and width > 1
+@@ -439,7 +613,10 @@
+                     STATE_COLUMNS=history.shape[2], MAX_SEQS=sequences, MAX_TOKENS=projected.shape[0],
+                     BLOCK_T=triton.next_power_of_2(width))
+                 self.prepare_grid = (sequences + 1, 2 * key_heads + value_heads, 1)
+-            self.prepare_compiled = warmup_triton(prepare_kernel.fn, self.prepare_args, self.prepare_grid,
++                if replay_cursor is not None:
++                    self.prepare_options["REPLAY_LIMIT"] = _REPLAY_LIMIT
++            prepare_args = self.prepare_args + ((replay_cursor,) if self.fused_convolution else ())
++            self.prepare_compiled = warmup_triton(prepare_kernel.fn, prepare_args, self.prepare_grid,
+                                                 num_warps=prepare_config.num_warps, num_stages=prepare_config.num_stages,
+                                                 **self.prepare_options)
+         self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
+@@ -455,8 +632,10 @@
+         self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
+                         "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
+                         "IN_PLACE": records is None, "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state}
++        if replay_cursor is not None:
++            self.options["REPLAY_LIMIT"] = _REPLAY_LIMIT
+         self.grid = (128 // verify_rows, sequences * value_heads, 1)
+-        self.compiled = warmup_triton(_verify.fn, self.args, self.grid,
++        self.compiled = warmup_triton(_verify.fn, self.args + (() if replay_cursor is None else (replay_cursor,)), self.grid,
+                                       num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
+                                       **self.options)
+ 
+@@ -526,11 +705,13 @@
+             raise ValueError("runtime GDN correction records require functional recovery")
+         if prepare_args is not None:
+             if self.fused_convolution:
+-                launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args,
++                launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args + (self.replay_cursor,),
+                               self.prepare_grid, **self.prepare_options)
+             else:
+                 launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
+                               self.prepare_grid, **self.prepare_options)
++        if self.replay_cursor is not None:
++            args += (self.replay_cursor,)
+         launch_triton(_verify, self.compiled, args, self.grid, **self.options)
+         return output
+ 
+--- a/hyperflare_recipes/components/gated_delta.py
++++ b/hyperflare_recipes/components/gated_delta.py
+@@ -261,6 +261,7 @@
+         projection_staging: torch.Tensor | None = None,
+         records: GDNRecords | None = None,
+         in_place: bool = False,
++        replay_cursor=None,
+         partitions=None,
+         prepare_projections: bool = True,
+         gdn_buffers=None,
+@@ -539,6 +540,7 @@
+         use_b12x_fused_verify = (
+             mode == "decode"
+             and records is not None
++            and replay_cursor is None
+             and self.speculative_tokens >= 1
+             and columns <= 8
+             and columns <= records.delta.shape[2] <= 16
+@@ -657,7 +659,8 @@
+                 mixed_qkv=scratch.convolved_qkv, a=scratch.a, b=scratch.b, A_log=module.A_log,
+                 dt_bias=module.dt_bias, state=state.recurrent, metadata=metadata, output=scratch.recurrence,
+                 records=records, key_heads=self.key_heads, value_heads=self.value_heads,
+-                convolution=conv_args if fused_convolution else None, buffers=gdn_buffers)
++                convolution=conv_args if fused_convolution else None, buffers=gdn_buffers,
++                replay_cursor=replay_cursor)
+         elif mode == "decode":
+             caps = gdn_decode.Caps(
+                 device=self.device,
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -8,6 +8,7 @@
+ 
+ import hashlib
+ import json
++import os
+ from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ from typing import NamedTuple
+@@ -399,7 +400,7 @@
+ 
+ 
+ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
+-              tether_identity=None):
++              tether_identity=None, gdn_replay=False):
+     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in sorted(Path(__file__).parent.glob("*.py"))}
+     components = Path(__file__).parents[2] / "components"
+@@ -439,6 +440,8 @@
+             elif draft_config is not None:
+                 spec = draft_spec(geometry, getattr(config.parameters, "dflash2_drafter", None))
+                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
++    if gdn_replay:
++        value["gdn_replay"] = "fp32-ring-v1"
+     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+ 
+ 
+@@ -800,6 +803,11 @@
+     has_mtp = config.mtp and config.speculative_method == "mtp"
+     has_tether = config.mtp and config.speculative_method == "tether"
+     has_parallel_draft = has_tether or (config.mtp and config.speculative_method == "dflash2")
++    enable_gdn_replay = os.environ.get("FLARE_QWEN4_GDN_REPLAY", "0") == "1"
++    if enable_gdn_replay and not (has_parallel_draft and not has_tether and g is QWEN4_35B_GEOMETRY
++            and shard.world_size == 1 and torch.cuda.get_device_capability(device) == (12, 1)
++            and max(config.speculative_widths) <= 8 and max(config.speculative_widths) > 1):
++        raise ValueError("FLARE_QWEN4_GDN_REPLAY=1 requires single-rank Qwen4 DFlash2 on SM121 with verification width 2–8")
+     target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
+     mtp_weights = None
+     draft_config = draft_weights = draft_head = draft_embedding = None
+@@ -989,7 +997,7 @@
+                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
+                    **({} if config.target_head_quantization is None else {
+                        "target_head_quantization": config.target_head_quantization})},
+-        forward_namespace=tiered.identity_fields(),
++        forward_namespace={**tiered.identity_fields(), **({"gdn_replay": "fp32-ring-v1"} if enable_gdn_replay else {})},
+         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
+     session.__enter__()
+     graphs = {}
+@@ -1011,9 +1019,24 @@
+                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
+                 maximum_rows=state_maximum,
+                 draft_config=draft_config, geometry=g)
++            gdn_replay = None
++            restore_model_state = state.reset_for_preparation
++            if enable_gdn_replay:
++                from hyperflare_recipes.components.gdn_recovery import PreparedGDNReplay
++
++                gdn_replay = PreparedGDNReplay(state.backing,
++                    {layer: value.recurrent for layer, value in state.gdn.items()}, capacity=slots,
++                    key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads)
++                gdn_replay.prepare()
++                report(f"GDN replay enabled: fp32-ring-v1, {gdn_replay.limit} accepted records, {slots} live rows")
++
++                def restore_model_state():
++                    state.reset_for_preparation()
++                    gdn_replay.cursor.zero_()
++
+             register_benchmark_state(
+                 session, next(iter(state.gdn.values())).recurrent,
+-                storage=state.backing, restore=state.reset_for_preparation,
++                storage=state.backing, restore=restore_model_state,
+             )
+             requests = DeviceRequestState.allocate(device, capacity=slots)
+             sampling_workspace = None
+@@ -1103,6 +1126,8 @@
+                                          logprob_runtime=logprob_gather_collective)
+                     if has_tether:
+                         draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=g.valid_vocab_size)
++                    elif gdn_replay is not None:
++                        draft_options.update(replay_window=gdn_replay)
+                 else:
+                     from .speculative_model import SpeculativePreparation
+                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
+@@ -1172,7 +1197,7 @@
+                 capacity = rows if mode == "decode" else (packed or signature.token_capacity)
+                 metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
+                     maintain_draft_state=enabled and (has_mtp or has_tether),
+-                    packed_width=signature.token_capacity if packed else None)
++                    packed_width=signature.token_capacity if packed else None, gdn_replay=gdn_replay)
+                 s = scratch.rows(capacity, rows)
+                 injection = None
+                 if mode == "prefill" and has_vision and not packed:
+@@ -1285,7 +1310,7 @@
+                         maintenance = PreparedMaintenance(mode, requests, state, transfer, completion, frame, sequence,
+                             admission_buffers=admission, forward_inputs=inputs,
+                             qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
+-                            speculation=speculation if enabled else None)
++                            speculation=speculation if enabled else None, gdn_replay=gdn_replay)
+                         maintenance.prepare()
+                         snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+                         fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
+@@ -1360,6 +1385,8 @@
+                 state.memory_capacity[1] = page_capacity
+ 
+         capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
++        if gdn_replay is not None:
++            gdn_replay.cursor.zero_()
+         tiered_export = tiered.export_kwargs(
+             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+             serving_graph_names=tuple(graphs.keys()),
+@@ -1387,6 +1414,10 @@
+             "target_head_quantization": config.target_head_quantization}
+         if scoring is not None:
+             memory.update(scoring.memory_report())
++        if gdn_replay is not None:
++            r = gdn_replay.records
++            memory.update(gdn_replay="fp32-ring-v1", gdn_replay_limit=gdn_replay.limit,
++                gdn_replay_bytes=sum(tensor.nbytes for tensor in (r.delta, r.keys, r.decay, gdn_replay.cursor)))
+         if speculation is not None:
+             memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
+                 speculative_widths=config.speculative_widths,
+@@ -1407,7 +1438,7 @@
+         image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
+         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
+             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex,
+-                                  tether_identity=tether_identity),
++                                  tether_identity=tether_identity, gdn_replay=enable_gdn_replay),
+             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
+             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
+             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec),
+@@ -1435,6 +1466,8 @@
+         from .export import disposable_ranges
+ 
+         export_zero_ranges = disposable_ranges(cache=final_cache)
++        if gdn_replay is not None:
++            export_zero_ranges = (*export_zero_ranges, *gdn_replay.zero_ranges())
+         # Omit the duplicated draft_head root when it shares weights.lm_head so every
+         # MXFP8LinearWeight leaf tensor is declared once in the export manifest.
+         declared_draft_head = None if draft_head is weights.lm_head else draft_head
+--- a/hyperflare_recipes/recipes/qwen38/decoder.py
++++ b/hyperflare_recipes/recipes/qwen38/decoder.py
+@@ -565,7 +565,8 @@
+                  layer_outputs: torch.Tensor | None = None, embedding_injection=None,
+                  max_cache_pages: int | None = None,
+                  residual_output: torch.Tensor | None = None, verification: bool = False,
+-                 gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
++                 gdn_records=None, gdn_in_place: bool = False, gdn_replay=None, runtime=None, barrier_runtime=None,
++                 vocabulary_runtime=None,
+                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
+                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
+                  lookahead_inputs=None, vocabulary_parallel: bool = False,
+@@ -598,7 +599,8 @@
+         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
+ 
+         self._tiered_moe = TieredMoeRuntime.from_weights(weights)
+-        self.record_layout = None if gdn_records is None else (
++        self.gdn_replay = gdn_replay
++        self.record_layout = None if gdn_records is None or gdn_replay is not None else (
+             gdn_records.layers, gdn_records.delta.shape[1], gdn_records.keys.shape[2],
+             gdn_records.delta.shape[2], gdn_records.delta.shape[3])
+         self.verification = verification
+@@ -1011,6 +1013,7 @@
+                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
+                     workspace=workspaces, projection_workspace=workspaces,
+                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
++                    replay_cursor=None if gdn_replay is None else gdn_replay.cursor,
+                     partitions=getattr(state, "gdn_partitions", None),
+                     input_encoded=layer_input_encoded,
+                     ba_shard_tokens=ba_shard_tokens,
+@@ -2534,7 +2537,7 @@
+             residual = torch.empty((embedding.shape[0], residual_width), dtype=embedding.dtype, device=embedding.device)
+             residual.view(-1, 4, hidden_size).copy_(embedding[:, None, :])
+             initial_prefetched_mix = None
+-        records = None
++        records = None if self.gdn_replay is None else self.gdn_replay.records
+         if self.record_layout is not None:
+             layers, rows, key_heads, value_heads, width = self.record_layout
+             records = GDNLayerRecords.allocate(layers, rows, embedding.device,
+--- a/hyperflare_recipes/recipes/qwen38/decoder_state.py
++++ b/hyperflare_recipes/recipes/qwen38/decoder_state.py
+@@ -303,7 +303,8 @@
+     """
+ 
+     def __init__(self, inputs: DecoderInputs, requests: DeviceRequestState, pool: HybridStatePool,
+-                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True, packed_width: int | None = None):
++                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True, packed_width: int | None = None,
++                 gdn_replay=None):
+         if mode not in ("prefill", "decode") or type(rows) is not int or not 1 <= rows <= inputs.row_slot_ids.numel():
+             raise ValueError("decoder mode requires prefill/decode and rows within request capacity")
+         token_buffers = tuple(
+@@ -322,6 +323,7 @@
+         self.inputs, self.requests, self.pool = inputs, requests, pool
+         self.tokens, self.rows, self.mode = tokens, rows, mode
+         self.maintain_draft_state = maintain_draft_state
++        self.gdn_replay = gdn_replay
+         device = inputs.token_ids.device
+         self.gdn = DeltaMetadata.allocate(rows, device)
+         self.qsa = QSAMetadata.allocate(tokens=tokens, batch=rows,
+@@ -469,6 +471,8 @@
+         values.update(pending_tokens=pending, positions=positions, history=history, active=active)
+         values.update(input_values)
+         self._launch_runtime(self._runtime_metadata, values)
++        if self.gdn_replay is not None:
++            self.gdn_replay.flush(gdn.convolution_slots, gdn.num_seqs)
+         return DecoderRuntime(gdn, qsa, ple, values, inputs)
+ 
+     def finish_runtime(self, runtime, hidden, residual):
+--- a/hyperflare_recipes/recipes/qwen38/dflash.py
++++ b/hyperflare_recipes/recipes/qwen38/dflash.py
+@@ -154,6 +154,7 @@
+         self.state = PreparedTargetState(owner, metadata, compact_logits=self.compact_logits)
+         target_scratch = scratch.rows(self.state.tokens, self.state.tokens) if self.compact_logits else scratch
+         wide = metadata.max_query_tokens > 1
++        self.replay_window = owner.replay_window
+         qsa_shard = (
+             dict(qsa_gather_runtime=owner.qsa_gather_runtime, qsa_shard_mode="group")
+             if (getattr(owner, "qsa_gather_runtime", None) is not None
+@@ -165,8 +166,9 @@
+             owner.cache, owner.rotary, owner.table, workspace,
+             owner.completion, owner.frame, owner.sequence, session=session, name=name,
+             max_cache_pages=owner.max_cache_pages, verification=True,
+-            gdn_records=owner.records if wide else None, gdn_in_place=not wide,
+-            vocabulary_parallel=vocabulary_parallel,
++            gdn_records=owner.records if wide or self.replay_window is not None else None,
++            gdn_in_place=not wide and self.replay_window is None,
++            gdn_replay=self.replay_window, vocabulary_parallel=vocabulary_parallel,
+             **qsa_shard, **collectives)
+         self.forward.capture_context(metadata, owner.weights.config.draft, examples=owner.examples)
+         self.auxiliary = self.forward.auxiliary
+@@ -176,7 +178,7 @@
+             hidden=self.forward.scratch.sample_hidden)
+         self.commit_counts = torch.zeros_like(metadata.lengths)
+         self.replay = None
+-        if wide:
++        if wide and self.replay_window is None:
+             g = owner.target_weights.geometry
+             heads = owner.records.delta.shape[2]
+             key_heads = g.linear_num_key_heads // owner.target_weights.shard.world_size
+@@ -196,10 +198,16 @@
+     def __call__(self, metadata):
+         runtime = self.state.begin_runtime(metadata)
+         hidden, logits, auxiliary, records = self.forward(runtime)
++        if self.replay_window is not None and metadata.max_query_tokens == 1:
++            # As with the eager one-token recurrence, there are no draft positions to reject.
++            self.replay_window.advance(metadata.state_rows, metadata.query_start_loc,
++                                       metadata.lengths, runtime.gdn.num_seqs)
+         return hidden, logits, auxiliary.draft_features, records
+ 
+     def commit(self, counts, records=None, metadata=None):
+-        if self.replay is not None:
++        if self.replay_window is not None:
++            self.replay_window.advance(metadata.state_rows, metadata.query_start_loc, counts, metadata.live_counts[1:])
++        elif self.replay is not None:
+             self.replay(counts, records=records, metadata=self.state._delta(metadata))
+         self.state.retain_accepted(counts)
+ 
+@@ -251,7 +259,7 @@
+                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
+                  shortlist_runtime=None, qsa_gather_runtime=None,
+                  block_proposal_broadcast=False, shortlist_only=False,
+-                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None):
++                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None, replay_window=None):
+         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
+         self.context, self.max_cache_pages = context, max_cache_pages
+         self.qsa_gather_runtime = qsa_gather_runtime
+@@ -262,8 +270,10 @@
+         g = weights.geometry
+         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
+         key_heads = g.linear_num_key_heads // weights.shard.world_size
+-        self.records = GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
++        self.replay_window = replay_window
++        self.records = (GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
+             key_heads=key_heads, value_heads=heads, width=verification_width)
++            if replay_window is None else replay_window.records)
+         facade = SimpleNamespace(config=SimpleNamespace(
+             text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
+             draft=draft_weights, shard=weights.shard)
+--- a/hyperflare_recipes/recipes/qwen38/maintenance.py
++++ b/hyperflare_recipes/recipes/qwen38/maintenance.py
+@@ -141,7 +141,7 @@
+     def __init__(self, mode: str, requests: DeviceRequestState, pool: HybridStatePool,
+                  metadata: StateTransferMetadata, completion, frame_index, submission_sequence,
+                  *, admission_buffers: AdmissionBuffers | None = None, forward_inputs=None,
+-                 qsa_states=(), capacity: int = 4, speculation=None):
++                 qsa_states=(), capacity: int = 4, speculation=None, gdn_replay=None):
+         if mode not in ("init", "restore", "snapshot") or capacity not in BATCH_CAPACITIES or capacity > requests.capacity:
+             raise ValueError("maintenance requires init/restore/snapshot and a graph capacity within request storage")
+         self.slots = requests.capacity
+@@ -159,6 +159,7 @@
+         for tensor, shape, dtype, name in ((frame_index, (1,), torch.int32, "frame_index"), (submission_sequence, (1,), torch.int64, "submission_sequence")):
+             _check_tensor(tensor, shape, dtype, device, name)
+         self.mode, self.requests, self.pool, self.metadata = mode, requests, pool, metadata
++        self.gdn_replay = gdn_replay
+         self.admission = None
+         if mode == "snapshot":
+             if forward_inputs is None:
+@@ -231,7 +232,11 @@
+         self.filtered.errors.copy_(self.stage_errors)
+         if self.mode == "snapshot":
+             self.history()
++            if self.gdn_replay is not None:
++                self.gdn_replay.flush(self.filtered.source_slots, self.filtered.num_ops)
+         self.transfers()
++        if self.gdn_replay is not None and self.mode != "snapshot":
++            self.gdn_replay.clear(self.filtered.destination_slots, self.filtered.num_ops, self.filtered.errors)
+         self._merge()
+         if self.mode != "snapshot":
+             self.history()
+--- a/tests/components/test_gdn_functional.py
++++ b/tests/components/test_gdn_functional.py
+@@ -58,6 +58,7 @@
+     owner.prepare_args = (mixed, a, b, A_log, dt_bias, starts, slots, live, queries, recorded_keys, decay,
+                           beta, mixed.stride(0), a.stride(0), b.stride(0), 1)
+     owner.fused_convolution = fused
++    owner.replay_cursor = None
+     convolution = (torch.empty((mixed.shape[1], 4), dtype=torch.bfloat16),
+                    torch.empty((3, mixed.shape[1], 4), dtype=torch.bfloat16), slots,
+                    torch.zeros(sequences, dtype=torch.bool), torch.ones(sequences, dtype=torch.int32), live)
+@@ -88,7 +89,7 @@
+     if fused:
+         assert prepare[0] is gdn_recovery._prepare_convolved_inputs
+         assert prepare[2][16] is mixed
+-        assert all(actual is expected for actual, expected in zip(prepare[2][17:], convolution, strict=True))
++        assert all(actual is expected for actual, expected in zip(prepare[2][17:23], convolution, strict=True))
+ 
+ 
+ @pytest.mark.parametrize("kind", ["combined", "parallel", "separate"])
+--- /dev/null
++++ b/tests/components/test_gdn_replay_cursor.py
+@@ -0,0 +1,59 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++import os
++import unittest
++
++import torch
++
++
++@unittest.skipUnless(os.environ.get("TRITON_INTERPRET") == "1", "requires the Triton CPU interpreter")
++class ReplayCursorTest(unittest.TestCase):
++    def test_advance_keeps_only_accepted_prefix_after_fold_or_append(self):
++        from hyperflare_recipes.components.gdn_recovery import _advance_replay_cursor
++
++        # Cursor high bits = ring origin, low byte = accepted record count.
++        # Packed row order differs from persistent slot order.
++        cursors = torch.tensor([14 * 256 + 4, 13 * 256 + 5, 7 * 256 + 2,
++                                4 * 256 + 4, 6 * 256 + 1], dtype=torch.int32)
++        slots = torch.tensor([2, 1, 3, 0, 5, 4], dtype=torch.int64)
++        starts = torch.tensor([0, 4, 4, 10, 12, 15, 19], dtype=torch.int32)
++        counts = torch.tensor([0, 0, 2, 2, 1, 4], dtype=torch.int32)
++        _advance_replay_cursor[(6,)](cursors, slots, starts, counts, torch.tensor([5], dtype=torch.int32), 8, 16)
++        # Slot 2 folds and wraps even though it accepts nothing; slot 3 is exactly
++        # at capacity before deciding and appends only two. Empty/null and inactive slots do not change.
++        self.assertEqual(cursors.tolist(), [14 * 256 + 4, 2 * 256, 7 * 256 + 4,
++                                            4 * 256 + 4, 6 * 256 + 2])
++
++    def test_materialize_reads_only_accepted_wrapped_records_of_selected_rows(self):
++        from hyperflare_recipes.components.gdn_recovery import _clear_replay_cursor, _materialize_replay
++
++        layer_size = 128 * 128
++        backing = torch.full((3, 2 * layer_size), 8., dtype=torch.float32)
++        offsets = torch.tensor([0, layer_size], dtype=torch.int64)
++        cursor = torch.tensor([3 * 256 + 4, 15 * 256 + 2], dtype=torch.int32)
++        delta = torch.full((2, 2, 1, 16, 128), float("nan"), dtype=torch.float32)
++        keys = torch.full_like(delta, float("nan"))
++        decay = torch.full(delta.shape[:-1], float("nan"), dtype=torch.float32)
++        delta[:, 1, 0, 15].fill_(2)
++        delta[0, 1, 0, 0].fill_(3)
++        delta[1, 1, 0, 0].fill_(4)
++        keys[:, 1, 0, 15].fill_(.5)
++        keys[:, 1, 0, 0].fill_(.25)
++        decay[:, 1, 0, 15].fill_(.5)
++        decay[:, 1, 0, 0].fill_(.25)
++        slots = torch.tensor([2, 1], dtype=torch.int64)
++        live = torch.ones(1, dtype=torch.int32)
++        _materialize_replay[(4, 2, 2)](backing, offsets, cursor, delta, keys, decay, slots, live,
++            STATE_STRIDE=backing.stride(0), SLOT_STRIDE=1, SLOT_CAPACITY=2, KEY_HEADS=1, VALUE_HEADS=1,
++            RING=16, ROWS=32)
++        self.assertTrue((backing[:2] == 8).all())
++        self.assertTrue((backing[2, :layer_size] == 2).all())
++        self.assertTrue((backing[2, layer_size:] == 2.25).all())
++        # An invalid transfer must not discard accepted records; a valid one must.
++        errors = torch.ones(2, dtype=torch.int64)
++        _clear_replay_cursor[(2,)](cursor, slots, live, errors)
++        self.assertEqual(cursor.tolist(), [3 * 256 + 4, 15 * 256 + 2])
++        errors.zero_()
++        _clear_replay_cursor[(2,)](cursor, slots, live, errors)
++        self.assertEqual(cursor.tolist(), [3 * 256 + 4, 0])
+--- /dev/null
++++ b/tests/components/test_gdn_replay_cuda.py
+@@ -0,0 +1,143 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++import os
++import unittest
++
++import torch
++
++
++@unittest.skipUnless(os.environ.get("FLARE_RUN_CUDA_TESTS") == "1", "requires an explicitly assigned CUDA device")
++class GDNReplayCudaTest(unittest.TestCase):
++    def test_captured_replay_matches_eager_commit_after_partial_full_and_zero_acceptance(self):
++        import ignition.runtime_patches
++        from ignition.preparation.compilation import compile_forward
++        from hyperflare_recipes.components.gdn_recovery import (
++            GDNLayerRecords, PreparedGDNCommit, PreparedGDNReplay, PreparedRecoveredRecurrence,
++        )
++        from hyperflare_recipes.components.recurrent import DeltaMetadata
++        from ignition.components.state import StateLayout, StateStorage
++
++        ignition.runtime_patches.apply()
++        device = torch.device("cuda")
++        rng = torch.Generator(device=device).manual_seed(241)
++        key_heads, heads, width, rows = 2, 6, 8, 3
++        tokens, channels = rows * width, (2 * key_heads + heads) * 128
++
++        def random(shape):
++            return torch.randn(shape, device=device, generator=rng) * 0.1
++
++        weight = random((channels, 4)).bfloat16()
++        a, b = (random((tokens, heads)).bfloat16() for _ in range(2))
++        scale, bias = random((heads,)), random((heads,))
++        projected = random((tokens, channels)).bfloat16()
++        layout = StateLayout.from_specs((("convolution", (channels, 10), torch.bfloat16),
++                                         ("recurrent", (heads, 128, 128), torch.float32)))
++        eager, delayed = (StateStorage.allocate(layout, rows + 2, device) for _ in range(2))
++        eager_state, delayed_state = (store.region("recurrent") for store in (eager, delayed))
++        eager_state[1:rows + 1].copy_(random(eager_state[1:rows + 1].shape))
++        delayed.backing.copy_(eager.backing)
++        base_state = eager_state.clone()
++        metadata = DeltaMetadata.allocate(rows, device, verification_columns=width)
++        counts = torch.zeros(rows, dtype=torch.int32, device=device)
++        records = GDNLayerRecords.allocate((0,), rows, device, key_heads=key_heads, value_heads=heads, width=width)
++        replay = PreparedGDNReplay(delayed.backing, {0: delayed_state}, capacity=rows, key_heads=key_heads, value_heads=heads)
++        replay.prepare()
++        commit = PreparedGDNCommit(eager.backing, {0: eager_state}, records, metadata, counts,
++                                   key_heads=key_heads, value_heads=heads)
++
++        def prepare(storage, layer_records, cursor):
++            mixed = torch.empty_like(projected)
++            output = torch.empty((tokens, heads * 128), dtype=torch.bfloat16, device=device)
++            conv = dict(x=projected, conv_weight=weight, conv_state=storage.region("convolution"), out=mixed,
++                        query_start_loc=metadata.query_start_loc, state_slot_ids=metadata.convolution_slots,
++                        state_is_fresh=metadata.fresh, num_accepted_tokens=metadata.accepted_tokens,
++                        num_seqs=metadata.num_seqs, num_tokens=metadata.num_tokens)
++            verify = PreparedRecoveredRecurrence(mixed_qkv=mixed, a=a, b=b, A_log=scale, dt_bias=bias,
++                state=storage.region("recurrent"), metadata=metadata, output=output, records=layer_records,
++                key_heads=key_heads, value_heads=heads, convolution=conv, replay_cursor=cursor)
++            return output, verify, mixed
++
++        expected, verify_eager, _ = prepare(eager, records[0], None)
++        actual, verify_delayed, mixed = prepare(delayed, replay.records[0], replay.cursor)
++        verify_delayed.functional(dynamic_metadata=True)
++        slots = metadata.convolution_slots
++
++        def run_delayed():
++            actual.copy_(verify_delayed(mixed, a, b, projected=projected,
++                                        records=replay.records[0], metadata=metadata))
++            replay.advance(slots, metadata.query_start_loc, counts, metadata.num_seqs)
++
++        compiled = compile_forward(run_delayed)
++        compiled()  # Bind the kernels before graph capture; metadata has no live rows yet.
++        torch.cuda.synchronize()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            compiled()
++
++        def cpu(values):
++            return torch.as_tensor(values, dtype=torch.int32)
++
++        pending = [1, 1, 1, 1]
++        scenarios = (
++            ((2, 1, -1), (8, 3, 0), (8, 1, 0)),
++            ((1, 2, 3), (4, 4, 1), (2, 0, 1)),
++            ((3, 1, 2), (8, 2, 7), (3, 2, 7)),
++            ((2, -1, 1), (5, 0, 3), (5, 0, 1)),
++            ((1, 3, 2), (5, 8, 6), (5, 8, 3)),
++        )
++        for physical, lengths, accepted in scenarios:
++            metadata.query_start_loc[1:].copy_(cpu(lengths).cumsum(0))
++            metadata.num_seqs.fill_(rows)
++            metadata.num_tokens.fill_(sum(lengths))
++            slots.copy_(cpu(physical))
++            metadata.state_indices[:, 0].copy_(slots.clamp_min(0))
++            metadata.accepted_tokens.copy_(cpu([pending[slot] for slot in physical]))
++            counts.copy_(cpu(accepted))
++            projected.copy_(random(projected.shape))
++            verify_eager()
++            commit()
++            graph.replay()
++            self.assertTrue(torch.equal(actual[:sum(lengths)], expected[:sum(lengths)]))
++            for slot, count in zip(physical, accepted, strict=True):
++                if count:
++                    pending[slot] = count
++            if physical == scenarios[0][0]:
++                # Verify and commit only appended records; the checkpoint did not move.
++                self.assertTrue(torch.equal(delayed_state, base_state))
++
++        # A one-token DFlash graph must reconstruct the same history without a round-local commit.
++        narrow = DeltaMetadata.allocate(1, device)
++        narrow.query_start_loc[1] = 1
++        narrow.state_indices[0, 0] = 1
++        narrow.num_seqs.fill_(1)
++        narrow.num_tokens.fill_(1)
++        one_token = dict(mixed_qkv=projected[:1], a=a[:1], b=b[:1], A_log=scale, dt_bias=bias,
++            metadata=narrow, key_heads=key_heads, value_heads=heads)
++        output = torch.empty_like(expected[:1])
++        PreparedRecoveredRecurrence(**one_token, output=expected[:1], state=eager_state, records=None)()
++        PreparedRecoveredRecurrence(**one_token, output=output, state=delayed_state, records=replay.records[0],
++                                    replay_cursor=replay.cursor)()
++        torch.testing.assert_close(output, expected[:1], rtol=0, atol=0)
++        replay.advance(narrow.state_indices[:, 0], narrow.query_start_loc,
++                       narrow.num_tokens, narrow.num_seqs)
++
++        # Snapshot materializes only its source. Other slots still have pending records.
++        source = torch.tensor([1], device=device)
++        one = torch.ones(1, dtype=torch.int32, device=device)
++        replay.flush(source, one)
++        self.assertTrue(torch.equal(delayed_state[1], eager_state[1]))
++        self.assertNotEqual(int(replay.cursor[1] & 255), 0)
++        delayed.backing[-1].copy_(delayed.backing[1])
++        eager.backing[-1].copy_(eager.backing[1])
++
++        # Restore over a live row with old accepted records; these must not leak on reuse.
++        destination = torch.tensor([2], device=device)
++        original_cursor = replay.cursor[1].clone()
++        replay.clear(destination, one, torch.ones(1, dtype=torch.int64, device=device))
++        self.assertTrue(torch.equal(replay.cursor[1], original_cursor))
++        delayed.backing[2].copy_(delayed.backing[-1])
++        eager.backing[2].copy_(eager.backing[-1])
++        replay.clear(destination, one, torch.zeros(1, dtype=torch.int64, device=device))
++        replay.flush(torch.tensor([2, 3], device=device), torch.tensor([2], dtype=torch.int32, device=device))
++        self.assertTrue(torch.equal(delayed.backing, eager.backing))
+--- a/tests/recipes/test_qwen38_dflash_state.py
++++ b/tests/recipes/test_qwen38_dflash_state.py
+@@ -109,9 +109,11 @@
+     assert previous.tolist() == [1, 4, 1, 7]
+ 
+ 
++@pytest.mark.parametrize("delayed_gdn", [False, True])
+ @torch.no_grad()
+-def test_dflash_snapshot_restore_and_slot_reuse_normalize_selected_tail():
++def test_dflash_snapshot_restore_and_slot_reuse_normalize_selected_tail(delayed_gdn):
+     from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
++    from hyperflare_recipes.components.gdn_recovery import PreparedGDNReplay
+     from ignition.components.completion import CompletionOutputs
+     from ignition.components.sampling import AdmissionBuffers
+     from hyperflare_recipes.recipes.qwen38.attention import QSAState
+@@ -139,10 +141,16 @@
+     admissions = AdmissionBuffers.allocate(device, vocab_size=128, capacity=2)
+     common = (requests, pool, metadata, CompletionOutputs.allocate((2, 2, 32), device=device),
+         torch.zeros(1, dtype=torch.int32, device=device), torch.ones(1, dtype=torch.int64, device=device))
++    replay = None
++    recurrent = pool.gdn[0].recurrent
++    if delayed_gdn:
++        # A single participating GDN layer exercises the shared maintenance path.
++        replay = PreparedGDNReplay(pool.backing, {0: recurrent}, capacity=2, key_heads=16, value_heads=48)
++        replay.prepare()
+     graphs = {}
+     for mode in ("snapshot", "restore", "init"):
+         operation = PreparedMaintenance(mode, *common, admission_buffers=admissions,
+-            forward_inputs=inputs, qsa_states=qsa, capacity=2, speculation=owner)
++            forward_inputs=inputs, qsa_states=qsa, capacity=2, speculation=owner, gdn_replay=replay)
+         operation.prepare()
+         graph = torch.cuda.CUDAGraph()
+         with torch.cuda.graph(graph):
+@@ -154,6 +162,12 @@
+     pool.ple_convolution[1].copy_(torch.arange(16, device=device, dtype=torch.bfloat16)[None, :].expand(10240, 16))
+     ring = pool.region("draft0.key")
+     ring[1].fill_(0.5)
++    recurrent[1].fill_(4.0 if replay is not None else 2.5)
++    if replay is not None:
++        replay.cursor.fill_(15 * 256 + 1)
++        replay.records.delta[:, :, :, 15].fill_(2.0)
++        replay.records.keys[:, :, :, 15].fill_(0.25)
++        replay.records.decay[:, :, :, 15].fill_(0.5)
+     metadata.request_slots[0] = 0
+     metadata.source_slots[0] = 1
+     metadata.destination_slots[0] = 3
+@@ -168,6 +182,9 @@
+     assert convolution[3, 0].tolist() == [5, 6, 7, 0, 0, 0, 0, 0, 0, 0]
+     assert pool.ple_convolution[3, 0].tolist() == list(range(5, 14)) + [0] * 7
+     assert torch.equal(ring[3].view(torch.uint8), ring[1].view(torch.uint8))
++    assert (recurrent[3] == 2.5).all()
++    if replay is not None:
++        assert replay.cursor.tolist() == [0, 15 * 256 + 1]
+     assert previous.tolist() == [6, 7]
+     admissions.stage(0, 1, RequestAdmission(8, 20, eos_token_ids=()), [1, 2] * 33)
+     admissions.admission_count.fill_(1)
+@@ -182,6 +199,10 @@
+     assert previous.tolist() == [6, 1]
+     assert torch.equal(convolution[2], convolution[3])
+     assert torch.equal(ring[2].view(torch.uint8), ring[3].view(torch.uint8))
++    assert torch.equal(recurrent[2], recurrent[3])
++    if replay is not None:
++        assert replay.cursor.tolist() == [0, 0]
++        replay.cursor[1] = 1
+     previous[1] = 4
+     admissions.stage(0, 1, RequestAdmission(9, 21, eos_token_ids=()), [1, 2])
+     metadata.source_slots[0] = 2
+@@ -193,5 +214,8 @@
+     assert previous.tolist() == [6, 1]
+     assert convolution[2].count_nonzero().item() == 0
+     assert ring[2].view(torch.uint8).count_nonzero().item() == 0
++    assert recurrent[2].count_nonzero().item() == 0
++    if replay is not None:
++        assert replay.cursor.tolist() == [0, 0]
+     for graph, _ in graphs.values():
+         graph.reset()
+--- a/tests/recipes/test_qwen38_gdn_convolution_cuda.py
++++ b/tests/recipes/test_qwen38_gdn_convolution_cuda.py
+@@ -107,7 +107,7 @@
+                      **{name: value for name, value in arguments.items() if not isinstance(value, torch.Tensor)}}
+         tensors = {name: value for name, value in arguments.items() if isinstance(value, torch.Tensor)}
+         mutated = get_mutated_tensors(kernel_side_table.add_kernel(_prepare_convolved_inputs),
+-            kernel_side_table.add_constant_args(constants), tensors, {})
++            kernel_side_table.add_constant_args({**constants, "Cursor": None, "REPLAY_LIMIT": 0}), tensors, {})
+         assert {"Mixed", "ConvState", "Queries", "Keys", "Decay", "Beta"} <= set(mutated)
+         stores[1].backing.copy_(initial)
+         run(paths[1])
+--- a/tests/recipes/test_qwen38_gdn_recovery_cuda.py
++++ b/tests/recipes/test_qwen38_gdn_recovery_cuda.py
+@@ -218,8 +218,16 @@
+             verify = mutated(gdn_recovery._verify, ("Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots",
+                 "NumSeqs", "Output", "Delta", "Keys", "Decay", "Queries", "Beta"), {**geometry, "SCALE": 0.1, "mixed_stride": 1,
+                 "a_stride": 1, "b_stride": 1, "state_stride": 1, "slot_stride": 1, "IN_PLACE": in_place,
+-                "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state and not in_place})
++                "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state and not in_place, "Cursor": None,
++                "REPLAY_LIMIT": 0})
+             assert verify == stores
++    replay_verify = mutated(gdn_recovery._verify,
++        ("Mixed", "A", "B", "ALog", "DtBias", "State", "Starts", "Slots", "NumSeqs", "Output",
++         "Delta", "Keys", "Decay", "Queries", "Beta", "Cursor"),
++        {**geometry, "RECORD_WIDTH": 16, "SCALE": 0.1, "mixed_stride": 1, "a_stride": 1, "b_stride": 1,
++         "state_stride": 1, "slot_stride": 1, "IN_PLACE": False, "PRECOMPUTED": True, "EVICT_STATE": True,
++         "REPLAY_LIMIT": 8}, {"Cursor": torch.int32})
++    assert replay_verify == {"Output", "Delta", "State"}
+     prepare = mutated(gdn_recovery._prepare_inputs,
+         ("Mixed", "A", "B", "ALog", "DtBias", "Starts", "Slots", "NumSeqs", "Queries", "Keys", "Decay", "Beta"),
+         {"KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8, "RECORD_WIDTH": 8,
