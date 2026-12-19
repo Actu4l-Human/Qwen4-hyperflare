@@ -75,15 +75,17 @@
      pub wake_on_request: Option<bool>,
 --- a/helios/src/cache.rs
 +++ b/helios/src/cache.rs
-@@ -68,6 +68,7 @@
+@@ -68,6 +68,9 @@
  /// Reuse priority multiplier for cross-request reused checkpoints in GDSF
  /// eviction ordering (`f = 4` for reused entries, `1` for un-reused entries).
  const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 +const PROVEN_FORK_PRIORITY_MULTIPLIER: u128 = 8;
++// Bound the optional-capture lease even on servers with large snapshot pools.
++const MAX_FORK_LEASE_EPOCHS: u64 = 8;
  
  /// Cold-start prefill cost fallback (8,000 tokens/s = 125,000 ns/token) used
  /// when a checkpoint is published before prefill graphs have been measured.
-@@ -99,12 +100,19 @@
+@@ -99,12 +102,24 @@
      role: RetentionRole,
      preserve_boundary: bool,
      reused: bool,
@@ -96,14 +98,19 @@
  
 +#[derive(Clone, Copy, Debug)]
 +enum AdaptiveFork {
-+    Learning { creator: Option<PrefixKey>, first: Option<PrefixKey> },
-+    Proven,
++    Learning {
++        creator: PrefixKey,
++        first: Option<PrefixKey>,
++    },
++    Proven {
++        restored_epoch: u64,
++    },
 +}
 +
  impl Checkpoint {
      pub fn retention_rank(&self) -> RetentionRank {
          RetentionRank {
-@@ -138,6 +146,10 @@
+@@ -138,6 +153,10 @@
          self.ready
      }
  
@@ -114,20 +121,20 @@
      pub fn pin_count(&self) -> u64 {
          self.pins
      }
-@@ -395,7 +407,11 @@
+@@ -395,7 +414,11 @@
  
      /// Whether a checkpoint carries cross-request reuse protection weight.
      fn is_protected(&self, node: &Checkpoint) -> bool {
 -        node.reused
 +        match node.adaptive_fork {
-+            Some(AdaptiveFork::Proven) => true,
++            Some(AdaptiveFork::Proven { .. }) => true,
 +            Some(AdaptiveFork::Learning { .. }) => false,
 +            None => node.reused,
 +        }
      }
  
      fn node_span_tokens(&self, node: &Checkpoint) -> u64 {
-@@ -446,10 +462,11 @@
+@@ -446,10 +469,11 @@
          if miss == 0 {
              return 0;
          }
@@ -136,55 +143,69 @@
 -        } else {
 -            1
 +        let mult = match node.adaptive_fork {
-+            Some(AdaptiveFork::Proven) => PROVEN_FORK_PRIORITY_MULTIPLIER,
++            Some(AdaptiveFork::Proven { .. }) => PROVEN_FORK_PRIORITY_MULTIPLIER,
 +            Some(AdaptiveFork::Learning { .. }) => 1,
 +            None if node.reused => REUSE_PRIORITY_MULTIPLIER,
 +            None => 1,
          };
          let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
          let density = u128::from(miss).saturating_mul(mult) / freed;
-@@ -504,6 +521,40 @@
+@@ -504,6 +528,54 @@
          Ok(())
      }
  
-+    pub(crate) fn mark_adaptive_fork(&mut self, id: CheckpointId, creator: Option<PrefixKey>) {
-+        self.nodes.get_mut(&id).unwrap().adaptive_fork = Some(AdaptiveFork::Learning {
-+            creator,
-+            first: None,
-+        });
++    pub(crate) fn mark_adaptive_fork(&mut self, id: CheckpointId, creator: PrefixKey) {
++        let node = self.nodes.get_mut(&id).unwrap();
++        // Even before proof, compaction would destroy the recurrent state at the fork.
++        // Charge its ordinary miss cost, but do not add an eviction weight or lease yet.
++        node.preserve_boundary = true;
++        node.adaptive_fork = Some(AdaptiveFork::Learning { creator, first: None });
 +    }
 +
-+    /// Only successful restores contribute, and only distinct continuations
-+    /// beyond the creator's branch establish repeated value for this fork.
++    /// Only confirmed cache restores count. A readmission refreshes recency
++    /// without counting as another branch witness.
 +    pub(crate) fn record_adaptive_restore(
 +        &mut self,
 +        id: CheckpointId,
-+        branch: Option<PrefixKey>,
-+    ) -> bool {
++        use_epoch: u64,
++        history: &PrefixHistory,
++        learn: bool,
++    ) -> Result<bool> {
++        // Keep the demand rank tied to the admission's epoch. In particular, a
++        // late restore must not push it above an already-admitted preemption owner.
++        self.touch(id, use_epoch)?;
 +        let node = self.nodes.get_mut(&id).unwrap();
-+        let Some(AdaptiveFork::Learning { creator: Some(creator), first }) = node.adaptive_fork.as_mut() else {
-+            return false;
-+        };
-+        let Some(branch) = branch.filter(|branch| *branch != *creator) else {
-+            return false;
-+        };
-+        match first {
-+            None => *first = Some(branch),
-+            Some(first) if *first == branch => {}
-+            Some(_) => {
-+                node.adaptive_fork = Some(AdaptiveFork::Proven);
-+                // Compaction transfers KV pages but destroys this fork's recurrent state.
-+                node.preserve_boundary = true;
-+                return true;
++        match node.adaptive_fork.as_mut() {
++            Some(AdaptiveFork::Proven { restored_epoch }) => *restored_epoch = self.clock,
++            Some(AdaptiveFork::Learning { creator, first }) if learn => {
++                // A prompt shorter than the creator's witness supplies no evidence.
++                // Longer prompts must still compare at the creator's exact length.
++                let Some(branch) = history
++                    .key_at(creator.consumed_tokens)
++                    .filter(|branch| branch != creator)
++                else {
++                    return Ok(false);
++                };
++                match first {
++                    None => *first = Some(branch),
++                    Some(first) if *first == branch => {}
++                    Some(_) => {
++                        node.adaptive_fork = Some(AdaptiveFork::Proven {
++                            restored_epoch: self.clock,
++                        });
++                        return Ok(true);
++                    }
++                }
 +            }
++            _ => {}
 +        }
-+        false
++        Ok(false)
 +    }
 +
      pub fn promote(&mut self, id: CheckpointId, role: RetentionRole, use_epoch: u64) -> Result<()> {
          self.touch(id, use_epoch)?;
          let node = self.nodes.get_mut(&id).unwrap();
-@@ -632,7 +683,9 @@
+@@ -632,7 +704,9 @@
          }
          let inherited_reuse = proposal.parent.is_some_and(|parent_id| {
              let parent = &self.nodes[&parent_id];
@@ -195,7 +216,7 @@
          });
          let next_id = self
              .next_id
-@@ -658,6 +711,7 @@
+@@ -658,6 +732,7 @@
              role,
              preserve_boundary: false,
              reused: inherited_reuse,
@@ -203,6 +224,96 @@
              prefill_ns: cost.prefill_ns,
              snapshot_backing_pages: cost.snapshot_backing_pages,
              host_restore_ns: cost.host_restore_ns,
+@@ -1146,9 +1221,18 @@
+         immediate: bool,
+         protected_cost_budget_ns: Option<u64>,
+         track_role_preserving: bool,
++        respect_fork_lease: bool,
+     ) -> impl Iterator<Item = (&Checkpoint, u64, bool)> {
++        let lease = u64::from(self.snapshot_capacity).min(MAX_FORK_LEASE_EPOCHS);
+         self.eviction_candidates()
+             .filter(move |node| {
++                // Only optional capture quotes defer to the lease. Use the current
++                // clock, not the quoting request's possibly old admission epoch.
++                !(respect_fork_lease
++                    && matches!(node.adaptive_fork, Some(AdaptiveFork::Proven { restored_epoch })
++                        if self.clock.saturating_sub(restored_epoch) <= lease))
++            })
++            .filter(move |node| {
+                 below.is_none_or(|rank| {
+                     (node.retention_rank(), node.id.value()) < (rank, self.next_id)
+                 })
+@@ -1183,6 +1267,7 @@
+         below: Option<RetentionRank>,
+         immediate: bool,
+         protected_token_budget: Option<u64>,
++        respect_fork_lease: bool,
+     ) -> impl Iterator<Item = SnapshotId> {
+         let track_role_preserving = below.is_some() && protected_token_budget.is_some();
+         self.eligible_eviction_candidates(
+@@ -1190,6 +1275,7 @@
+             immediate,
+             protected_token_budget,
+             track_role_preserving,
++            respect_fork_lease,
+         )
+         .map(|(node, _, _)| node.snapshot)
+     }
+@@ -1199,9 +1285,10 @@
+         below: Option<RetentionRank>,
+         immediate: bool,
+         protected_token_budget: Option<u64>,
++        respect_fork_lease: bool,
+         mut priority: impl FnMut(&Checkpoint, bool, bool) -> K,
+     ) -> Option<(CheckpointId, u64)> {
+-        self.eligible_eviction_candidates(below, immediate, protected_token_budget, true)
++        self.eligible_eviction_candidates(below, immediate, protected_token_budget, true, respect_fork_lease)
+             .min_by_key(|(node, cost, role_preserving)| {
+                 let spends_protected_budget = protected_token_budget.is_some() && *cost > 0;
+                 (
+@@ -1218,9 +1305,10 @@
+         below: Option<RetentionRank>,
+         immediate: bool,
+         protected_token_budget: Option<u64>,
++        respect_fork_lease: bool,
+         priority: impl FnMut(&Checkpoint, bool, bool) -> K,
+     ) -> Option<(CheckpointId, u64)> {
+-        self.select_eviction_candidate(below, immediate, protected_token_budget, priority)
++        self.select_eviction_candidate(below, immediate, protected_token_budget, respect_fork_lease, priority)
+     }
+ 
+     pub(crate) fn eviction_candidate_within_budget(
+@@ -1228,11 +1316,13 @@
+         below: Option<RetentionRank>,
+         immediate: bool,
+         protected_token_budget: Option<u64>,
++        respect_fork_lease: bool,
+     ) -> Option<(CheckpointId, u64)> {
+         self.select_eviction_candidate(
+             below,
+             immediate,
+             protected_token_budget,
++            respect_fork_lease,
+             |node, role_preserving, spends_protected_budget| {
+                 (
+                     spends_protected_budget,
+@@ -1247,7 +1337,7 @@
+         below: Option<RetentionRank>,
+         immediate: bool,
+     ) -> Option<CheckpointId> {
+-        self.eviction_candidate_within_budget(below, immediate, None)
++        self.eviction_candidate_within_budget(below, immediate, None, false)
+             .map(|(id, _)| id)
+     }
+ 
+@@ -1284,6 +1374,7 @@
+                     None,
+                     false,
+                     None,
++                    false,
+                     |node, role_preserving, spends_protected_budget| {
+                         let can_free_page = (node.child_count == 0 && !node.tail_pages.is_empty())
+                             || node.snapshot_backing_pages > 0;
 --- a/helios/src/cache/lifecycle_tests.rs
 +++ b/helios/src/cache/lifecycle_tests.rs
 @@ -79,6 +79,7 @@
@@ -215,7 +326,7 @@
                                  host_restore_ns: node.host_restore_ns,
 --- a/helios/src/cache/tests.rs
 +++ b/helios/src/cache/tests.rs
-@@ -1770,6 +1770,28 @@
+@@ -1770,6 +1770,76 @@
  }
  
  #[test]
@@ -225,25 +336,106 @@
 +    let cold = created(&mut cache, &history(10, 1000), &proposal(None, 640, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1, 0));
 +    let cost = CheckpointCost { prefill_ns: 2_000_000, ..Default::default() };
 +    let fork = cache.publish_with_retention_and_cost(&stem, &proposal(None, 64, &[0], 0, 0), RetentionRole::Message, 1, false, cost).unwrap().id();
-+    let branch = |token| {
++    let branch = |tail: &[u32]| {
 +        let mut h = stem.clone();
-+        h.append(&[token], &[]).unwrap();
-+        h.key_at(65)
++        h.append(tail, &[]).unwrap();
++        h
 +    };
-+    cache.mark_adaptive_fork(fork, branch(1));
-+    assert!(!cache.record_adaptive_restore(fork, branch(1)));
-+    assert!(!cache.record_adaptive_restore(fork, branch(2)));
-+    assert!(!cache.record_adaptive_restore(fork, branch(2)));
++    cache.mark_adaptive_fork(fork, branch(&[1, 0]).key_at(66).unwrap());
++    for tail in [&[2][..], &[1, 0, 8], &[1, 0, 9]] {
++        assert!(!cache.record_adaptive_restore(fork, 1, &branch(tail), true).unwrap());
++    }
++    assert!(!cache.record_adaptive_restore(fork, 1, &branch(&[2, 0]), true).unwrap());
++    assert!(!cache.record_adaptive_restore(fork, 1, &branch(&[3, 0]), false).unwrap());
++    assert!(!cache.record_adaptive_restore(fork, 1, &branch(&[2, 0, 8]), true).unwrap());
 +    assert_eq!(cache.eviction_candidate(None, false), Some(fork));
-+    assert!(cache.record_adaptive_restore(fork, branch(3)));
-+    assert!(!cache.record_adaptive_restore(fork, branch(4)));
++    assert!(cache.record_adaptive_restore(fork, 1, &branch(&[3, 0, 8]), true).unwrap());
++    assert!(!cache.record_adaptive_restore(fork, 1, &branch(&[4, 0]), true).unwrap());
 +    assert_eq!(cache.eviction_candidate(None, false), Some(cold));
++}
++
++#[test]
++fn shared_prefix_learning_fork_is_not_zero_cost_compaction() {
++    let mut cache = cache();
++    let stem = history(2, 100);
++    let cold = created(&mut cache, &history(1, 1_000), &proposal(None, 64, &[2], 2, 0));
++    let fork = cache.publish_with_retention(&stem, &proposal(None, 64, &[0], 0, 0), RetentionRole::Message, 1).unwrap().id();
++    cache.mark_adaptive_fork(fork, stem.key_at(128).unwrap());
++    cache.publish_with_retention(&stem, &proposal(Some(fork), 128, &[1], 1, 0), RetentionRole::Anchor, 1).unwrap();
++    let rank = RetentionRank { use_epoch: 2, role: RetentionRole::Message, consumed_tokens: 128 };
++    assert_eq!(cache.eviction_candidate_within_budget(Some(rank), true, Some(0), true), None);
++    assert_eq!(cache.eviction_candidate(None, false), Some(cold));
++}
++
++#[test]
++fn shared_prefix_proven_lease_expires_and_does_not_block_required_eviction() {
++    let mut cache = PrefixCheckpointCache::new([7; 32], 1, 1, 64).unwrap();
++    let creator = history(1, 100);
++    let branch = |token| {
++        let mut h = creator.clone();
++        h.append(&[token], &[]).unwrap();
++        h
++    };
++    let epoch = cache.new_use_epoch().unwrap();
++    let fork = cache.publish_with_retention(&creator, &proposal(None, 64, &[0], 0, 0), RetentionRole::Message, epoch).unwrap().id();
++    cache.mark_adaptive_fork(fork, branch(1).key_at(65).unwrap());
++    assert!(!cache.record_adaptive_restore(fork, epoch, &branch(2), true).unwrap());
++    let rank = RetentionRank {
++        use_epoch: cache.new_use_epoch().unwrap(),
++        role: RetentionRole::Anchor,
++        consumed_tokens: 64,
++    };
++    assert_eq!(cache.evictable_snapshots(Some(rank), true, None, true).next(), Some(SnapshotId(0)));
++    assert!(cache.record_adaptive_restore(fork, epoch, &branch(3), true).unwrap());
++    assert_eq!(cache.evictable_snapshots(Some(rank), true, None, true).next(), None);
++    assert_eq!(cache.evictable_snapshots(Some(rank), true, None, false).next(), Some(SnapshotId(0)));
++    assert_eq!(cache.clone().evict(EvictionTarget { pages: 1, snapshots: 1 }).retired[0].checkpoint, fork);
++    cache.new_use_epoch().unwrap();
++    assert!(!cache.record_adaptive_restore(fork, epoch, &branch(1), false).unwrap());
++    cache.new_use_epoch().unwrap();
++    let rank = RetentionRank { use_epoch: cache.clock, ..rank };
++    assert_eq!(cache.evictable_snapshots(Some(rank), true, None, true).next(), None);
++    cache.new_use_epoch().unwrap();
++    assert_eq!(cache.evictable_snapshots(Some(rank), true, None, true).next(), Some(SnapshotId(0)));
 +}
 +
 +#[test]
  fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes() {
      let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
      // Long coding session: 4 pages, quadratic prefill cost (400 ms -> 100 ms/page).
+@@ -2009,7 +2079,7 @@
+     let (mut normal, normal_root, _normal_child) = anchor_chain(0, false);
+     assert!(!normal.checkpoint(normal_root).unwrap().preserves_boundary());
+     assert_eq!(
+-        normal.eviction_candidate_within_budget(Some(rank), true, Some(64)),
++        normal.eviction_candidate_within_budget(Some(rank), true, Some(64), true),
+         Some((normal_root, 0)),
+         "normal non-reasoning Anchor -> Anchor must remain cost-0 role-preserving"
+     );
+@@ -2026,12 +2096,12 @@
+     let epoch3_cost = (512 * FALLBACK_NS_PER_TOKEN) / 3;
+     let epoch10_cost = (512 * FALLBACK_NS_PER_TOKEN) / 10;
+     assert_eq!(
+-        preserved.eviction_candidate_within_budget(Some(rank), true, Some(tight_budget)),
++        preserved.eviction_candidate_within_budget(Some(rank), true, Some(tight_budget), true),
+         None,
+         "preserved boundary Anchor -> Anchor must not compact at cost 0 under tight budget"
+     );
+     assert_eq!(
+-        preserved.eviction_candidate_within_budget(Some(rank), true, Some(epoch3_cost)),
++        preserved.eviction_candidate_within_budget(Some(rank), true, Some(epoch3_cost), true),
+         Some((pres_root, epoch3_cost)),
+         "preserved boundary Anchor must compact once budget covers its age-discounted cost"
+     );
+@@ -2041,7 +2111,7 @@
+         ..rank
+     };
+     assert_eq!(
+-        preserved.eviction_candidate_within_budget(Some(aged_rank), true, Some(tight_budget)),
++        preserved.eviction_candidate_within_budget(Some(aged_rank), true, Some(tight_budget), true),
+         Some((pres_root, epoch10_cost))
+     );
+     // Mandatory eviction (unbudgeted) still compacts cleanly.
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -19,6 +19,7 @@
@@ -254,7 +446,7 @@
  mod sharing;
  mod utility;
  pub use utility::ValueRate;
-@@ -211,6 +212,10 @@
+@@ -211,6 +212,11 @@
      pub checkpoint_skip_unknown_cost: u64,
      pub checkpoint_skip_work_budget: u64,
      pub checkpoint_skip_storage: u64,
@@ -262,10 +454,11 @@
 +    pub checkpoint_shared_prefix_captures: u64,
 +    pub checkpoint_shared_prefix_restores: u64,
 +    pub checkpoint_shared_prefix_promotions: u64,
++    pub checkpoint_shared_prefix_skip_storage: u64,
      pub checkpoint_extra_work_ns: u64,
      pub checkpoint_anchor_guards: usize,
  }
-@@ -332,6 +337,8 @@
+@@ -332,6 +338,8 @@
      anchor_guard: Option<SnapshotId>,
      checkpoint_capture: Option<checkpoints::ArmedCapture>,
      checkpoint_copy_ns: u64,
@@ -274,7 +467,7 @@
      message_snapshot: Option<SnapshotId>,
      prompt_snapshot: Option<SnapshotId>,
      boundary_capture: Option<BoundaryCapture>,
-@@ -901,6 +908,7 @@
+@@ -901,6 +909,7 @@
      policy: PolicyConfig,
      candidates: std::cell::RefCell<Vec<policy::Candidate>>,
      checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
@@ -282,7 +475,7 @@
      stats: SchedulerStats,
      speculative_widths: Vec<usize>,
      speculative_fixed_width: Option<usize>,
-@@ -1020,6 +1028,7 @@
+@@ -1020,6 +1029,7 @@
              policy: PolicyConfig::default(),
              candidates: policy::scratch(),
              checkpoint_selections: Default::default(),
@@ -290,18 +483,28 @@
              stats: SchedulerStats::default(),
              speculative_widths: Vec::new(),
              speculative_fixed_width: None,
-@@ -3049,7 +3058,9 @@
+@@ -2727,7 +2737,7 @@
+         let unused = std::mem::take(&mut request.reserved_pages);
+         self.extend_free_pages(unused);
+         let gain_ns = self.checkpoint_span_prefill_ns(prefix_tokens, consumed_tokens);
+-        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_ns))? {
++        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_ns), preempted)? {
+             let request = self.request_mut(handle)?;
+             request.terminal_snapshot = Some(snapshot);
+             request.phase = RequestPhase::Snapshot;
+@@ -3049,7 +3059,10 @@
          };
          checkpoints.clear_reservations();
          let demand_epoch = checkpoints.demand_epoch;
 -        if let Some(id) = lookup.checkpoint {
++        // An adaptive lookup is not proof of GPU reuse: refresh it only after Restore.
 +        if let Some(id) = lookup.checkpoint
 +            && !self.cache.checkpoint(id)?.is_adaptive_fork()
 +        {
              if fresh_admission {
                  self.cache.touch_hit(id, demand_epoch)?;
              } else {
-@@ -3057,6 +3068,11 @@
+@@ -3057,6 +3070,11 @@
              }
          }
          let message_boundaries = spec.message_boundaries;
@@ -313,7 +516,7 @@
          self.slots[slot].generation = generation;
          self.slots[slot].request = Some(LiveRequest {
              image_slot: None,
-@@ -3102,6 +3118,8 @@
+@@ -3102,6 +3120,8 @@
              anchor_guard: None,
              checkpoint_capture: None,
              checkpoint_copy_ns: 0,
@@ -322,22 +525,31 @@
              message_snapshot: None,
              prompt_snapshot: None,
              boundary_capture: None,
-@@ -3428,6 +3446,36 @@
+@@ -3428,6 +3448,45 @@
          self.stats.host_lookups += 1;
      }
  
-+    fn observe_shared_prefix(&mut self, handle: RequestHandle) -> Result<()> {
++    fn observe_shared_prefix(&mut self, handle: RequestHandle, restored_prefix: bool) -> Result<()> {
 +        let request = self.slots[handle.slot as usize].request.as_mut().unwrap();
-+        let prompt = request.prompt_tokens;
-+        let prefix = request.prefix_tokens;
-+        if let Some(id) = request.prefix
++        let learn = std::mem::take(&mut request.observe_shared_prefix);
++        if restored_prefix
++            && let Some(id) = request.prefix
 +            && self.cache.checkpoint(id)?.is_adaptive_fork()
 +        {
-+            self.cache.touch(id, request.checkpoints.demand_epoch)?;
-+            let branch = shared_prefix::branch_key(&request.history, prefix, prompt);
++            let promoted = self.cache.record_adaptive_restore(
++                id,
++                request.checkpoints.demand_epoch,
++                &request.history,
++                learn,
++            )?;
 +            self.stats.checkpoint_shared_prefix_restores += 1;
-+            self.stats.checkpoint_shared_prefix_promotions += u64::from(self.cache.record_adaptive_restore(id, branch));
++            self.stats.checkpoint_shared_prefix_promotions += u64::from(promoted);
 +        }
++        if !learn {
++            return Ok(());
++        }
++        let prompt = request.prompt_tokens;
++        let prefix = request.prefix_tokens;
 +        let Some(media) = request.shared_prefix_media.take() else {
 +            // A generic API caller supplied conditioning without giving us the
 +            // media spans; don't create an endpoint in unknown input geometry.
@@ -359,7 +571,7 @@
      /// Keep model-declared bidirectional spans inside one prefill submission.
      pub fn set_prefill_spans(
          &mut self,
-@@ -3666,6 +3714,9 @@
+@@ -3666,6 +3725,9 @@
          );
          request.conditioned_inputs_ready = inputs.is_empty();
          request.checkpoints.retain_window_ends(windows.iter().map(|window| window.prefill_end));
@@ -369,19 +581,35 @@
          request.conditioned_windows = windows;
          Ok(())
      }
-@@ -4593,6 +4644,11 @@
+@@ -4541,6 +4603,7 @@
+         let mut boundaries = Vec::new();
+         let mut captures = Vec::new();
+         let mut window_snapshots = Vec::new();
++        let shared_prefix_checkpoints = self.policy.shared_prefix_checkpoints;
+         for (row, lane) in step.lanes.iter().enumerate() {
+             let kind = step.lane_kind(row);
+             let record = &records[lane.request.slot as usize];
+@@ -4586,6 +4649,7 @@
+                     if kind == GraphKind::AudioEncode {
+                         request.audio_encode_pending = false;
+                     }
++                    let restored_prefix = kind == GraphKind::Restore && !request.window_restore;
+                     if kind == GraphKind::Restore && request.window_restore {
+                         request.window_restore = false;
+                         if request.conditioned_windows.len() == 1 {
+@@ -4593,6 +4657,11 @@
                          }
                      }
                      request.phase = request.prompt_phase();
-+                    if matches!(kind, GraphKind::Init | GraphKind::Restore)
-+                        && std::mem::take(&mut request.observe_shared_prefix)
++                    if (restored_prefix && shared_prefix_checkpoints)
++                        || (kind == GraphKind::Init && request.observe_shared_prefix)
 +                    {
-+                        self.observe_shared_prefix(lane.request)?;
++                        self.observe_shared_prefix(lane.request, restored_prefix)?;
 +                    }
                  }
                  if was_terminal_cleanup {
                      self.costs.clear_cold_seed_backoff();
-@@ -4800,6 +4856,7 @@
+@@ -4800,6 +4869,7 @@
                          request.checkpoints.reserve_copy(copy_ns - capture.copy_ns);
                      }
                      request.checkpoint_copy_ns = copy_ns;
@@ -389,17 +617,18 @@
                      Some(capture.snapshot)
                  } else {
                      self.request_mut(handle)?.checkpoints.refund_copy(capture.copy_ns);
-@@ -4884,6 +4941,9 @@
+@@ -4884,6 +4954,10 @@
          let preserve_boundary = capture.role == RetentionRole::Anchor
              && request.preserve_message_anchor
              && capture.consumed_tokens < request.prompt_tokens as u64;
 +        let adaptive_branch = request.checkpoints.is_shared_capture().then(|| {
 +            shared_prefix::branch_key(&history, capture.consumed_tokens, request.prompt_tokens)
-+        });
++                .ok_or("adaptive capture is missing its continuation witness")
++        }).transpose()?;
          let result = self.cache.publish_with_retention_and_cost(
              &history,
              &proposal,
-@@ -4899,6 +4959,10 @@
+@@ -4899,6 +4973,10 @@
              if !ready {
                  return Err("completed boundary copy was not GPU-ready".into());
              }
@@ -410,7 +639,7 @@
              self.record_publication(id);
              self.cache.pin(id)?;
              if let Some(parent) = self.request(handle)?.prefix {
-@@ -4950,6 +5014,7 @@
+@@ -4950,6 +5028,7 @@
              BoundaryKind::ConditionedWindow => unreachable!(),
          }
          request.boundary_capture = None;
@@ -418,22 +647,473 @@
          request.phase = if capture.resume == RequestPhase::Snapshot {
              RequestPhase::Finishing
          } else {
+--- a/helios/src/scheduler/cache_memory.rs
++++ b/helios/src/scheduler/cache_memory.rs
+@@ -60,6 +60,15 @@
+     }
+ }
+ 
++// A required quote still obeys the caller's rank, budget, readiness and pin
++// rules; only the short adaptive-fork lease is specific to optional captures.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct SnapshotEviction {
++    rank: crate::cache::RetentionRank,
++    protected_token_budget: Option<u64>,
++    optional: bool,
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(super) struct SnapshotQuote {
+     pub(super) snapshots: Vec<SnapshotId>,
+@@ -67,8 +76,7 @@
+     planned_rows: usize,
+     witness: Vec<SnapshotId>,
+     keep_pages: usize,
+-    rank: crate::cache::RetentionRank,
+-    protected_token_budget: Option<u64>,
++    eviction: SnapshotEviction,
+ }
+ 
+ /// Read-only snapshot-pool simulation that advances across lanes of one step so
+@@ -106,40 +114,56 @@
+         rank: crate::cache::RetentionRank,
+         protected_token_budget: Option<u64>,
+     ) -> Option<SnapshotQuote> {
++        self.quote_snapshots_preserving_with_eviction(
++            rows,
++            planned_rows,
++            keep_pages,
++            SnapshotEviction { rank, protected_token_budget, optional: true },
++        )
++    }
++
++    fn quote_snapshots_preserving_with_eviction(
++        &self,
++        rows: usize,
++        planned_rows: usize,
++        keep_pages: usize,
++        eviction: SnapshotEviction,
++    ) -> Option<SnapshotQuote> {
+         if rows > planned_rows {
+             return None;
+         }
+         if rows == planned_rows {
+-            return self.quote_or_simulate(rows, keep_pages, rank, protected_token_budget, None);
++            return self.quote_or_simulate(rows, keep_pages, eviction, None);
+         }
+-        let future = self.quote_or_simulate(
+-            planned_rows,
+-            keep_pages,
+-            rank,
+-            protected_token_budget,
+-            None,
+-        )?;
++        let future = self.quote_or_simulate(planned_rows, keep_pages, eviction, None)?;
+         let candidates = future.snapshots.iter().copied().collect();
+-        let mut current = self.quote_or_simulate(
+-            rows,
+-            keep_pages,
+-            rank,
+-            protected_token_budget,
+-            Some(&candidates),
+-        )?;
++        let mut current = self.quote_or_simulate(rows, keep_pages, eviction, Some(&candidates))?;
+         current.planned_rows = planned_rows;
+         current.witness = future.snapshots;
+         Some(current)
+     }
+ 
++    pub(super) fn quote_required_snapshot(
++        &self,
++        planned_rows: usize,
++        rank: crate::cache::RetentionRank,
++        protected_token_budget: Option<u64>,
++    ) -> Option<SnapshotQuote> {
++        self.quote_snapshots_preserving_with_eviction(
++            1,
++            planned_rows,
++            0,
++            SnapshotEviction { rank, protected_token_budget, optional: false },
++        )
++    }
++
+     /// Read-only zero-eviction fast path: select snapshots directly from the current pool
+     /// state without cloning the pool when enough free snapshots and backing pages exist.
+     fn try_select_immediate(
+         &self,
+         rows: usize,
+         keep_pages: usize,
+-        rank: crate::cache::RetentionRank,
+-        protected_token_budget: Option<u64>,
++        eviction: SnapshotEviction,
+         allowed: Option<&BTreeSet<SnapshotId>>,
+     ) -> Option<SnapshotQuote> {
+         let keep_pages = keep_pages.max(self.scheduler.decode_growth_pages());
+@@ -163,8 +187,7 @@
+             victims: Vec::new(),
+             planned_rows: rows,
+             keep_pages,
+-            rank,
+-            protected_token_budget,
++            eviction,
+         })
+     }
+ 
+@@ -172,18 +195,17 @@
+         &self,
+         rows: usize,
+         keep_pages: usize,
+-        rank: crate::cache::RetentionRank,
+-        protected_token_budget: Option<u64>,
++        eviction: SnapshotEviction,
+         allowed: Option<&BTreeSet<SnapshotId>>,
+     ) -> Option<SnapshotQuote> {
+         if let Some(quote) =
+-            self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, allowed)
++            self.try_select_immediate(rows, keep_pages, eviction, allowed)
+         {
+             return Some(quote);
+         }
+         if self
+             .cache
+-            .evictable_snapshots(Some(rank), true, protected_token_budget)
++            .evictable_snapshots(Some(eviction.rank), true, eviction.protected_token_budget, eviction.optional)
+             .next()
+             .is_none()
+         {
+@@ -194,8 +216,7 @@
+         self.clone().simulate_quote_after_check(
+             rows,
+             keep_pages,
+-            rank,
+-            protected_token_budget,
++            eviction,
+             allowed,
+             true,
+         )
+@@ -256,8 +277,7 @@
+         mut self,
+         rows: usize,
+         keep_pages: usize,
+-        rank: crate::cache::RetentionRank,
+-        protected_token_budget: Option<u64>,
++        eviction: SnapshotEviction,
+         allowed: Option<&BTreeSet<SnapshotId>>,
+         already_checked_immediate: bool,
+     ) -> Option<SnapshotQuote> {
+@@ -266,7 +286,7 @@
+         let scheduler = self.scheduler;
+         let keep_pages = keep_pages.max(scheduler.decode_growth_pages());
+         let mut victims = Vec::new();
+-        let mut remaining_budget = protected_token_budget;
++        let mut remaining_budget = eviction.protected_token_budget;
+         let mut scratch = scheduler.freeable_prefix_scratch.borrow_mut();
+         let mut prefix_state: Option<bool> = None;
+         let mut check_now = !already_checked_immediate;
+@@ -275,8 +295,7 @@
+                 && let Some(mut quote) = self.try_select_immediate(
+                     rows,
+                     keep_pages,
+-                    rank,
+-                    protected_token_budget,
++                    eviction,
+                     allowed,
+                 )
+             {
+@@ -292,7 +311,7 @@
+                     None => {
+                         let evictable_count = self
+                             .cache
+-                            .evictable_snapshots(Some(rank), true, remaining_budget)
++                            .evictable_snapshots(Some(eviction.rank), true, remaining_budget, eviction.optional)
+                             .count();
+                         if evictable_count == 0 {
+                             return None;
+@@ -306,7 +325,7 @@
+                             total_owned,
+                             evictable_count,
+                             self.cache
+-                                .evictable_snapshots(Some(rank), true, remaining_budget),
++                                .evictable_snapshots(Some(eviction.rank), true, remaining_budget, eviction.optional),
+                             0,
+                             std::iter::empty(),
+                         );
+@@ -316,9 +335,10 @@
+                 };
+                 let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                 self.cache.eviction_candidate_with_priority(
+-                    Some(rank),
++                    Some(eviction.rank),
+                     true,
+                     remaining_budget,
++                    eviction.optional,
+                     |node, role_preserving, spends_protected_budget| {
+                         page_pressure_victim_priority(
+                             &self.cache,
+@@ -332,7 +352,7 @@
+                 )?
+             } else {
+                 self.cache
+-                    .eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
++                    .eviction_candidate_within_budget(Some(eviction.rank), true, remaining_budget, eviction.optional)?
+             };
+             let (evicted_snapshot, invalidates_prefix) = {
+                 let node = self.cache.checkpoint(id).ok()?;
+@@ -739,33 +759,44 @@
+         rank: crate::cache::RetentionRank,
+         protected_token_budget: Option<u64>,
+     ) -> Option<SnapshotQuote> {
++        self.quote_snapshots_preserving_with_eviction(
++            rows,
++            planned_rows,
++            keep_pages,
++            SnapshotEviction { rank, protected_token_budget, optional: true },
++        )
++    }
++
++    pub(super) fn quote_required_snapshot(
++        &self,
++        planned_rows: usize,
++        rank: crate::cache::RetentionRank,
++        protected_token_budget: Option<u64>,
++    ) -> Option<SnapshotQuote> {
++        self.quote_snapshots_preserving_with_eviction(
++            1,
++            planned_rows,
++            0,
++            SnapshotEviction { rank, protected_token_budget, optional: false },
++        )
++    }
++
++    fn quote_snapshots_preserving_with_eviction(
++        &self,
++        rows: usize,
++        planned_rows: usize,
++        keep_pages: usize,
++        eviction: SnapshotEviction,
++    ) -> Option<SnapshotQuote> {
+         if rows > planned_rows {
+             return None;
+         }
+         if rows == planned_rows {
+-            return self.simulate_snapshot_quote(
+-                rows,
+-                keep_pages,
+-                rank,
+-                protected_token_budget,
+-                None,
+-            );
++            return self.simulate_snapshot_quote(rows, keep_pages, eviction, None);
+         }
+-        let future = self.simulate_snapshot_quote(
+-            planned_rows,
+-            keep_pages,
+-            rank,
+-            protected_token_budget,
+-            None,
+-        )?;
++        let future = self.simulate_snapshot_quote(planned_rows, keep_pages, eviction, None)?;
+         let candidates = future.snapshots.iter().copied().collect();
+-        let mut current = self.simulate_snapshot_quote(
+-            rows,
+-            keep_pages,
+-            rank,
+-            protected_token_budget,
+-            Some(&candidates),
+-        )?;
++        let mut current = self.simulate_snapshot_quote(rows, keep_pages, eviction, Some(&candidates))?;
+         current.planned_rows = planned_rows;
+         current.witness = future.snapshots;
+         Some(current)
+@@ -775,8 +806,7 @@
+         &self,
+         rows: usize,
+         keep_pages: usize,
+-        rank: crate::cache::RetentionRank,
+-        protected_token_budget: Option<u64>,
++        eviction: SnapshotEviction,
+         allowed: Option<&BTreeSet<SnapshotId>>,
+     ) -> Option<SnapshotQuote> {
+         #[cfg(test)]
+@@ -806,8 +836,7 @@
+                 victims: Vec::new(),
+                 planned_rows: rows,
+                 keep_pages,
+-                rank,
+-                protected_token_budget,
++                eviction,
+             });
+         }
+         let pool = SnapshotQuotePool {
+@@ -823,8 +852,7 @@
+         pool.simulate_quote_after_check(
+             rows,
+             keep_pages,
+-            rank,
+-            protected_token_budget,
++            eviction,
+             allowed,
+             true,
+         )
+@@ -890,12 +918,11 @@
+         quote: &SnapshotQuote,
+     ) -> Result<Option<Vec<SnapshotId>>> {
+         if self
+-            .quote_snapshots_preserving_with_budget(
++            .quote_snapshots_preserving_with_eviction(
+                 quote.snapshots.len(),
+                 quote.planned_rows,
+                 quote.keep_pages,
+-                quote.rank,
+-                quote.protected_token_budget,
++                quote.eviction,
+             )
+             .as_ref()
+             != Some(quote)
+@@ -913,14 +940,19 @@
+         &mut self,
+         rank: crate::cache::RetentionRank,
+         protected_token_budget: Option<u64>,
++        preempted: bool,
+     ) -> Result<Option<SnapshotId>> {
+         if self.snapshot_pages.is_empty() {
+             if let Some(id) = self.reserve_snapshot(0) {
+                 return Ok(Some(id));
+             }
+         }
+-        let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)
+-        else {
++        let quote = if preempted {
++            self.quote_required_snapshot(1, rank, protected_token_budget)
++        } else {
++            self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)
++        };
++        let Some(quote) = quote else {
+             return Ok(None);
+         };
+         Ok(self
+@@ -1231,7 +1263,7 @@
+         let has_prefix = match *prefix_state {
+             Some(has_prefix) => has_prefix,
+             None => {
+-                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
++                let evictable_count = self.cache.evictable_snapshots(None, false, None, false).count();
+                 if evictable_count == 0 {
+                     return EvictionReport::default();
+                 }
+@@ -1257,7 +1289,7 @@
+                     &self.page_snapshot_refs,
+                     total_owned,
+                     evictable_count,
+-                    self.cache.evictable_snapshots(None, false, None),
++                    self.cache.evictable_snapshots(None, false, None, false),
+                     retiring.len(),
+                     retiring.iter().copied(),
+                 );
+@@ -1271,6 +1303,7 @@
+             None,
+             false,
+             None,
++            false,
+             |node, role_preserving, spends_protected_budget| {
+                 page_pressure_victim_priority(
+                     &self.cache,
+@@ -1333,6 +1366,43 @@
+     }
+ 
+     #[test]
++    fn shared_prefix_lease_blocks_optional_quotes_not_required_ones() {
++        use crate::cache::RetentionRole;
++
++        let mut s = super::super::tests::scheduler(1, 4, 1);
++        s.share_snapshot_pages(&[2..4]).unwrap();
++        let snapshot = s.reserve_snapshot(0).unwrap();
++        let page = s.free_pages.pop_first().unwrap();
++        let make_history = |token| {
++            let mut history = history_fill(1, 64);
++            history.append(&[token], &[]).unwrap();
++            history
++        };
++        let creator = make_history(2);
++        let epoch = s.cache.new_use_epoch().unwrap();
++        let fork = publish_at(&mut s, &creator, None, 64, vec![page], snapshot, RetentionRole::Message, epoch);
++        // Compute a quote first; promotion invalidates it before commit.
++        let rank = crate::cache::RetentionRank {
++            use_epoch: s.cache.new_use_epoch().unwrap(),
++            role: RetentionRole::Anchor,
++            consumed_tokens: 128,
++        };
++        let stale = s.quote_snapshots(1, 0, rank).unwrap();
++        assert_eq!(stale.victims, [fork]);
++        s.cache.mark_adaptive_fork(fork, creator.key_at(65).unwrap());
++        assert!(!s.cache.record_adaptive_restore(fork, epoch, &make_history(3), true).unwrap());
++        assert!(s.cache.record_adaptive_restore(fork, epoch, &make_history(4), true).unwrap());
++
++        assert!(s.quote_snapshots(1, 0, rank).is_none());
++        assert!(s.snapshot_quote_pool().quote_snapshots(1, 0, rank).is_none());
++        assert!(s.apply_snapshot_quote(&stale).unwrap().is_none());
++        assert!(s.cache.checkpoint(fork).is_ok());
++        assert_eq!(s.retain_snapshot(rank, Some(u64::MAX), false).unwrap(), None);
++        assert_eq!(s.retain_snapshot(rank, Some(u64::MAX), true).unwrap(), Some(snapshot));
++        assert!(s.cache.checkpoint(fork).is_err());
++    }
++
++    #[test]
+     fn snapshot_selection_minimizes_newly_excluded_pages_before_id() {
+         let mut s = super::super::tests::scheduler(1, 4, 2);
+         s.share_snapshot_pages(&[0..3, 2..3]).unwrap();
+@@ -1885,14 +1955,13 @@
+                     victims,
+                     planned_rows: rows,
+                     keep_pages,
+-                    rank,
+-                    protected_token_budget: None,
++                    eviction: SnapshotEviction { rank, protected_token_budget: None, optional: true },
+                 });
+             }
+             let page_pressure = !s.snapshot_pages.is_empty() && free_pages.len() < keep_pages;
+             let id = if page_pressure {
+                 let evictable: BTreeSet<SnapshotId> = cache
+-                    .evictable_snapshots(Some(rank), true, None)
++                    .evictable_snapshots(Some(rank), true, None, true)
+                     .collect();
+                 if evictable.is_empty() {
+                     return None;
+@@ -1916,6 +1985,7 @@
+                         Some(rank),
+                         true,
+                         None,
++                        true,
+                         |node, role_preserving, spends_protected_budget| {
+                             let freeable_snap = s
+                                 .snapshot_pages
+@@ -1937,7 +2007,7 @@
+                     )?
+                     .0
+             } else {
+-                cache.eviction_candidate(Some(rank), true)?
++                cache.eviction_candidate_within_budget(Some(rank), true, None, true)?.0
+             };
+             cache.evict_checkpoint(id).ok()?;
+             victims.push(id);
 --- a/helios/src/scheduler/checkpoints.rs
 +++ b/helios/src/scheduler/checkpoints.rs
-@@ -29,6 +29,8 @@
+@@ -29,6 +29,9 @@
      window_ends: Vec<usize>,
      reserved_ns: u64,
      fallback_spent_work: u64,
 +    shared_cut: Option<usize>,
++    shared_storage_skip: Option<usize>,
 +    shared_capture: bool,
      cuts: Vec<Cut>,
  }
  
-@@ -49,8 +51,22 @@
+@@ -49,8 +52,23 @@
      pub(super) fn clear_reservations(&mut self) {
          self.cuts.clear();
          self.reserved_ns = 0;
 +        self.shared_cut = None;
++        self.shared_storage_skip = None;
 +        self.shared_capture = false;
      }
  
@@ -452,7 +1132,7 @@
      pub(super) fn reserve_copy(&mut self, cost: u64) {
          self.reserved_ns = self.reserved_ns.saturating_add(cost);
      }
-@@ -67,6 +83,7 @@
+@@ -67,6 +85,7 @@
      split_ns: u64,
      copy_ns: u64,
      fallback_split_work: u64,
@@ -460,7 +1140,7 @@
  }
  
  #[derive(Clone, Copy, Debug)]
-@@ -75,6 +92,7 @@
+@@ -75,6 +94,7 @@
      pub endpoint: u64,
      pub role: RetentionRole,
      pub copy_ns: u64,
@@ -468,7 +1148,15 @@
      pub fence: Fence,
  }
  
-@@ -821,7 +839,7 @@
+@@ -89,6 +109,7 @@
+     wait_snapshots: usize,
+     unknown: bool,
+     budget: bool,
++    shared_storage_skip: bool,
+ }
+ 
+ impl CapturePlan {
+@@ -821,7 +842,7 @@
              .unwrap_or(self.prompt_tokens)
      }
  
@@ -477,7 +1165,15 @@
          !self
              .prefill_spans
              .iter()
-@@ -1409,6 +1427,7 @@
+@@ -1260,6 +1281,7 @@
+             }
+             return (accounting, false, false);
+         }
++        accounting.shared_storage_skip = None;
+         accounting.cuts.clear();
+         accounting.reserved_ns = 0;
+         if self.limits.snapshots == 0 {
+@@ -1409,6 +1431,7 @@
                  split_ns: anchor_split_ns,
                  copy_ns: 0,
                  fallback_split_work: 0,
@@ -485,7 +1181,7 @@
              });
          }
          if request.capture_prompt_endpoint
-@@ -1421,6 +1440,7 @@
+@@ -1421,6 +1444,7 @@
                  split_ns: 0,
                  copy_ns: 0,
                  fallback_split_work: 0,
@@ -493,7 +1189,7 @@
              });
          }
          if fraction == 0.0 {
-@@ -1462,9 +1482,19 @@
+@@ -1462,9 +1486,19 @@
          {
              candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
          }
@@ -514,7 +1210,7 @@
              let left = accounting
                  .cuts
                  .iter()
-@@ -1479,6 +1509,13 @@
+@@ -1479,6 +1513,13 @@
                  .filter(|&cut| endpoint < cut)
                  .min()
                  .unwrap_or(request.prompt_tokens);
@@ -528,7 +1224,7 @@
              let measured_split = if available.is_some() {
                  if endpoint == right {
                      Some(0)
-@@ -1502,6 +1539,23 @@
+@@ -1502,6 +1543,23 @@
                      continue;
                  };
                  let charge = split_ns.saturating_add(copy_ns);
@@ -552,7 +1248,7 @@
                  let new_ns = accounting
                      .extra_spent_ns
                      .saturating_add(accounting.reserved_ns)
-@@ -1545,6 +1599,13 @@
+@@ -1545,6 +1603,13 @@
                      unknown = true;
                      continue;
                  };
@@ -566,7 +1262,7 @@
                  let new_work = fallback_used_work.saturating_add(split_work);
                  let new_ns = accounting
                      .extra_spent_ns
-@@ -1577,14 +1638,18 @@
+@@ -1577,14 +1642,18 @@
                  .filter(|cut| cut.endpoint > start)
                  .count()
                  - usize::from(request.anchor_guard.is_some() && start < anchor);
@@ -593,7 +1289,17 @@
              if quote_storage
                  && self
                      .quote_snapshots_preserving_with_budget(
-@@ -1606,6 +1671,7 @@
+@@ -1596,6 +1665,9 @@
+                     )
+                     .is_none()
+             {
++                if shared {
++                    accounting.shared_storage_skip = Some(endpoint);
++                }
+                 continue;
+             }
+             fallback_used_work = fallback_used_work.saturating_add(fallback_split_work);
+@@ -1606,6 +1678,7 @@
                  split_ns,
                  copy_ns,
                  fallback_split_work,
@@ -601,7 +1307,16 @@
              });
          }
          accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
-@@ -1698,9 +1764,15 @@
+@@ -1670,7 +1743,7 @@
+             if !kind.is_prefill() {
+                 continue;
+             }
+-            let (accounting, unknown, budget) = self.checkpoint_selection(request);
++            let (mut accounting, unknown, budget) = self.checkpoint_selection(request);
+             let anchor = accounting
+                 .cuts
+                 .iter()
+@@ -1698,9 +1771,15 @@
                  .len()
                  .saturating_sub(usize::from(request.anchor_guard.is_some()))
                  .max(rows);
@@ -620,7 +1335,91 @@
              let wait_snapshots = pool.as_ref().map_or(1, |pool| {
                  self.free_snapshots
                      .len()
-@@ -1903,6 +1975,7 @@
+@@ -1710,16 +1789,23 @@
+             let needs_quote = !(cut.is_some_and(|cut| cut.role == RetentionRole::Anchor)
+                 && request.anchor_guard.is_some())
+                 && rows > 0;
++            let required = cut.is_some() && request.capture_prompt_endpoint && end == request.prompt_tokens;
+             let quote = if needs_quote {
+                 if multi_prefill {
+                     let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+-                    pool.quote_snapshots_preserving_with_budget(
+-                        rows,
+-                        planned_rows,
+-                        0,
+-                        rank,
+-                        protected_budget,
+-                    )
++                    if required {
++                        pool.quote_required_snapshot(planned_rows, rank, protected_budget)
++                    } else {
++                        pool.quote_snapshots_preserving_with_budget(
++                            rows,
++                            planned_rows,
++                            0,
++                            rank,
++                            protected_budget,
++                        )
++                    }
++                } else if required {
++                    self.quote_required_snapshot(planned_rows, rank, protected_budget)
+                 } else {
+                     self.quote_snapshots_preserving_with_budget(
+                         rows,
+@@ -1740,6 +1826,8 @@
+                 let committed_quote = if cut.is_some_and(|cut| cut.role == RetentionRole::Anchor) {
+                     if rows == 1 && planned_rows == 1 {
+                         quote.clone()
++                    } else if required {
++                        pool.quote_required_snapshot(1, rank, None)
+                     } else {
+                         pool.quote_snapshots(1, 0, rank)
+                     }
+@@ -1759,6 +1847,12 @@
+                     pool.apply_quote(&committed);
+                 }
+             }
++            let shared_storage_skip = accounting.shared_storage_skip.is_some_and(|endpoint| end >= endpoint);
++            // Plans can be inspected repeatedly; charge only when committed work
++            // reaches or passes the rejected cut, after giving smaller steps a retry.
++            if shared_storage_skip {
++                accounting.shared_storage_skip = None;
++            }
+             plans.push(CapturePlan {
+                 handle: lane.request,
+                 accounting,
+@@ -1769,6 +1863,7 @@
+                 wait_snapshots,
+                 unknown,
+                 budget,
++                shared_storage_skip,
+             });
+         }
+         plans
+@@ -1833,6 +1928,8 @@
+             let mut accounting = plan.accounting.clone();
+             self.stats.checkpoint_skip_unknown_cost += u64::from(plan.unknown);
+             self.stats.checkpoint_skip_work_budget += u64::from(plan.budget);
++            self.stats.checkpoint_shared_prefix_skip_storage += u64::from(plan.shared_storage_skip);
++            self.stats.checkpoint_skip_storage += u64::from(plan.shared_storage_skip);
+             let Some(cut) = plan.cut else {
+                 self.request_mut(handle)?.checkpoints = accounting;
+                 continue;
+@@ -1864,7 +1961,12 @@
+                         role: cut.role,
+                         consumed_tokens: cut.endpoint as u64,
+                     };
+-                    self.quote_snapshots(1, 0, rank)
++                    let request = self.request(handle)?;
++                    if request.capture_prompt_endpoint && cut.endpoint == request.prompt_tokens {
++                        self.quote_required_snapshot(1, rank, None)
++                    } else {
++                        self.quote_snapshots(1, 0, rank)
++                    }
+                 } else {
+                     plan.quote.clone()
+                 };
+@@ -1903,12 +2005,14 @@
                      endpoint: cut.endpoint as u64,
                      role: cut.role,
                      copy_ns: cut.copy_ns,
@@ -628,7 +1427,14 @@
                      fence,
                  };
                  self.request_mut(handle)?.checkpoint_capture = Some(capture);
-@@ -2886,6 +2959,93 @@
+             } else {
+                 accounting.reserved_ns = accounting.reserved_ns.saturating_sub(cut.copy_ns);
+                 self.stats.checkpoint_skip_storage += 1;
++                self.stats.checkpoint_shared_prefix_skip_storage += u64::from(cut.shared);
+             }
+             self.request_mut(handle)?.checkpoints = accounting;
+         }
+@@ -2886,6 +2990,152 @@
      }
  
      #[test]
@@ -647,11 +1453,10 @@
 +                shared_prefix_checkpoints: enabled,
 +                ..Default::default()
 +            }).unwrap();
-+            let mut sequence = 0;
-+            let mut execute = |s: &mut RequestScheduler, handle, kind, consumed, status| {
++            let execute = |s: &mut RequestScheduler, handle, kind, consumed, status| {
 +                let plan = s.plan().unwrap();
 +                assert_eq!(plan.kind, kind);
-+                sequence += 1;
++                let sequence = s.submitted.0 + 1;
 +                let fence = Fence(sequence);
 +                s.commit(&plan, fence).unwrap();
 +                s.complete(fence, &records(handle, sequence, consumed, 0, -1, status), Default::default()).unwrap();
@@ -682,6 +1487,27 @@
 +            assert_eq!(s.stats().checkpoint_extra_work_ns, 2);
 +            s.cancel(capture).unwrap();
 +
++            for cancel in [true, false] {
++                let mut next = spec(1024, 1);
++                next.prompt[768] += 22;
++                let handle = s.admit(next).unwrap();
++                let plan = s.plan().unwrap();
++                assert_eq!(plan.kind, GraphKind::Restore);
++                // Use the next fence for either a late completion after cancellation
++                // or a failed transfer while its request is still live.
++                let fence = Fence(s.submitted.0 + 1);
++                s.commit(&plan, fence).unwrap();
++                if cancel {
++                    s.cancel(handle).unwrap();
++                }
++                s.complete(fence, &records(handle, fence.0, 768, 0, -1, if cancel { 1 } else { 3 }), Default::default()).unwrap();
++                if !cancel {
++                    s.cancel(handle).unwrap();
++                }
++                assert_eq!(s.stats().checkpoint_shared_prefix_restores, 0);
++                assert_eq!(s.stats().checkpoint_shared_prefix_promotions, 0);
++            }
++
 +            for branch in [17, 20, 20, 21] {
 +                let mut next = spec(1024, 1);
 +                next.prompt[768] += branch;
@@ -692,6 +1518,45 @@
 +            }
 +            assert_eq!(s.stats().checkpoint_shared_prefix_restores, 4);
 +        }
++    }
++
++    #[test]
++    fn shared_prefix_capacity_rejection_is_counted_when_the_request_passes_the_cut() {
++        use super::super::tests::{records, scheduler, spec};
++
++        let mut s = scheduler(1, 16, 2);
++        // An ordinary anchor and the adaptive cut would each consume five
++        // distinct backing pages, but the prompt plus output already reserve nine.
++        s.share_snapshot_pages(&[6..11, 11..16]).unwrap();
++        s.prefill_graphs(&[256, 512]).unwrap();
++        measure(&mut s, GraphKind::Prefill, 256, 256_001);
++        measure(&mut s, GraphKind::Prefill, 512, 512_001);
++        measure(&mut s, GraphKind::Snapshot, 1, 1);
++        s.configure_policy(PolicyConfig {
++            shared_prefix_checkpoints: true,
++            ..Default::default()
++        }).unwrap();
++        let execute = |s: &mut RequestScheduler, handle, kind, consumed| {
++            let plan = s.plan().unwrap();
++            assert_eq!(plan.kind, kind);
++            let sequence = s.submitted.0 + 1;
++            let fence = Fence(sequence);
++            s.commit(&plan, fence).unwrap();
++            s.complete(fence, &records(handle, sequence, consumed, 0, -1, 1), Default::default()).unwrap();
++        };
++        let h = s.admit(spec(512, 1)).unwrap();
++        execute(&mut s, h, GraphKind::Init, 0);
++        s.request_mut(h).unwrap().checkpoints.set_shared_cut(Some(256));
++        let request = s.request(h).unwrap();
++        assert_eq!(s.estimated_checkpoint_cut(request), Some(256));
++        assert_eq!(s.checkpoint_cut(request), Some(512));
++        assert_eq!(s.stats().checkpoint_shared_prefix_skip_storage, 0);
++        let plan = s.plan().unwrap();
++        assert_eq!(plan.lanes[0].tokens, 512);
++        assert_eq!(s.stats().checkpoint_shared_prefix_skip_storage, 0);
++        s.commit(&plan, Fence(2)).unwrap();
++        assert_eq!(s.stats().checkpoint_shared_prefix_skip_storage, 1);
++        assert_eq!(s.stats().checkpoint_shared_prefix_captures, 0);
 +    }
 +
 +    #[test]
@@ -722,7 +1587,7 @@
      fn missing_cost_retries_original_uncached_interval_after_progress() {
          let mut scheduler = super::super::tests::scheduler(1, 128, 16);
          scheduler
-@@ -2975,6 +3135,7 @@
+@@ -2975,6 +3225,7 @@
              endpoint: 6062,
              role: RetentionRole::Message,
              copy_ns: 0,
@@ -730,7 +1595,7 @@
              fence: Fence(1),
          };
          assert!(cold_large.checkpoint_copy_allowed(h_large, armed_sys).unwrap());
-@@ -6577,6 +6738,7 @@
+@@ -6577,6 +6828,7 @@
              endpoint: 512,
              role: RetentionRole::Message,
              copy_ns: 20_000_000,
@@ -738,7 +1603,7 @@
              fence: Fence(1),
          };
          let req = scheduler.request_mut(handle).unwrap();
-@@ -6755,6 +6917,7 @@
+@@ -6755,6 +7007,7 @@
              endpoint: 512,
              role: RetentionRole::Message,
              copy_ns: 0,
@@ -746,7 +1611,7 @@
              fence: Fence(1),
          };
          let anchor_capture = ArmedCapture {
-@@ -7297,6 +7460,7 @@
+@@ -7297,6 +7550,7 @@
                  endpoint: 9999,
                  role: RetentionRole::Message,
                  copy_ns,
@@ -754,7 +1619,43 @@
                  fence: Fence(2),
              });
          }
-@@ -8357,6 +8521,7 @@
+@@ -7592,7 +7846,7 @@
+                 assert_eq!(
+                     sched
+                         .cache
+-                        .eviction_candidate_within_budget(Some(rank), true, Some(budget)),
++                        .eviction_candidate_within_budget(Some(rank), true, Some(budget), true),
+                     expected
+                 );
+                 sched.cache.unpin(child).unwrap();
+@@ -7647,7 +7901,7 @@
+             }
+             let rank = rank_after(&sched, existing);
+             while let Some((ep, 0)) =
+-                sched.cache.eviction_candidate_within_budget(Some(rank), true, Some(0))
++                sched.cache.eviction_candidate_within_budget(Some(rank), true, Some(0), true)
+             {
+                 assert_ne!(ep, existing);
+                 sched.cache.evict_checkpoint(ep).unwrap();
+@@ -7792,7 +8046,7 @@
+         assert!(msg_sched.cache.checkpoint(anc_id_512).unwrap().preserves_boundary());
+         let msg_rank = rank_after(&msg_sched, msg_id_256);
+         while let Some((ep, 0)) =
+-            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0))
++            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0), true)
+         {
+             if ep == msg_id_256 {
+                 break;
+@@ -7801,7 +8055,7 @@
+         }
+         msg_sched.cache.pin(anc_id_512).unwrap();
+         assert_eq!(
+-            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0)),
++            msg_sched.cache.eviction_candidate_within_budget(Some(msg_rank), true, Some(0), true),
+             Some((msg_id_256, 0))
+         );
+         msg_sched.cache.unpin(anc_id_512).unwrap();
+@@ -8357,6 +8611,7 @@
              endpoint: 1024,
              role: RetentionRole::Endpoint,
              copy_ns: 0,
@@ -793,7 +1694,7 @@
              ttft_target_ms: 0.0,
 --- /dev/null
 +++ b/helios/src/scheduler/shared_prefix.rs
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,215 @@
 +/*
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
@@ -804,11 +1705,13 @@
 +
 +use crate::cache::{HASH_BLOCK_TOKENS, PrefixHistory, PrefixKey};
 +
-+/// Compare equal-length continuations so short suffixes and exact duplicates
-+/// cannot masquerade as independent branch demand.
++/// Fix the continuation witness length at creation, including short tails.
 +pub(super) fn branch_key(history: &PrefixHistory, end: u64, prompt: usize) -> Option<PrefixKey> {
-+    let next = end.checked_add(HASH_BLOCK_TOKENS as u64)?;
-+    (next <= prompt as u64).then(|| history.key_at(next)).flatten()
++    let next = end.saturating_add(HASH_BLOCK_TOKENS as u64).min(prompt as u64);
++    if next <= end {
++        return None;
++    }
++    history.key_at(next)
 +}
 +
 +const MAX_INDEXED_CUTS: usize = 65_536;
@@ -962,6 +1865,12 @@
 +    }
 +
 +    #[test]
++    fn shared_prefix_creator_key_keeps_short_tail() {
++        let history = prompt(&[1; 200], None, 1.0, 0);
++        assert_eq!(branch_key(&history, 192, 200), history.key_at(200));
++    }
++
++    #[test]
 +    fn shared_prefix_index_distinguishes_divergence_from_repeat_and_extension() {
 +        let mut index = SharedPrefixIndex::default();
 +        let a = vec![1; 200];
@@ -1035,11 +1944,11 @@
      prompt_checkpoints: AtomicU64,
      checkpoint_captures: [AtomicU64; 3],
      checkpoint_skips: [AtomicU64; 3],
-+    checkpoint_shared_prefix: [AtomicU64; 4],
++    checkpoint_shared_prefix: [AtomicU64; 5],
      checkpoint_extra_work_ns: AtomicU64,
      checkpoint_anchor_guards: AtomicU64,
      pub(super) copyout_headroom_deferrals: AtomicU64,
-@@ -1025,6 +1026,10 @@
+@@ -1025,6 +1026,11 @@
              (&self.checkpoint_skips[0], stats.checkpoint_skip_unknown_cost),
              (&self.checkpoint_skips[1], stats.checkpoint_skip_work_budget),
              (&self.checkpoint_skips[2], stats.checkpoint_skip_storage),
@@ -1047,10 +1956,11 @@
 +            (&self.checkpoint_shared_prefix[1], stats.checkpoint_shared_prefix_captures),
 +            (&self.checkpoint_shared_prefix[2], stats.checkpoint_shared_prefix_restores),
 +            (&self.checkpoint_shared_prefix[3], stats.checkpoint_shared_prefix_promotions),
++            (&self.checkpoint_shared_prefix[4], stats.checkpoint_shared_prefix_skip_storage),
              (&self.checkpoint_extra_work_ns, stats.checkpoint_extra_work_ns),
              (&self.checkpoint_anchor_guards, stats.checkpoint_anchor_guards as u64),
              (&self.active_requests, stats.active_requests as u64),
-@@ -1433,6 +1438,14 @@
+@@ -1433,6 +1439,15 @@
                  let _ = writeln!(text, "flare_{name}{{{label}=\"{value}\"}} {}", counter.load(Ordering::Relaxed));
              }
          }
@@ -1059,13 +1969,14 @@
 +            ("checkpoint_shared_prefix_captures_total", "New adaptive divergence checkpoints published GPU-ready."),
 +            ("checkpoint_shared_prefix_restores_total", "Successful initial GPU restores using adaptive divergence checkpoints."),
 +            ("checkpoint_shared_prefix_promotions_total", "Adaptive checkpoints with successful restores by two distinct non-creator branches."),
++            ("checkpoint_shared_prefix_skip_storage_total", "Adaptive cuts skipped because a snapshot quote failed at selection or commit."),
 +        ].into_iter().enumerate() {
 +            metric(&mut text, name, "counter", help, self.checkpoint_shared_prefix[index].load(Ordering::Relaxed));
 +        }
          for (name, kind, counter) in [
              ("checkpoint_extra_work_nanoseconds_total", "counter", &self.checkpoint_extra_work_ns),
              ("checkpoint_anchor_reservations", "gauge", &self.checkpoint_anchor_guards),
-@@ -2824,6 +2837,10 @@
+@@ -2824,6 +2839,11 @@
              checkpoint_skip_unknown_cost: 5,
              checkpoint_skip_work_budget: 6,
              checkpoint_skip_storage: 7,
@@ -1073,10 +1984,11 @@
 +            checkpoint_shared_prefix_captures: 13,
 +            checkpoint_shared_prefix_restores: 11,
 +            checkpoint_shared_prefix_promotions: 3,
++            checkpoint_shared_prefix_skip_storage: 2,
              checkpoint_extra_work_ns: 800,
              checkpoint_anchor_guards: 1,
              ..Default::default()
-@@ -2837,6 +2854,10 @@
+@@ -2837,6 +2857,11 @@
              "flare_checkpoint_skips_total{reason=\"unknown_cost\"} 5\n",
              "flare_checkpoint_skips_total{reason=\"work_budget\"} 6\n",
              "flare_checkpoint_skips_total{reason=\"storage\"} 7\n",
@@ -1084,6 +1996,7 @@
 +            "flare_checkpoint_shared_prefix_captures_total 13\n",
 +            "flare_checkpoint_shared_prefix_restores_total 11\n",
 +            "flare_checkpoint_shared_prefix_promotions_total 3\n",
++            "flare_checkpoint_shared_prefix_skip_storage_total 2\n",
              "flare_checkpoint_extra_work_nanoseconds_total 800\n",
              "flare_checkpoint_anchor_reservations 1\n",
              "flare_host_cache_copyout_headroom_deferrals_total 9\n",
