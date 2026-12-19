@@ -1,10 +1,11 @@
 """Offline tests for the matched task benchmark; no model is invoked."""
+import ast
 import io
 import json
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +40,34 @@ class GradingTests(unittest.TestCase):
                            'max(0, min(requested // size, (total - 1) // size)) * size'):
             self.assertTrue(bench.grade(case, json.dumps({'expression': expression})))
         self.assertFalse(bench.grade(case, '{"expression":"max(0, min(requested, total - size) // size * size)"}'))
+
+    def test_repairs_grade_behavior_not_the_text_of_the_reference(self):
+        # The cases use independent enumerations or stdlib operations as their
+        # oracle. These formulae can disagree at the boundaries if a fixture is wrong.
+        fixes = {
+            'ceiling': '-(-n // d)',
+            'wrap-minute': '(target - now) % 1440',
+            'last-chunk': '(n - 1) % size + 1 if n else 0',
+            'round-away': '(1 if n >= 0 else -1) * ((abs(n) * 2 + d) // (2 * d))',
+            'stride': 'max(0, (stop - start + step - 1) // step)',
+            'byte-offset': 'min(max(0, i + n if i < 0 else i), n)',
+            'batches': 'max(0, (items - spare + width - 1) // width)',
+            'rotate': '(index + shift) % width',
+            'leap': '29 if year % 400 == 0 or year % 4 == 0 and year % 100 != 0 else 28',
+            'symmetric': 'min((b - a) % size, (a - b) % size)',
+        }
+        for name, expression in fixes.items():
+            case = bench.repair_cases()[name]
+            with self.subTest(name=name):
+                self.assertTrue(bench.grade(case, json.dumps({'expression': expression})))
+                # The model must see a parseable function, and returning the
+                # original expression must fail for its behavior, not syntax.
+                code = case.prompt.split('\n\n')[1]
+                function, = ast.parse(code).body
+                self.assertEqual(tuple(arg.arg for arg in function.args.args), case.names)
+                original = function.body[0].value
+                bench.validate_expr(original, case.names)
+                self.assertFalse(bench.grade(case, json.dumps({'expression': ast.unparse(original)})))
 
     def test_unsafe_syntax_is_rejected_even_if_never_reached(self):
         case = bench.CASES['window-overlap']
@@ -97,6 +126,13 @@ class StreamTests(unittest.TestCase):
         self.assertEqual((row['completion_tokens'], row['reasoning_tokens'], row['cached_tokens']), (12, 4, 0))
         self.assertIsNone(row['visible_tokens'])  # 12 - 4 includes native control tokens.
 
+    def test_deadline_errors_from_shared_client_are_counted_as_timeouts(self):
+        with (patch.object(bench, 'open_chat', side_effect=bench.client.ApiError('private')),
+              patch.object(bench.time, 'monotonic', side_effect=[0.0, 3.5, 3.6])):
+            row = bench.attempt(('127.0.0.1', 1), {}, bench.CASES['digit-lock'], 3, None)
+        self.assertEqual(row['error'], 'timeout')
+        self.assertFalse(row['correct'])
+
     def test_truncated_or_disconnected_correct_json_is_not_success(self):
         for trailer, truncated, error in ((b'data: [DONE]\n\n', True, None), (b'', True, 'stream-incomplete')):
             with self.subTest(trailer=trailer):
@@ -152,11 +188,11 @@ class LoopbackTests(unittest.TestCase):
     def test_discovers_model_and_streams_chunked_http_without_credentials_or_redirects(self):
         seen = []
         ready_for_body = threading.Event()
-        read_stream = bench.stream_events
+        read_stream = bench.client.stream_events
 
-        def stream_events(response, expires):
+        def stream_events(path, response):
             ready_for_body.set()
-            yield from read_stream(response, expires)
+            yield from read_stream(path, response)
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
@@ -200,7 +236,7 @@ class LoopbackTests(unittest.TestCase):
             try:
                 model = bench.discover_model(server.server_address, 3)
                 case = bench.CASES['digit-lock']
-                with patch.object(bench, 'stream_events', stream_events):
+                with patch.object(bench.client, 'stream_events', stream_events):
                     row = bench.attempt(server.server_address, {'model': model, 'stream': True}, case, 3, None)
                 self.assertTrue(row['correct'])
                 self.assertLessEqual(row['ttft_s'], row['first_visible_s'])
@@ -215,6 +251,32 @@ class LoopbackTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_public_math_uses_pinned_loader_and_counts_wrong_final_answers(self):
+        import academic_cases
+        math = academic_cases.gsm8k_cases([{'question': 'Count these.', 'answer': '#### 37'}])
+        good = TimedResponse(events(frame({'content': 'ANSWER: 37'}), frame(finish='stop')) + b'data: [DONE]\n\n')
+        wrong = TimedResponse(events(frame({'content': 'ANSWER: 38'}), frame(finish='stop')) + b'data: [DONE]\n\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / 'out.json'
+            argv = ['--url', 'http://127.0.0.1:1', '--model', 'local', '--tiers', 'off,high',
+                    '--public', tmp, '--suite', 'gsm8k', '--receipt', str(receipt)]
+            with (patch.object(academic_cases, 'cases', return_value=math),
+                  patch.object(bench, 'open_chat', side_effect=[good, wrong]), redirect_stdout(io.StringIO())):
+                self.assertEqual(bench.main(argv), 0)
+            data = json.loads(receipt.read_bytes())
+            self.assertEqual([r['correct'] for r in data['rows']], [True, False])
+            self.assertEqual(data['summary']['high']['suites']['gsm8k']['correct'], 0)
+            self.assertNotIn('Count these.', receipt.read_text())
+
+    def test_unverified_public_inputs_never_reach_the_server(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, 'open_chat') as send:
+            receipt = Path(tmp) / 'out.json'
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                bench.main(['--url', 'http://127.0.0.1:1', '--model', 'local',
+                            '--public', tmp, '--receipt', str(receipt)])
+            send.assert_not_called()
+            self.assertFalse(receipt.exists())
+
     def test_off_low_high_xhigh_use_matched_inputs_and_redact_server_text(self):
         requests = []
         private = 'RESPONSE_MUST_NOT_APPEAR_IN_RECEIPT'
@@ -272,7 +334,7 @@ class CLITests(unittest.TestCase):
     def test_transport_failure_is_retained_without_losing_other_tier_results(self):
         def open_chat(_address, body, _timeout):
             if body['reasoning_effort'] == 'high':
-                raise OSError('UNTRUSTED_FAILURE_WITH_PROMPT')
+                raise bench.client.ApiError('UNTRUSTED_FAILURE_WITH_PROMPT')
             return TimedResponse(events(frame({'content': '{"count":1008}'}), frame(finish='stop')) + b'data: [DONE]\n\n')
 
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
@@ -286,7 +348,7 @@ class CLITests(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertEqual(sum(r['correct'] for r in result['rows']), 3)
         failed, = [r for r in result['rows'] if r['error'] is not None]
-        self.assertEqual((failed['tier'], failed['error']), ('high', 'connection-error'))
+        self.assertEqual((failed['tier'], failed['error']), ('high', 'transport-or-stream-error'))
 
     def test_endpoints_cannot_carry_credentials_or_leave_loopback(self):
         self.assertEqual(bench.address('http://localhost:8181/v1/'), ('127.0.0.1', 8181))

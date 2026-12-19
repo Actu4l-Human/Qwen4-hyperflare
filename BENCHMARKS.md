@@ -1,5 +1,679 @@
 # Qwen4 Hyperflare: media and serving experiments
 
+## Implemented workflow checks
+
+We measured the optional [agent preset](README.md#opt-in-agent-runtime), [append-only conversations](README.md#faster-follow-ups-on-long-conversations), [automatic prefix staging](README.md#automatic-staging-for-different-questions), [source placement](README.md#locality-for-code-edits) and [image regions](README.md#images-video-and-pdfs) against their original experiments below. Comparisons use one GB10, the same signed 106-graph Unbound + Dari MXFP8 core, eight lanes, two image slots, FP8 KV, 4,096-row prefill and a 262,144-token shared pool. No model changes. We used fresh loopback processes, offline verification, and separate namespaces for the two sides of input-layout comparisons. Times exclude server startup.
+
+### Agent preset versus default
+
+We ran the managed launcher in default → agent → agent → default order. The `agent` preset selected Flare 0.7.7, balanced scheduling and no persistent scheduler timings. To match the previous runs the 0.7.5 control also used `SCHEDULER_COST_CACHE=0`; normal 0.7.5 launches still save timings. We verified the executable, core and other launch options, checked reuse, rejected a conflicting alpha before restarting, and returned to the original runtime. The previous column is the [earlier direct version comparison](#runtime-on-the-same-signed-core), not a second speedup to add.
+
+| 168-turn agent replay | Previous wall | New wall | Median first token | Median first visible | Prompt reuse |
+|---|---:|---:|---:|---:|---:|
+| Default A | 353.96 s | 349.65 s | 231 ms | 389 ms | 92.34% |
+| Agent A | 336.53 s | 361.95 s | 158 ms | 322 ms | 92.37% |
+| Agent B | 328.84 s | 322.00 s | 149 ms | 248 ms | 92.37% |
+| Default B | 345.60 s | 368.19 s | 238 ms | 408 ms | 92.34% |
+
+All 672 requests completed. Each run matched the same eight tasks, 2,538,856 input tokens and 30,883 output tokens. First visible excludes turns with no visible text (151, 150, 153 and 152 observations respectively). Total request time averaged **358.92 → 341.98 s**, 4.7% less, versus 4.9% in the earlier pair of runs. The first pair was **3.5% slower** and the reverse pair 12.5% faster. The council-votes task alone added 25.45 s in the first pair. A paired bootstrap over whole tasks, retaining both runs, gave −15.9% to +4.6% for the change in wall time (4,000 draws, seed 9308). This is not a guaranteed speedup or a solution-quality score.
+
+
+The [full media control](#concurrent-image-and-text-control) matched all 84 bursts on source, seed, lane, task, repetition, rendered length and visual token count. Exact grades cover the 360 requests with a known answer; the other 144 are throughput probes. The last three rows are specifically for eight clients.
+
+| Mixed panel | Prior 0.7.5 | Prior 0.7.7 | Default now | Agent now |
+|---|---:|---:|---:|---:|
+| All 504 requests | 332.91 s | 325.07 s | 340.76 s | 348.24 s |
+| Exact / 360 | 358 | 359 | 357 | 358 |
+| Alternating text/media, median output tok/s | 138.54 | 143.01 | 141.42 | 138.19 |
+| Alternating text/media, p95 first token | 2.862 s | 2.660 s | 2.731 s | 2.753 s |
+| Rotating media, median requests/s | 2.84 | 2.89 | 2.79 | 2.74 |
+
+This time the agent preset took **2.2% longer** (paired 95% bootstrap over bursts: +0.8% to +3.5%). Both runs missed an image label and a PDF table; default missed one additional PDF table. With eight clients alone the score went from 239/240 to 240/240, but time grew from 208.37 s to 214.27 s. The earlier 2.35% speedup did not repeat. **Keep the default for concurrent images.**
+
+For [functional repairs](#functional-edits-and-time-to-a-correct-answer) we matched all 12 functions × three seeds × two effort levels by prompt hash, token count, seed and budget. Each cell shows **correct out of 36, then seconds per correct** including the cost of misses. There were no transport errors, cache hits or truncated answers.
+
+| Reasoning | Prior 0.7.5 | Prior 0.7.7 | Default now | Agent now |
+|---|---:|---:|---:|---:|
+| Off | 30 · 0.419 s | 31 · 0.409 s | 29 · 0.472 s | 27 · 0.475 s |
+| High, 1,024-token allowance | 34 · 2.781 s | 35 · 2.383 s | 35 · 2.640 s | 36 · 2.485 s |
+
+With reasoning enabled the preset recovered one miss and reduced cost per success by 5.9%. With reasoning off it fixed two and lost four. The same model and seeds did not always give the same answers across runs. Compare on your tasks rather than relying on the replay or a single perfect panel.
+
+### Staging in the gateway
+
+The [earlier experiment](#shared-system-message-confirmation) dispatched one request before the others **in the benchmark client**. This time every client started together. The [gateway test](tools/bench_prefill.py) used two private loopback relays to the same server: one sent every request straight through and the other recognized eligible waves. All 27K trials used the normal checkpoint allowance, 65,536-character threshold, separate namespaces per arm, and matching prompt hashes, seeds and token counts. Timings include gateway waits. We counted full reuse only if **every follower** reported at least the independently tokenized system length as cached.
+
+| Agent, 27K common system | Previous simultaneous → manual, median | Gateway off → on, median | New correct off → on | Full reuse with staging | Staged p95 to first content |
+|---|---:|---:|---:|---:|---:|
+| 4 clients, seed 87291 | 16.88 → 4.63 s | 16.84 → 4.63 s | 24 → 24 / 24 | 6/6 | 4.46 s |
+| 8 clients, seed 71251 | 33.37 → 18.92 s | 33.33 → 19.00 s | 31 → 32 / 32 | 2/4 | 33.18 s |
+| 8 clients, seed 517979 | 33.76 → 4.95 s | 33.39 → 4.72 s | 23 → 23 / 24 | 3/3 | 4.50 s |
+
+Four-client total time fell from **100.78 to 27.75 s**, and median physical prefill fell from 108,051 to 27,258 tokens. Across the seven eight-client waves, total time fell from **233.87 to 90.37 s** (54/56 → 55/56 exact). Five waves reused the full prefix, as before. In the other two the gateway released all seven followers on time but each reused **only 13 tokens**. They took 33.47 and 33.25 s, leaving the pooled p95 to first content at 33.06 s. Do not plan capacity from the fast bursts alone. No incorrect answer contained another lane's code.
+
+**Controls on 0.7.7:** Each of the two 27K isolation tests used four clients, two waves per arm, seed 87291. Distinct salts with the same system took 16.67 → 16.95 s median, compared with 16.83 → 16.99 s previously. Different systems under the same salt took 16.84 → 16.97 s. Both were 8/8 per arm, with **zero followers and zero cached tokens**. For 2K, we lowered the threshold to 8,192 characters to actually stage all six waves. Only one reused the system; both arms scored 24/24 and median time **rose** from 1.66 to 1.68 s (previously 1.60 → 1.64 s). Across the 46 bursts the gateway recorded 85 followers and no wait timeouts. Leave short and unrelated requests alone.
+
+**0.7.5 check:** On the same six four-client 27K systems, the gateway elected six leaders and held 18 followers without timing out, but **none** of the waves reused the full system. Median time barely changed (16.75 → 16.66 s, 24/24 both). The earlier manual policy reused four of six and took 16.80 → 4.68 s. On this hardware use the agent preset for staging and measure actual reuse, not just how many requests waited.
+
+### Live append-only conversations
+
+[The previous study](#changing-metadata-in-a-long-conversation) supplied the known answer as history on every turn. [`bench_history.py`](tools/bench_history.py) instead preserves **the actual reply** in each arm. Four ten-turn ledgers matched on fact and question hashes and sampling seeds (72271, temperature 0.7). Each arm had its own namespace. The rewrite arm changed the system instructions' leading audit stamp; `Conversation.ask(..., metadata=...)` kept that stamp on the corresponding user turn.
+
+| History | Prior total and exact | Live total and exact | Follow-up token reuse | First visible p50 / p95 |
+|---|---:|---:|---:|---:|
+| Rewrite system | 119.10 s · 40/40 | 118.80 s · 40/40 | 0% | 2,840 / 2,861 ms |
+| Append and retain | 21.76 s · 40/40 | 19.19 s · 35/40 | 99.81% | 70 / 79 ms |
+
+The 83.8% time saving **did not preserve the earlier perfect score**. All five misses occurred in the first ledger. From the turn after the first miss, seven input lengths differed from the reference replay. A cache hit is not proof of a correct answer. The totals include all four cold starts; reuse and latency use the 36 follow-ups. End-to-end Python timings were 118.81 and 19.19 s.
+
+**Quality check:** On a fresh process for each runtime, we interleaved four variants: real history, reference history, putting the stamp before rather than after the question, and real history at temperature zero. Each ran the original ledgers and four unseen ledgers (seed 183219), rotating order and keeping namespaces separate. All four variants scored **80/80 on each runtime**. The ordinary live variant took 43.13 s on 0.7.7 and 38.00 s on 0.7.5 for 80 requests. These different interleavings are diagnostic, not replacements for the original comparison.
+
+Finally, we repeated only the first ledger on 0.7.7 in the **original two-arm order**. Both scored 10/10 (29.49 → 4.63 s). All 20 submitted histories matched the reference message hashes. We could not isolate the original five misses to a particular cause, so the main result includes them.
+
+### Code focus with real source selection
+
+We reran the [dictionary edit](#keeping-the-current-edit-close-to-the-question) with `bench_locality.py --assembled` using the real source selector, file citations and `--focus auto`. The two cold prompts had the same length (8,864–8,869 tokens across seeds). For the follow-up both arms retained the same history; only one appended the current excerpt. Seeds and expected output hashes matched the earlier hand-arranged prompts, not the literal prompt bytes.
+
+| Placement | Previous edit time | New edit time | New exact | Median first visible | Draft acceptance |
+|---|---:|---:|---:|---:|---:|
+| Cold, original order | 42.97 s | 43.89 s | 12/12 | 1,375 ms | 59.2% |
+| Cold, definition last | 33.86 s | 34.46 s | 12/12 | 1,393 ms | 97.1% |
+| History, no excerpt | 28.13 s | 28.20 s | 12/12 | 105 ms | 61.3% |
+| History, current excerpt | 20.11 s | 20.79 s | 12/12 | 134 ms | 90.5% |
+
+Each arm produced 3,451 output tokens. Cold requests saved **21.5%** and follow-up requests saved **26.3%** versus 21.2% and 28.5% previously. The earlier cold control scored 11/12; all other prior arms scored 12/12. All 24 history setups returned `OK`. Both follow-up arms reused 8,784–8,789 tokens. Including setup and selection, total time fell from **45.14 to 37.75 s** (16.4%); selection alone took under 2 ms per 12-request arm. The gain is in completing the edit, not getting the first token sooner. This is a small localized edit, not a whole-repository benchmark.
+
+### Chart titles with the image client
+
+We retested [the 131 held-out chart titles](#chart-titles-at-a-known-location) with the production image worker. Every source hash, processed image digest, seed, prompt length and visual token count matched the earlier prototype. Each request started uncached, with view order rotated. Times include preparing the image. The two seeds use the **same** charts, not 262 different images.
+
+| Seed and view | Prior correct / 131 | Now correct / 131 | Prior total | New total | Median visual tokens |
+|---|---:|---:|---:|---:|---:|
+| 12406, full auto | 82 | 82 | 69.57 s | 69.60 s | 700 |
+| 12406, full low | 77 | 73 | 50.88 s | 51.52 s | 252 |
+| 12406, `top-quarter`, low | 94 | 95 | 47.72 s | 47.80 s | 175 |
+| 48217, full auto | 78 | 82 | 69.28 s | 70.01 s | 700 |
+| 48217, `0,0,1,0.25`, low | 93 | 90 | 45.29 s | 45.91 s | 175 |
+
+The two region forms produced identical images. Together the crops took **93.71 s instead of 139.61 s** and improved the normalized exact grade from **164 to 185 out of 262**. They recovered 33 answers and lost 12. Resampling whole images with both seeds kept together gave 95% intervals of 31.2–34.6% time saved and +1.9 to +14.1 percentage points in accuracy. Lowering whole-image detail alone lost nine on the first seed. Use a crop for a known title area, not for bar heights, legends or unknown layouts.
+
+**Case-sensitive output:** Three of ten application probes failed a strict `ALPHA` check on one synthetic banner. On a controlled replay we compared both region forms with a manual 896 × 192 crop. The pixels and bytes sent upstream were identical. The model returned `alpha` for all three under the same seed; asking explicitly for uppercase returned `ALPHA`. The chart score, as before, normalizes case. Do not treat it as an exact OCR score.
+
+### Local OCR with known regions
+
+These timings are for **local English Tesseract only**, before the transcript goes to Qwen. We alternated order within each set and used the same PNGs in both arms. Reported times include starting the restricted crop worker and keeping the region at original resolution. No GPU work ran concurrently. These are additional controls, not reruns of the chart test.
+
+| Synthetic PNGs and field | Region | Whole | Crop | Correct in each arm |
+|---|---|---:|---:|---:|
+| 1,024 × 576 labels, primary code | Top half | 3.81 s | 6.46 s | 40/40 |
+| 1,920 × 2,560 invoices with 34 line items, invoice number | Top quarter | 25.86 s | 8.40 s | 24/24 |
+
+The crop saved 67.5% on dense pages, including 3.13 s preparing the regions. On small labels it **added** 69.6% because OCR was already cheap. The score checks the requested field only, not the complete transcript. Use `--ocr en --region top-quarter` only when that field really is in the header.
+
+## Follow-up: runtime, reasoning and checkpoint comparisons
+
+The starting point here is [4716d0e](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/4716d0e05eb11dcb636bf06471507827b762e09d), **not** the earlier RadixArk release. The fresh control used the same signed Unbound v1.4 two-slot core as the [previous scheduled Dari + packed run](#two-vision-slots-matched-to-the-previous-mixed-release-run): one GB10 (SM121), driver 580.196.07, eight lanes, two vision slots, FP8 KV, 4,096-row prefill, seven proposals, MXFP8 target projections, RAM embeddings. We disabled persistent scheduler cost history, not GPU prefix reuse. Each arm used a private loopback endpoint with verified signatures and weights. Unless indicated, rates exclude export and cold launch. Workloads measure different things; in particular, a fast forced-length replay is not a correct code change.
+
+**Practical choices on this Spark:**
+
+- For alternating images and text, retain Unbound, two image slots and the existing Dari draft. Compare [the full 504-request run](#full-media-and-long-context-confirmation) rather than picking the fastest repeating-code row.
+- For sequential agents, try 0.7.7 first. For many short tool calls on 0.7.5, [try v3 separately](#dflash2-v2-and-v3-on-unbound). The [same-core comparison](#do-077-and-v3-work-better-together) did not show a reliable extra benefit from combining them.
+- Before re-exporting, [move the active code next to the question](#keeping-the-current-edit-close-to-the-question), [reuse long shared instructions](#shared-system-message-confirmation) or [send only a known title region](#chart-titles-at-a-known-location) when appropriate. These address different costs; **do not add the percentages together**.
+- [Time per correct repair](#functional-edits-and-time-to-a-correct-answer), [quality on unfamiliar functions](#can-cheap-attempts-decide-when-to-think), [long retrieval](#retrieval-at-the-actual-prompt-lengths) and [numerical error](#numerical-controls) answer different quality questions. No candidate won all of them.
+
+### Runtime on the same signed core
+
+We installed the official [0.7.7 ARM64 release](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.7) alongside 0.7.5. The model, draft, image capacity, 262,144-token shared KV budget and compiled graphs did not change. The runtime's verification policy did: the older version used the released batch-dependent alpha schedule; 0.7.7 retired those tuning flags. This is a **runtime** comparison, not attribution to an individual PR.
+
+The [AA AgentPerf Local](https://github.com/ArtificialAnalysis/aa-agentperf-local/tree/f1530bbdfdc16dba58de0abe0ef8cba95b1a840d) order was 0.7.5 → 0.7.7 → 0.7.7 → 0.7.5. Each pass began on a fresh server with the same explicit cache namespace (`13498654449370165091647231204487`) and seed 4321. All **672/672** requests completed at their exact budgets. Each pass matched on eight tasks, 168 turns, 2,538,856 input and 30,883 output tokens. The reported rate divides output by cumulative HTTP request wall time. First-token timing uses the first streamed choice; it is not necessarily visible answer text.
+
+| Pass | Wall s | Output tok/s | Median first token | p95 first token | Prompt-token reuse |
+|---|---:|---:|---:|---:|---:|
+| 0.7.5 A | 353.955 | 87.25 | 196 ms | 775 ms | 92.34% |
+| 0.7.7 A | 336.529 | 91.77 | 143 ms | 736 ms | 92.37% |
+| 0.7.7 B | 328.840 | 93.91 | 149 ms | 732 ms | 92.36% |
+| 0.7.5 B | 345.603 | 89.36 | 195 ms | 773 ms | 92.34% |
+
+The two new-runtime runs took **4.92% and 4.85% less time**, with median first token down 27.2% and 23.8%. Cache reuse was already high. Five of the eight tasks got faster on average; one council-budget task took 19% longer. The replay fixes output lengths and reuses recorded histories; it neither executes tools nor measures whether the model solved the tasks. These figures are not an official AgentPerf score.
+
+The [held-out concurrency workload](#held-out-batch-verification) followed the second replay on each version. It matched all 324 input texts, lengths and seeds across 54 bursts. Each cell is the median of nine aggregate output rates, in tok/s.
+
+| Runtime | Code 4 | Prose 4 | Mixed 4 | Code 8 | Prose 8 | Mixed 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.7.5 | 280.65 | 198.41 | 147.84 | 440.26 | 326.79 | 231.92 |
+| 0.7.7 | 266.52 | 204.27 | 151.41 | 401.85 | 319.55 | 231.32 |
+
+All six paired 95% burst bootstrap intervals included zero. For eight-client code the matched geometric mean change was −5.19% (−10.34% to +1.13%), and for mixed text it was −1.09% (−3.68% to +1.47%). The serialized replay gain did **not** establish a general concurrency gain.
+
+### Concurrent image and text control
+
+We reused the [two-slot workload](#two-vision-slots-matched-to-the-previous-mixed-release-run) on fresh servers. All 84 burst signatures matched on task, repetition, lane count, per-lane source hash, seed, prompt length and visual token count. Total time covers all 504 requests with four or eight clients. The eight-client workload rates below are medians, and p95 is over the individual requests. Inputs were prepared before timing. The repeated prompts use the separate three-burst control, not the nine-burst holdout.
+
+| Metric | Previous published | Fresh 0.7.5 | Same core, 0.7.7 |
+|---|---:|---:|---:|
+| 504 requests, seconds | 330.91 | 332.91 | 325.07 |
+| Exact / 360 | 359 | 358 | 359 |
+| Distinct text, tok/s | 233.88 | 235.72 | 242.98 |
+| Text p95 first token, s | 0.235 | 0.177 | 0.477 |
+| Alternating text/media, tok/s | 140.48 | 138.54 | 143.01 |
+| Alternating p95 first token, s | 2.728 | 2.862 | 2.660 |
+| Rotating media, requests/s | 2.75 | 2.84 | 2.89 |
+| Repeated code, tok/s | 411.2 | 428.0 | 400.8 |
+| Repeated prose, tok/s | 309.8 | 319.7 | 322.2 |
+
+Versus the fresh control, 0.7.7 reduced total burst wall time 2.35%. The geometric mean per-burst change was −2.22% (95% paired bootstrap −3.32% to −1.23%). It missed one PDF table answer; 0.7.5 additionally missed one image label. Both recovered 16/16 short and 8/8 long independent labels without cross-talk. On 96 separate short requests, throughput rose from 289.69 to 340.57 tok/s with all 96 correct on each. The 22-case local panel went from 13 to 15 passes, recovering the agenda and bar-chart cases, but not either ledger. The text-tail regression and slower repeated code make this a workload choice, not an across-the-board upgrade.
+
+The tail increase was uneven. All **three** 0.7.7 text requests exceeding 300 ms came from the first eight-client text burst. Removing one burst at a time gives p95 values from 258 to 477 ms, versus 169–177 ms for 0.7.5. A separate 0.7.5 run on a freshly started server took 333.08 s, scored 358/360 and had text p95 of 184 ms. We keep the slow requests in the headline numbers.
+
+### Scheduler under an active decoder
+
+`tools/bench_scheduler.py` submits a cold prompt after eight visible decoder chunks. We used 512 background tokens, exact rendered lengths of 129, 343 and 1,483, four repetitions per size and seeds 14123 and 71922. The short prompts all produced the expected ID and a first token before the incumbent finished: **24/24 per arm**. The p95 is nearest-rank over the combined 24 requests. A separate screen with 72 prepared text, media and alternating requests per arm graded 36/36 correctly on all seven.
+
+| Build | Policy | Short p50 / p95, ms | Background tok/s | 72-request screen, s |
+|---|---|---:|---:|---:|
+| 0.7.7 official | balanced | 181.6 / 490.6 | 207.6 | 44.71 |
+| 0.7.7 official | interactive | 182.0 / 379.3 | 207.4 | 44.30 |
+| 0.7.7 official | throughput | 181.1 / 388.3 | 205.2 | 44.51 |
+| 0.7.7 source | throughput | 181.1 / 422.1 | 205.7 | 44.25 |
+| #1113 source | throughput | 181.4 / 428.4 | 206.0 | 43.64 |
+| 0.7.7 source | balanced | 181.8 / 490.6 | 206.0 | 45.33 |
+| #1113 source | balanced | 180.1 / 489.4 | 207.0 | 43.19 |
+
+To isolate [#1113](https://github.com/NVIDIA/hyperflare-inference/pull/1113), we built both [the parent](https://github.com/NVIDIA/hyperflare-inference/commit/7af47681272586bf3d106b432e8cfc7f54444a2a) and [the merge](https://github.com/NVIDIA/hyperflare-inference/commit/95002af7b3008bd79131e7bd4f08275e859d6158) with Rust 1.100.1 and `cargo build --locked --offline --release --manifest-path flare-cli/Cargo.toml --bin flare` after fetching the locked dependencies. Set `FLARE_BIN` to the resulting binary and `FLARE_VERSION=0.7.7` for these untagged `0.0.0` builds. We did **not** reproduce a short-request starvation problem or a clear fairness improvement on this 4,096-row core. The upstream simulator uses different shape catalogs. The managed release does not include that later source change.
+
+### Reasoning limits and session storage
+
+We sent a fixed arithmetic prompt with the old `thinking_budget` spelling, then the native `thinking_token_budget`, with an independent total limit of 900. The old field did **not** bind. Both JSON and SSE replies using the corrected field produced visible, naturally finished answers. A small cap did not guarantee a good answer.
+
+| Runtime | Old field: requested 8 / 32, actual reasoning tokens | Corrected JSON | Corrected SSE | Correct at 8 / 32 / 128 |
+|---|---:|---:|---:|---:|
+| 0.7.5 | 193 / 108 | 8 / 32 | 8 / 32 | No / No / Yes |
+| 0.7.7 | 96 / 87 | 8 / 32 | 8 / 32 | No / No / Yes |
+
+The smart client also honored 32 on both runtimes. An uncapped run used 111 and 109 reasoning tokens respectively. These are single samples on one problem, not a universal reasoning policy. A forced reasoning close can add one count at the boundary. Total generated tokens include control tokens; subtracting reasoning from total is **not** an exact visible-text count.
+
+`tools/bench_responses.py` measured four separate 9.5K-token roots, each with four sibling questions. It checked retrieval, branching, `store: false` for the children, deletion, a missing parent on GET and rejection of a subsequent continuation. Only the generation POSTs are timed. Default retention remains off.
+
+| Runtime / request form | Exact branches | Branch POST body bytes | Input cache reuse | Median branch wall |
+|---|---:|---:|---:|---:|
+| 0.7.5 full history | 16/16 | 880,640 | 99.70% | 131.1 ms |
+| 0.7.7 full history | 16/16 | 880,640 | 99.70% | 129.2 ms |
+| 0.7.7 `previous_response_id` | 16/16 | 5,672 | 99.71% | 124.8 ms |
+
+The two 0.7.7 arms matched rendered token counts. The main win was **99.36% less branch request data**, not a proportional speedup on loopback. The POST byte counts exclude HTTP headers and the initial prompt.
+
+### Functional edits and time to a correct answer
+
+For the original `bench_agents.py` replay, a different expression tree can fail even if it computes the right result. The additional [repair suite](tools/bench_tasks.py) asks for a one-expression fix to each of 12 small functions, then checks the proposed expression on hidden combinations of inputs. The restricted interpreter supports integer arithmetic, comparisons, conditionals and a few numeric functions. It does **not** execute generated Python. This tests actual boundary behavior, not large multi-file maintenance or a sandboxed repository benchmark.
+
+```bash
+python3 tools/bench_tasks.py --url http://127.0.0.1:8888 --suite repairs \
+  --tiers off,high --high-budget 1024 --max-tokens 1536 --reps 3 --seed 61937 \
+  --receipt work/repairs.json
+```
+
+The table below holds target, prefill and runtime fixed and changes only the drafter. Scores are 12 functions × three seeds. The cost divides **all** request time, including wrong responses, by successes. Each arm solved a slightly different mix of cases. A single extra pass is weak evidence.
+
+| Unbound drafter | Off correct / 36 | Off s/correct | High correct / 36 | High s/correct | High reasoning tokens |
+|---|---:|---:|---:|---:|---:|
+| Dari | 30 | 0.419 | 34 | 2.781 | 7,666 |
+| v2 | 28 | 0.431 | 36 | 2.473 | 7,145 |
+| v3 | 29 | 0.414 | 36 | 2.531 | 7,749 |
+
+At high effort, v2 and v3 recovered the same two failures. The observed cost reductions (11.1% and 9.0%) were not decisive: paired 95% intervals over the twelve functions were −26.8% to +8.8% and −21.9% to +7.4%, respectively. With thinking disabled, neither matched Dari's grade. These results use actual multi-line function prompts. All comparisons use matched request hashes; the earlier screen with escaped line breaks in ten prompts is excluded.
+
+The six-case core panel uses different prompts and budgets: two code edits, two reasoning problems and two formatting instructions, each run with three root seeds (61937, 71863, 82448), 1,536 total tokens and reasoning limits 0 (disabled), 64, 256 and 768. All requests were cold. On the released Dari core:
+
+| Effort | 0.7.5 correct / 18 | 0.7.5 s/correct | 0.7.7 correct / 18 | 0.7.7 s/correct |
+|---|---:|---:|---:|---:|
+| Off | 13 | 0.448 | 12 | 0.456 |
+| Low | 10 | 1.663 | 11 | 1.260 |
+| High | 13 | 2.643 | 11 | 3.000 |
+| Xhigh | 14 | 4.326 | 14 | 4.655 |
+
+A separate check started off and allowed up to two higher-effort calls only when a semantic checker rejected the answer. It solved 5/6 on each version, spending 11 calls / 38.80 s on 0.7.5 and 10 calls / 36.47 s on 0.7.7. This used a known-answer checker, not general automatic detection of a wrong answer. In ordinary use the built-in trigger is an empty or reasoning-only reply. There is no free quality gain from blanket escalation.
+
+#### Can cheap attempts decide when to think?
+
+We tested whether two fast answers agreeing is enough to skip a high-effort attempt, a small [DART](https://arxiv.org/abs/2606.23181)-inspired test, not a reproduction. On the first 12 functions and two seeds, agreement used 1.54 s per success versus 2.57 s for always-high, but accepted one wrong answer. We then froze the rules and used **12 new functions × four seeds** on 0.7.7. We resolved each attempt before running the hidden grader.
+
+- **Agreement:** two no-thinking completions in one request; require the same integer results on 40–64 probes. These probes compare the two expressions, not their values against an answer key.
+- **Examples:** require one fast attempt to pass three explicit example tests per task. All 36 examples were disjoint from the hidden grading inputs.
+- **Confidence:** require a valid expression and a mean negative log probability no greater than 0.20 over the least likely tenth of output tokens. The threshold was chosen on the pilot.
+- Any rejected fast path made **one** high-effort call. All arms paid all their request time, including fallbacks. The high-effort budget was 1,024 reasoning tokens within 1,536 total.
+
+| Policy | Correct / 48 | Early exits | Wrong early exits | Requests | Reasoning tokens | s/correct | Correct within 3 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Thinking off | 28 | — | — | 48 | 0 | 0.681 | 28 |
+| High | 40 | — | — | 48 | 14,599 | 4.238 | 19 |
+| Agreement | 39 | 26 | 3 | 70 | 8,775 | 3.110 | 25 |
+| Examples | 37 | 32 | 6 | 64 | 6,954 | 2.530 | 28 |
+| Confidence | 35 | 8 | 1 | 88 | 12,481 | 4.649 | 20 |
+| Examples and confidence | 40 | 6 | 1 | 90 | 14,744 | 4.598 | 19 |
+
+The two checks together tied high effort by count, but exchanged two correct answers for two misses and took 8.5% more time per success. The faster policies lost correct answers. No rule passed a general quality-preservation test. Use checks that actually establish correctness for the operation, not model agreement or a few examples alone.
+
+### What changed in prefill
+
+[SM121 attention](https://github.com/local-inference-lab/hyperflare-recipes/commit/ba5776820a0dca643d7e05670f39bd5b9db4b3a6) had quantized queries and softmax weights even with FP8 **KV** selected. `PREFILL_KERNELS=accurate` keeps the normal BF16 query path and applies the [four-warp tuning correction](https://github.com/local-inference-lab/flashinfer/pull/575) to direct SM121 prefill. This is a focused backport: the independent GDN L2-ring path and the unused-KV-tail fix are retained. The original two-slot autotuning database had selected two warps in four of 24 eligible larger shapes. That is a planning observation, not proof the live fast path executed those plans.
+
+On this Spark, [the isolated probe](tools/bench_prefill_kernels.py) used Qwen4 geometry, identical FP8 keys/values, 2,048 BF16 query rows, 16 query and two KV heads of width 256, and 512 selected groups. It compares 128 evenly spaced rows to dense FP32 attention on exactly those selected keys, including the elementwise sigmoid gate. The second input multiplies one query coordinate by 12. Lower relative L2 is better. Times are medians of 21 CUDA graph replays and exclude selection, output projection, loading and JIT.
+
+| Attention + gate | Normal relative L2 | Outlier relative L2 | Normal ms | Outlier ms |
+|---|---:|---:|---:|---:|
+| Release FP8 query | 0.035958 | 0.032543 | 3.525 | 3.526 |
+| Direct, two KV warps | 0.003278 | 0.003151 | 7.273 | 7.269 |
+| Direct, four KV warps | 0.003282 | 0.003151 | 5.338 | 5.323 |
+
+Here **keeping the query in BF16** reduced error by about an order of magnitude. Four warps cut direct-kernel time by 27% but did **not** improve the synthetic accuracy versus two. It remained about 51% slower than the release specialization. Neither figure is an end-to-end throughput ratio.
+
+[Hyperconnection #417](https://github.com/local-inference-lab/hyperflare-recipes/pull/417) is independently selectable with `PREFILL_KERNELS=hc`. We checked out only the [pinned component](https://github.com/local-inference-lab/hyperflare-recipes/blob/12bc3ae234af855eca6aba58ba7d6a4379c72c00/hyperflare_recipes/components/hyperconnection_combine.py). All four cases selected the cooperative kernel. Hashes of **all** the output tensors matched the release byte-for-byte at hidden size 2,048, rank 256, four residual streams.
+
+| Rows | Fused MLP | Release ms | Cooperative ms | Time saved |
+|---:|:---:|---:|---:|---:|
+| 4,096 | No | 1.284 | 0.950 | 26.0% |
+| 4,096 | Yes | 1.346 | 1.022 | 24.1% |
+| 8,192 | No | 2.508 | 1.846 | 26.4% |
+| 8,192 | Yes | 2.693 | 2.015 | 25.2% |
+
+To reproduce on an idle GB10, run `tools/bench_prefill_kernels.py --component attention` with the pinned exporter Python, and `--component hc` separately with the release and `exporter-next-hc` Python interpreters. Standalone kernel gains cannot be added to model-level percentages.
+
+**Does the cooperative microbenchmark gain carry over?** Only partly. `flare inspect --graphs --json` showed the 4,096-token prefill graph changing from 2,302 nodes and no minimum SM reservation to 2,379 nodes and 48 required compute SMs. The 256–3,072 token graph counts and SM reservations did not change. Both exports used 106 signed graphs and 26,981,957,632 device bytes in the Flare rank manifest. End-to-end 25K prefill went from 7,023 to 7,208 input tok/s (+2.6%), but 6.3K prefill fell from 6,756 to 6,592. The 128-request screen passed 80/80 on both, with wall time **70.33 → 72.57 s**. That is a much smaller and less consistent effect than timing the hyperconnection operation alone.
+
+We then ran the same sequence on five eight-lane, two-slot exports: repeated prompts and prefill, two agent seeds, local quality, three effort sweeps and the 128-request media screen. All five had identical manifest arguments, 106 graphs, FP8 KV and the Dari drafter. Here the **matched-order control** matters: the same release core ranged from 70.33 to 73.64 s on the screen depending on startup and prior workload.
+
+| Kernel choice | 6.3K input tok/s | 25K input tok/s | Eight-client code / prose tok/s | Tools / 32 | Local / 22 | Media / 80 | Screen wall, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stock, matched order | 6,451 | 6,856 | 446.5 / 318.5 | 32 | 14 | 80 | 73.64 |
+| `hc` | 6,592 | 7,208 | 425.6 / 305.0 | 32 | 12 | 80 | 72.57 |
+| BF16 query only | 5,371 | 5,939 | 408.1 / 293.2 | 31 | 13 | 79 | 75.56 |
+| `accurate` | 5,656 | 6,274 | 416.1 / 304.5 | 32 | 12 | 80 | 75.59 |
+| `accurate-hc` | 5,888 | 6,494 | 412.7 / 308.8 | 32 | 13 | 80 | 75.76 |
+
+The four-warp policy recovered 5.7% in 25K prefill versus the BF16-query-only build and `hc` recovered another 3.5% relative to `accurate`. Together they were still **5.3% slower** than matched stock. The standalone `hc` result was faster for that prefill and slightly faster for the screen against this control, but slower for both repeated code and prose. None of these measurements justifies a general speed claim.
+
+#### Checking newer Spark tuning against this model
+
+[FlashInfer #614](https://github.com/local-inference-lab/flashinfer/pull/614) changes MXFP8 defaults. Rather than applying a different model's percentage to this one, we compared exact shape and tactic entries in the recorded stock export. At K=2,048 and N=12,288, the proposed four-way split with eight warps was already in the search. At M=8 it took 130.75 μs versus the selected 109.54 μs, and at M=16 it took 146.02 μs versus 112.05 μs. At M=32 the search already chose a quantized kernel. These are **old-build tuning samples**, not timings from running the new commit.
+
+The [new wide NVFP4 head default](https://github.com/local-inference-lab/flashinfer/pull/617) needs K≥3,072. Our 35B draft head is 248,320 × **2,048**. The new BF16 head policy doesn't describe our MXFP8 target head either. The [packed W4A8-MX proposal](https://github.com/local-inference-lab/flashinfer/pull/618) concerns another format: the recorded 34 routed-expert shapes here use NVFP4. None of those upstream headline gains is counted below.
+
+We checked the [subsequent MXFP8 mid-batch policy](https://github.com/local-inference-lab/flashinfer/pull/620) as well. For the 256-row, 2,048-wide projections at output widths 640, 1,024 and 2,560, the best recorded 128×64×128 tile times were 24.99, 27.97 and 41.56 μs. The existing tuning winners were 22.36, 27.97 and 41.35 μs. The proposed tile was already tested on all three. The Stream-K default in that change is restricted to `gemm.mm`, not the block-scaled calls. A new default can help an untuned deployment without improving a tuned core.
+
+### Numerical controls
+
+We measured the next-token distribution after 96 fixed, cold prefixes of 1,149–10,436 tokens (54 over 4,096). They combine code or record histories with twelve continuations at eight depths. Each request provides the exact token IDs and asks for one token, so an early sampling difference cannot change later inputs. We matched the checkpoint, tokenizer, prompt IDs, output vocabulary and 20-alternative width before comparing.
+
+Restart variability matters here. On two independent starts of the **same** released eight-lane core, only 86/96 top choices matched. On the original-precision single-lane 512-row core with the usual dynamic MoE reductions, 84/96 matched. Using [deterministic MoE reductions](README.md#verification-and-compatibility) on the 512-row core gave **96/96** top choices and zero mean absolute change in shared log probabilities on restart.
+
+The 512-row reference avoids the larger-query specialization without dequantizing Unbound's NVFP4 experts or its FP8 KV cache. The larger-chunk comparison also changes chunk boundaries and potentially expert dispatch, not just the attention arithmetic. `KL` here is the mean reference-to-candidate divergence in nats after grouping every token outside the shared top sets into one bin. It is a **lower bound**, not full-vocabulary KL against a BF16 model. For attention alone, the FP32 comparison above is the independent numerical reference.
+
+With deterministic MoE, one lane, original dense projections and Dari, we exported three 4,096-row variants. The BF16-query-only build is a diagnostic control, not a separate launcher setting. The unguarded tuning ledger selected two warps for five of eleven eligible shapes. The guarded ledger offered only four for all eleven. Each row below uses the same 512-row reference.
+
+| 4,096-row path | Top choice matches / 96 | Matches over 4,096 / 54 | Mean KL | Median KL | Identical top-20 scores on restart / 96 |
+|---|---:|---:|---:|---:|---:|
+| Stock | 84 | 46 | 0.04500 | 0.01381 | 96 |
+| BF16 query only | 82 | 46 | 0.05858 | 0.01178 | 96 |
+| BF16 query + four warps | 85 | 47 | 0.05555 / 0.05799 | 0.01178 | 87 |
+
+All 96 top choices repeated on each core. The nine non-identical score lists were all in prompts longer than 8,192 tokens. We kept both readings. Restricting the comparison to the **same bins on all captures** retained 97.5% of the reference mass on average. The guarded build's mean KL change versus stock was +0.0105 nats (95% interval −0.0064 to +0.0321) and +0.0129 on restart (−0.0078 to +0.0402). We resampled the twelve continuations 4,000 times, keeping each one's eight prompt depths together. The isolated attention improvement did **not** establish lower model-level error on this panel.
+
+As a sensitivity check, we also rebuilt the 512-row reference with the four-warp restriction. Its full top-20 scores were identical on restart, but only **87/96** first choices matched the original 512-row reference. Against this alternative, stock matched 87/96 (mean KL 0.06578), BF16 query alone 85/96 (0.06720), and BF16 + four warps 86/96 (0.06824 and 0.07176). The one-position advantage for the four-warp candidate became a one-position disadvantage. The difference between the two reference builds is larger than that margin.
+
+### Locality and repeated work
+
+[FrontierReplay](https://arxiv.org/abs/2611.26020) studies exact recurrent checkpoints at branch boundaries. It requires a different engine implementation; our test instead uses [Helios's existing checkpoint selection](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/docs/gpu-prefix-cache.md). With several questions ready at once, send the first question normally. When the first **content** delta arrives, send the remaining questions concurrently with the same immutable system message. No extra generation, warm-up or runtime patch is required. Only share a prefix within a single trust boundary.
+
+In a four-client 0.7.7 pilot with two independent 27K systems, this reduced median burst time from 16.96 to 4.60 seconds (8/8 exact in both arms). Waiting until the lead answer finished took 4.71 s. Neither waiting policy helped with the two 8K systems. A checkpoint may cost more to capture than the scheduler's current allowance; a visible response is not a cache guarantee. We count every client's wait **from the common release time**, not just its HTTP service time.
+
+#### Changing metadata in a long conversation
+
+On stock 0.7.7 with Unbound and Dari, we replayed four synthetic ten-turn warehouse ledgers (18,395–18,771 prompt tokens). Every turn introduced a changing audit stamp, irrelevant to the requested fact. We matched facts, questions, seeds and reference answers, rotated arm order and isolated namespaces. Each strategy scored **40/40**, without returning another bay's value. Time is summed over all 40 requests including the four cold starts. Reuse and first visible latency cover the other 36.
+
+| Where the stamp went | Total wall | Follow-up token reuse | Median first visible | p95 first visible |
+|---|---:|---:|---:|---:|
+| Rewrite start of system message | 119.10 s | 0% | 2,844 ms | 2,863 ms |
+| Rewrite end of system message | 119.04 s | 0% | 2,837 ms | 2,882 ms |
+| Add only to latest question, removing prior stamps | 28.22 s | 90.98% | 87 ms | 2,785 ms |
+| Append to each new question and preserve earlier turns | 21.76 s | 97.04% | 71 ms | 82 ms |
+
+Appending without rewriting saved **81.7%** of time on this trace. Moving the volatile field to the *end* of the system message did not help: it still changed that complete message. These were ordinary chat requests, not a shared server-side conversation store. Use the approach only for non-authoritative metadata. Never demote system instructions, mix credentials or keep data you must remove for privacy.
+
+#### Shared system message: confirmation
+
+We used [the staged benchmark](tools/bench_prefill.py) on fresh stock servers. Six different synthetic systems per length, four distinct questions each, two matching dispatch orders per system, rotating which order runs first. The two releases matched on all prompt hashes, sizes and generation seeds. A new namespace isolates each burst. Each arm was **24/24** at every size with no code from another question. “Reused” counts bursts in which all three followers actually reused the shared system, not just a few template tokens.
+
+| Runtime | System | Simultaneous median | Staged median | Staged p95 to first content, including wait | Reused | Change in total time |
+|---|---|---:|---:|---:|---:|---:|
+| 0.7.5 | 2K | 1.68 s | 1.69 s | 1.75 s | 0/6 | +4.4% |
+| 0.7.7 | 2K | 1.60 s | 1.64 s | 1.47 s | 1/6 | −6.1% |
+| 0.7.5 | 8K | 5.31 s | 5.34 s | 5.56 s | 2/6 | −20.0% |
+| 0.7.7 | 8K | 5.31 s | 3.53 s | 5.24 s | 3/6 | −32.5% |
+| 0.7.5 | 27K | 16.80 s | 4.68 s | 16.43 s | 4/6 | −48.5% |
+| 0.7.7 | 27K | 16.88 s | 4.63 s | 4.49 s | 6/6 | −72.4% |
+
+At 27K on 0.7.7 the median number of tokens actually processed by prefill dropped from 108,051 to 27,258. Median follower dispatch came after 4.20 s, followed by 196 ms to first content. In a **separate** two-system control with distinct salts per client (`--separate-salts`), neither order reused any tokens. Both got 8/8 correct, in 16.83 versus 16.99 s. The paired comparisons are within each run: changing `--reps` changes the input set even with the same seed.
+
+With eight clients, four new 27K systems and seed 71251, both modes passed 32/32. Simultaneous bursts took a median 33.37 s. Staged bursts took **4.75, 33.09, 33.31 and 4.75 s**. The middle two had only 13 cached tokens per follower, despite the leader answering in about 4.13 s. Their inclusion matters: the staged p95 was 32.95 s. Measure real reuse and tail latency before relying on the four-client result.
+
+#### How much extra work is a checkpoint worth?
+
+Flare 0.7.7 has a [native setting for the predicted cost of splitting prefill](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/docs/gpu-prefix-cache.md#exact-endpoint-capture). We tested the following value in an **isolated** `flare run … --config PATH` file. It raises the *allowance*, not a guaranteed spend or hit rate. The normal default is `0.05`.
+
+```toml
+[server]
+scheduler_checkpoint_extra_work_fraction = 0.25
+```
+
+We matched the same four eight-client 27K groups above. No other launch argument changed. All four conditions answered 32/32 per condition without cross-talk.
+
+| Allowance | Dispatch | Median burst | p95 to first content | Median actual prefill tokens | Full system reused |
+|---|---|---:|---:|---:|---:|
+| 5% | Together | 33.37 s | 33.29 s | 217,075 | 0/4 |
+| 5% | After first content | 18.92 s | 32.95 s | 122,477 | 2/4 |
+| 25% | Together | 33.49 s | 33.45 s | 217,075 | 0/4 |
+| 25% | After first content | 4.92 s | 4.63 s | 27,711 | 4/4 |
+
+Staging plus the larger allowance cut **total time by 85.4%** versus simultaneous dispatch at the same allowance. Changing the allowance alone did not help. The staged 5% median averages two very different outcomes. With 25%, staged bursts all took 4.74–5.06 s. The sample is small and selected after seeing misses; this setting is not a general serving recommendation.
+
+**Independent repeat:** three new 27K systems, eight clients, seed 517979, with the 25% server run **first**. Both allowances reused the full system in all three staged bursts and got **24/24** correct. At the normal 5%, median wall fell from **33.76 to 4.95 s**. At 25%, it fell from 33.38 to 4.88 s; simultaneous requests scored 23/24 and staged requests 24/24. Across the original and new sets, stock staging reused the full system in 5/7 groups and 25% in 7/7. The independent repeat supports **staging**, not a consistent additional speedup from increasing the allowance.
+
+To repeat the independent test, start a fresh 0.7.7 server per configuration and run `python3 tools/bench_prefill.py --mode staged --prefix-size 27k --clients 8 --reps 3 --seed 517979 --receipt work/holdout.json` with a new receipt path each time.
+
+**Unrelated traffic:** the same 0.7.7 launches on a fresh 128-request media screen each graded 80/80 correctly. Raising the allowance increased total time from 73.27 to 75.05 s (+2.43%). Only three of 16 bursts got faster. The paired geometric mean burst time increased 3.51% (95% interval +1.07% to +5.64%). These results argue against changing the setting for a general-purpose server.
+
+We tested the mechanism on fresh inputs. Each group had four rendered lengths: `B−16`, `B−1`, `B+1`, `B+16`. Only the order changed. We ran six groups at each boundary, balancing all six orders of the three strategies. Token counts came from the server, not the system text alone. Median burst wall time:
+
+| Boundary B | Allowance | Together | B−1 request first | B+1 request first | Useful hits, minus / plus |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 5% | 1.75 s | 1.87 s | 1.85 s | 0/6 · 0/6 |
+| 2,048 | 25% | 1.93 s | 2.07 s | 0.93 s | 0/6 · 6/6 |
+| 8,192 | 5% | 5.46 s | 5.45 s | 5.41 s | 0/6 · 0/6 |
+| 8,192 | 25% | 5.48 s | 1.89 s | 1.90 s | 6/6 · 6/6 |
+
+Useful hits required all followers to reuse at least `B−200` tokens. Reusing 13 template tokens doesn't qualify. The 5% and 25% arms scored 143/144 and 144/144 respectively; the one miss was in a simultaneous burst. At 2K the larger allowance sometimes added cost with **no** gain. Do not pad real prompts to a guessed boundary. Test your actual template, timing and unrelated traffic before opting in.
+
+#### Keeping the current edit close to the question
+
+The [DFlash2 selector](https://inco.ai/blog/dflash2/) can use nearby text to propose several tokens at a time. [DSparse](https://arxiv.org/abs/2612.19852) and [AgSpec](https://arxiv.org/abs/2610.01108) approach distant history with different drafters. We tested a cheaper question: can the application improve locality without changing a token budget or the model?
+
+With the same four generated dictionaries and an equal-length context of 8,816–8,824 tokens per pair, moving the source changed observed draft acceptance substantially. Distances below count tokens **after the block** in the rendered prompt. The block itself and the growing answer also occupy space in a 2,048-token drafter window.
+
+| Distance | Drafts accepted | Median decode tok/s | Median request wall |
+|---:|---:|---:|---:|
+| 114 | 97.0% | 200.3 | 2.804 s |
+| 1,004 | 97.9% | 201.6 | 2.806 s |
+| 1,864 | 61.6% | 130.9 | 3.578 s |
+| 2,204 | 59.1% | 129.8 | 3.581 s |
+| 3,074 | 63.4% | 133.7 | 3.536 s |
+| 8,174 | 59.5% | 128.6 | 3.597 s |
+
+All 24 copies matched exactly and all eight separate lookups were correct. The seventh proposal's acceptance was 91.6% at the nearest position versus 26.4% at the farthest, counting accepted tokens at that depth over proposals offered at that depth. The change is consistent with a window effect, not proof of the sole cause. This pilot measures verbatim text, not the correctness of an edit.
+
+We then used [an actual edit](tools/bench_locality.py): change one value in a short Python dictionary and return the entire block, leaving all other characters intact except for an optional final line ending. Twelve matched seeds per comparison, alternating order, Unbound + Dari on 0.7.7. The cold pair moves the **same** text within 8,829–8,834 tokens. The warm pair preserves the earlier turn and appends a current excerpt in one arm, using roughly 295 extra tokens. All 24 history setups returned the requested acknowledgment. Every arm generated 3,451 tokens across its 12 replies.
+
+| Placement | Correct | Median first visible | Median edit wall | Median decode tok/s | Drafts accepted | Total edit time |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold, source first | 11/12 | 1.369 s | 3.608 s | 130.1 | 61.2% | 42.97 s |
+| Cold, source last | 12/12 | 1.368 s | 2.811 s | 200.1 | 97.3% | 33.86 s |
+| Prior turn, no excerpt | 12/12 | 103 ms | 2.338 s | 129.6 | 60.3% | 28.13 s |
+| Prior turn, repeat excerpt | 12/12 | 133 ms | 1.667 s | 191.0 | 92.7% | 20.11 s |
+
+Overall edit time fell **21.2% cold** (paired 95% bootstrap interval 19.5–22.9% saved) and **28.5% on the follow-up** (25.8–30.9%). Including the 16.95 s of history setup per arm still saved 17.8% overall. Both follow-up arms reused 8,784–8,789 tokens per request. The excerpt made the first visible token slightly **later**, but the complete edit arrived sooner. This is useful for copying and localized edits, not evidence for repeating a whole file or duplicating stale code.
+
+**Control without a drafter.** The normal eight-lane core rejected `--mtp-draft-tokens 0` at startup: it contains no ordinary decode graphs. No samples were recorded from that attempt. We exported a separate one-lane Unbound MXFP8 + Dari control with [`--include-no-mtp`](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/docs/cli-design.md) and verified its 43 signed graphs. The two 0.7.7 launches used that **same core** and differed only by the zero-draft flag. They replayed the first six cold pairs with matching hashes, seeds and token counts (1,725 generated tokens per arm).
+
+| Decode | Far → near median tok/s | Far → near draft acceptance | Far → near exact / 6 | Change in total edit time |
+|---|---:|---:|---:|---:|
+| Seven proposals | 131.7 → 196.6 | 61.2% → 95.7% | 6 → 6 | −20.0% |
+| Ordinary | 41.2 → 41.2 | Not reported | 5 → 6 | +0.2% |
+
+With ordinary decoding, total time went from 49.95 to 50.04 s (paired change −0.18% to +0.51%). With proposals it went from 21.32 to 17.05 s (−21.65% to −18.24%). The near/far speed difference essentially disappeared without speculation. This supports a drafting benefit for these edits, not a guarantee for arbitrary prompts.
+
+We keep instructions and tool definitions intact. [Shared-prompt eviction research](https://arxiv.org/abs/2612.00909) found that dropping them could hurt tool recall on other models. An ordinary prefix-cache miss with the full prompt supplied just means recomputing it. Neither [intent-based eviction](https://arxiv.org/abs/2611.09715) nor [distributed prefill/decode reallocation](https://arxiv.org/abs/2611.12304) was part of our single-device comparison.
+
+#### Is there enough repetition in agent work?
+
+We tokenized the recorded assistant text and tool names/arguments from the eight public AA traces with the Unbound tokenizer. The last request in each trace contains no recorded answer, leaving **160** replies. Each search used only that reply's earlier messages, never another task, a later turn, rendered role delimiters or the hidden test answers. Six-token spans could overlap, but each covered token counted once. The simpler causal predictor looked at the previous four output tokens and took the continuation of the most recent match in those earlier messages. No match counted as a miss; no lookup crossed a message boundary.
+
+| Recorded replies | Tokens | Inside a six-token copy | Copy found only beyond 2,048 tokens | Next token matched by lookup | Next seven all matched |
+|---|---:|---:|---:|---:|---:|
+| Coding, 105 turns | 11,847 | 50.1% | 9.1% | 33.8% | 13.9% |
+| General, 55 turns | 14,383 | 16.6% | 7.8% | 11.5% | 5.7% |
+
+The percentages use **all recorded reply tokens** as denominator, including positions where the predictor could not propose. This supports testing locality specifically for coding, not replacing the current draft model with a lookup table. It is an offline diagnostic inspired by [SuffixDecoding](https://arxiv.org/abs/2411.04975), not an acceptance rate or a server speedup.
+
+#### Smaller proposal head
+
+We also measured a fixed candidate subset, **not** a quantization of the target. The prototype scores IDs 0–98,303 and 246,272–248,319, masks the final 243 padding rows and maps the top 16 back to original IDs before selection. It leaves the target vocabulary intact. We checked ties, padding, tail IDs, the remap and the unchanged BF16 source weights. NVFP4 storage for this projection fell from 286,064,644 to 115,605,508 bytes. Each median below covers 42 alternating, cold-L2 CUDA graph replays on the same random BF16 hidden states and actual Unbound projection weights, including the shortlist and remap.
+
+| Proposal rows | Full head, ms | Smaller head, ms | Median paired saving, ms |
+|---:|---:|---:|---:|
+| 7 | 1.213 | 0.537 | 0.675 |
+| 28 | 1.368 | 0.586 | 0.781 |
+| 56 | 1.523 | 0.654 | 0.871 |
+
+The fixed subset covered every recorded coding payload token and 99.41% of general ones, but only 88 of 96 first choices on the separate numerical panel. The savings are less than a millisecond per invocation. Lost proposals can easily cost more than that. [NanoSpec](https://arxiv.org/abs/2605.26444) instead selects a context-dependent subset at each generation step without training.
+
+#### Chart titles at a known location
+
+We compared whole-chart detail with a targeted crop, motivated by [zoom decomposition](https://arxiv.org/abs/2611.26904) and the [cost of pruning visual tokens in hybrid models](https://arxiv.org/abs/2612.08134). The first 24 [NVIDIA Synthetic Charts V1](https://huggingface.co/datasets/nvidia/Synthetic-Charts-V1/tree/9f1db4f54d230fbc19ca3da178692bad15a3dcf9) title examples were used to choose a policy. The next 131 had disjoint source hashes. We rotated all three treatments, keeping each source, question and sampling seed identical, with zero cached prompt tokens, on Unbound + Dari / 0.7.7. The score compares the complete title after Unicode NFKC, case and whitespace normalization and trimming surrounding punctuation.
+
+| View | Titles / 131 | Median visual tokens | First visible, median | Total incl. preparation | Seconds per correct title |
+|---|---:|---:|---:|---:|---:|
+| Full, auto | 82 | 700 | 387 ms | 69.57 s | 0.848 |
+| Full, low | 77 | 252 | 246 ms | 50.88 s | 0.661 |
+| Top quarter, low | 94 | 175 | 236 ms | 47.72 s | 0.508 |
+
+For the crop, the isolated worker applied EXIF orientation, kept the top `ceil(height/4)` rows at full width, then used the normal low-detail resize and 256-token limit. Total time fell **31.4%** (paired 95% interval 29.4–33.5% saved). Compared with full auto it recovered 20 titles but **lost eight** (net gain 12, paired interval +2 to +23). Just reducing whole-image resolution lost five by count. The location was supplied, not predicted. The earlier single-lane, original-precision auto result of 86/131 is context, not a matched runtime control. Do not use this crop for questions about values, axes or charts with titles elsewhere.
+
+**Second seed:** we reran the same 131 images with the two candidate views, reversing the initial order. Source and processed-image digests were identical to the first trial. Full auto scored 78/131 in 69.28 s; the top quarter scored 93/131 in 45.29 s. Pooling both seeds, the crop saved 33.0% of total time (95% interval 31.4–34.6%) and improved accuracy by 10.3 percentage points (+4.2 to +16.8). We resampled images, keeping both seeds together. Eleven images improved on both seeds; two regressed on both.
+
+#### One document with several questions
+
+Using the same model, we generated eight fresh sets of four labels and eight sets of eight. Every label contained two different codes. We asked for the primary codes in shuffled order, using either independent questions with all labels, independent questions with just the referenced label, or one ordered question with all labels. The single-question option had the same aggregate output budget. All images were prepared outside the timing window. No approach reused any prompt tokens on this workload.
+
+| Strategy | Four labels, median wall | Exact / 32 | Eight labels, median wall | Exact / 64 | All labels correct / 16 sets |
+|---|---:|---:|---:|---:|---:|
+| All pages per request | 3.38 s | 32 | 12.30 s | 61 | 14 |
+| Referenced page only | 1.29 s | 31 | 2.60 s | 59 | 11 |
+| One ordered question | 1.04 s | 31 | 2.10 s | 57 | 12 |
+
+Across all sets, selecting pages reduced total time from 125.44 to 31.30 s but dropped from 93 to 90 correct answers out of 96. Combining questions took 24.93 s but dropped to 88/96. In the eight-label sets, four specific codes were wrong under **both** shortcuts. Neither method preserved the original grade. This is a same-document, same-operator experiment, not a reason to combine unrelated clients' data.
+
+#### Duplicate media conversion
+
+The optional in-process gateway cache can miss simultaneously for several callers. A prototype shared a pending conversion only for the same authorization scope, bytes, type and options. Across 12 paired four-way bursts per condition, **432/432** per-request media digests matched. Separate authorization scopes, different options, a one-byte cache, distinct media and hot-cache hits were controls. On cold duplicates of the same image, OCR image, PDF or clip, aggregate conversion subprocess CPU time fell 75.7% and aggregate burst wall time fell 10.5%. The distinct-image and separate-scope timings were inconclusive. This is **preparation only**, not inference, and is not enabled by the launcher.
+
+On a less artificial mix, we replayed the actual 360 attachment occurrences from the 504-request panel, in the same order with four converter workers. They contained 66 distinct sources. Each policy started with an empty cache, retained it across the sequence and ran three times, rotating policy order. All **3,240** results matched the uncached conversion digests.
+
+| Conversion policy | Median sum of burst times | Median subprocess CPU time |
+|---|---:|---:|
+| Cache off | 11.06 s | 36.72 s |
+| Existing `--cache-mib 64` | 2.86 s | 7.37 s |
+| Same cache + shared in-flight work | 2.85 s | 6.63 s |
+
+The existing cache saved **74.4%** of conversion wall time across all three runs. Sharing in-flight work saved another 9.3% of subprocess CPU time but just 0.75% of wall time. We didn't add this coordination to the gateway. These tests exclude HTTP and inference; they cannot be added directly to the mixed-panel speedups. Only opt into caching where retaining converted media in RAM is acceptable.
+
+### Reproducing the panels
+
+Use the [dedicated loopback commands](README.md#verification-and-compatibility) and [mixed workload commands](README.md#check-a-running-deployment). `bench_mixed.py --panel full` uses seed 9308, alternating work, long mixed prompts, text, stills, scans, clips and rotating media, with six repetitions per client count. `--panel screen` uses the same seed and four repetitions of four workload types at eight clients. We checked both schedules against the private test harness on all 504 and 128 request identities, respectively. Same case IDs, source hashes and generation seeds; no stored client conversations. `--panel context` uses the exact three cold prompt hashes from the long run. The context seed is 72295. Use separate fresh servers; run `--context 1048576` for the large lookup panel.
+
+The activation check used a clean local clone of the release with the candidate files overlaid. Automatic setup installed both verified ARM64 binaries side by side and built `exporter-packed` and `exporter-next-accurate-hc` from the pinned sources. All 91 package names and versions matched. With an existing authorized publisher and signed two-slot core, the managed 0.7.5 launch, service reuse, offline 0.7.7 restart, model discovery, streamed and buffered replies and 64-token image-floor probe succeeded. An invalid explicit alpha was rejected without stopping the active process. No first-use publisher consent was automated. Device checks passed: 106 stock tests (including KV-tail, GDN recovery and grammar), 94 recovery/grammar tests with corrected kernels, and four [upstream 4K/8K HC reference cases](https://github.com/local-inference-lab/hyperflare-recipes/blob/12bc3ae234af855eca6aba58ba7d6a4379c72c00/tests/recipes/test_qwen38_hc_factored_mxfp8_cuda.py) with and without the fused MLP.
+
+### DFlash2-v2 and v3 on Unbound
+
+The two new [draft pins](patches/hyperflare-qwen4-next.patch) are [v2](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v2/tree/902d3d6dde868ccff08da134b47889a023ed1ce6) and [v3](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v3/tree/4c7e1c7a86dfa934d8f7b74081807740d4adf964), both listed as Apache-2.0. We verified all three configs and weights, including finite BF16 values, the same 81 tensor names and shapes, and 395,158,784 parameters each. These are **eight-lane, two-vision-slot, packed, stock 0.7.5** measurements, not the earlier single-lane screen or the publishers' Basalt numbers. Each core had 106 verified graphs.
+
+| Drafter | 168-turn AA wall | AA median first token | Tool accepted | Tool time | Tool tok/s | Exact replay edits / 32 | All 64 turns |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dari | 353.96 s | 196 ms | 88.95% | 623 ms | 187.2 | 5 | 34.28 s |
+| v2 | 339.64 s | 197 ms | 91.16% | 610 ms | 196.7 | 13 | 33.15 s |
+| v3 | 344.48 s | 237 ms | 94.66% | 566 ms | 201.9 | 9 | 32.76 s |
+
+All selected the right tools **32/32** after the AA run, using seeds 61937 and 71863. The [existing edit test](#agent-drafters-and-terms) checks exact expression structure plus example outputs, not functional equivalence. On paired tool turns, v3's geometric mean wall time was 6.55% lower than Dari's (95% bootstrap −10.61% to −2.85%). Its AA time was within 1.2 seconds of Dari’s 345.60 s repeat; v2's lower AA wall time did not establish a consistent win across tasks.
+
+A second start for each core ran **holdout → local quality → short media panel**, in that order. The media screen uses 16 bursts of eight simultaneous requests (four repetitions of text, stills, rotating media and alternating traffic). Its 80 gradeable questions are a subset of a different burst schedule; do not compare the scores as fractions of 360.
+
+| Drafter | Code 8 tok/s | Prose 8 tok/s | Distinct mixed text 8 tok/s | Local / 22 | Media / 80 | 128-request wall |
+|---|---:|---:|---:|---:|---:|---:|
+| Dari | 420.41 | 312.99 | 221.89 | 14 | 80 | 70.33 s |
+| v2 | 426.51 | 312.25 | 226.74 | 13 | 78 | 69.59 s |
+| v3 | 420.82 | 312.48 | 234.56 | 16 | 80 | 70.04 s |
+
+V2 missed a still-image label and a raster PDF code. V3's matched mixed-text rate improved 4.14% (95% interval +0.41% to +7.17%) but the earlier post-AA control had already reached 231.92 tok/s. This is evidence for **trying v3 on tool-heavy traffic**, not a reason to force a new drafter download on existing installations.
+
+#### Do 0.7.7 and v3 work better together?
+
+No clear gain. We crossed both runtimes with both drafters using the same AA revision, task lengths, namespace and sampling policy. **First visible** excludes turns without any visible answer text; counts are shown because some turns contain only reasoning, structured fragments or control tokens. The tool panel followed the replay and all four configurations chose 32/32 tools correctly.
+
+| Runtime / draft | AA wall, s | First visible p50 / p95, s | Visible / 168 | Tool median | Draft acceptance on tools |
+|---|---:|---:|---:|---:|---:|
+| 0.7.5 Dari | 353.96 | 0.287 / 1.272 | 150 | 623 ms | 88.95% |
+| 0.7.7 Dari | 336.53 | 0.236 / 1.161 | 152 | 619 ms | 89.63% |
+| 0.7.5 v3 | 344.48 | 0.351 / 1.139 | 151 | 566 ms | 94.66% |
+| 0.7.7 v3 | 343.87 | 0.264 / 1.178 | 152 | 655 ms | 88.77% |
+
+On v3 the new runtime improved median time to first visible output but reduced total replay wall by just **0.18%** (95% interval −4.09% to +4.36%). Against Dari on 0.7.7, v3 was 2.18% slower in the first run (−4.43% to +9.39%, resampling all eight tasks with replacement, 4,000 draws, seed 6638). The paired tool-turn wall difference on 0.7.7 was +4.61% (−0.40% to +10.80%). Do not multiply the separate wins from the earlier comparisons.
+
+High-effort **functional** repairs were an exception. The combination got 36/36 with 7,428 reasoning tokens in 83.14 s, or **2.31 s per success**. That was 17.0% less time per success than 0.7.5 Dari (95% interval −25.0% to −9.9%), and 8.8% less than 0.7.5 v3 (−18.8% to +0.7%). It did not transfer reliably: thinking off gave 26/36 versus 30/36 with stock, and the public bank lost one instruction-following answer at each effort (32/36 off, 33/36 high). On the high-effort public bank the median first visible answer came after 1.034 s rather than 1.220 s, but the cost per correct answer was nearly unchanged (12.88 vs 12.96 s).
+
+Most of that high-effort improvement was also present **without changing the draft**. On 0.7.7, Dari got 31/36 off and 35/36 high. High effort used 6,982 reasoning tokens and 83.39 s, with a median 1.673 s to visible text. Cost per success fell from 2.78 to **2.38 s** relative to 0.7.5 Dari (−14.3%, 95% interval −26.0% to −1.8%). Changing Dari to v3 on 0.7.7 lowered that cost by a further 3.1%, but the interval spanned −14.3% to +6.9%.
+
+On the [12 harder functions](#can-cheap-attempts-decide-when-to-think) at 0.7.7, both drafts managed only 28/48 without thinking. At high effort, v3 solved 41/48 in 165.74 s, versus 40/48 in 169.52 s with Dari. V3 gained two and lost one, spent 15,233 instead of 14,599 reasoning tokens and reduced cost per success by 4.6% (−18.9% to +14.9%). These measurements don't establish a reliable extra gain from replacing the draft.
+
+### Checkpoint controls
+
+The [Chiseled NVFP4](https://huggingface.co/WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4/tree/ade21818ea2487f9bd35a4e44319e41ca0474487) and [Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f) snapshots contain 4 and 34 weight files respectively. We verified their source pins, normalized both embedding precisions independently, and ran the installed recipe's index and geometry checks. Chiseled's ten `indexed_attention` blocks occupy the same positions as the recipe's `full_attention` blocks. Its expert payloads stay NVFP4. Swift's fused BF16 experts are **converted at export to W4A16 NVFP4**, not assigned guessed A4 calibration scales.
+
+- The two independent BF16 tables matched their sources and each other across **40,960,917,504 payload bytes** (SHA-256 `e777baa9cd999d82c13ff4abefdf3ba2fe50be385ede6b959313bf99526536bd`).
+- Both FP8 conversions produced identical files for all 128 planes. The 20,480,458,752 FP8 payload bytes also matched Unbound in logical row order (SHA-256 `6f37d85ef9fa8ca0adbb03b0920c3ffa53a1d039cfb56b1924b280285803d337`, global scale `0.005126953125`). This controls one difference between checkpoints; the expert weights and inference precisions can still differ.
+
+### Chiseled versus Unbound
+
+These are local measurements against **Unbound**, not WarCollar's comparison against NVIDIA stock weights. Both targets used the same 0.7.5 runtime, MXFP8 dense conversion, calibrated NVFP4 routed experts, Dari, two vision slots and eight lanes. “BF16” and “FP8” describe **the embedding table only**. The BF16 table is the checkpoint's lossless layout; the FP8 table is our conversion. Both Chiseled variants exported 106 signed graphs. Their embedding payloads occupied 38.1 and 19.1 GiB respectively.
+
+The [public-subset command](README.md#verification-and-compatibility) uses one matched seed per question (root seed 61937), 8 GSM8K, 8 MATH-500 and 20 IFEval prompts. All 36 cases were run with thinking off and again at high effort with a 3,072-token reasoning limit and a 4,096-token total limit. Natural stop, unique cache namespace per attempt, same input token counts, no empty, truncated or failed requests. These are **small pinned subsets**, not the publishers' full benchmarks. Time per success includes the cost of wrong answers. First visible text excludes thinking, role headers and control tokens.
+
+| Target / table | Effort | Math / 16 | IFEval / 20 | Total / 36 | All output tokens | Reasoning tokens | Median visible, s | Wall, s | s/correct |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unbound FP8 | Off | 15 | 18 | 33 | 20,359 | 0 | 0.079 | 268.62 | 8.14 |
+| Chiseled BF16 | Off | 16 | 16 | 32 | 14,583 | 0 | 0.083 | 186.00 | 5.81 |
+| Chiseled FP8 | Off | 16 | 17 | 33 | 15,631 | 0 | 0.085 | 205.71 | 6.23 |
+| Unbound FP8 | High | 16 | 18 | 34 | 33,729 | 12,035 | 1.220 | 440.49 | 12.96 |
+| Chiseled BF16 | High | 16 | 18 | 34 | 29,346 | 11,354 | 1.264 | 367.68 | 10.81 |
+| Chiseled FP8 | High | 16 | 18 | 34 | 27,869 | 10,880 | 1.155 | 362.25 | 10.65 |
+
+At high effort both Chiseled runs passed the **same 34** questions. The reductions in wall time were 16.53% (BF16) and 17.76% (FP8). The savings came almost entirely from **shorter instruction-following replies**: those 20 requests took 385.40 s on Unbound, 312.56 s with native Chiseled and 304.01 s with FP8. Math time was 55.08, 55.13 and 58.24 s. At most two requests per high arm reached the reasoning cap. With thinking off, FP8 Chiseled traded one lost instruction for one gained math answer.
+
+The grading direction changed for code and tools:
+
+| Target / table | Repairs off / 36 | Off s/correct | Repairs high / 36 | High s/correct | High reasoning tokens | Tools / 32 | Median tool ms | Media screen / 80 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unbound FP8 | 30 | 0.419 | 34 | 2.781 | 7,666 | 32 | 623 | 80 |
+| Chiseled BF16 | 27 | 0.572 | 36 | 3.330 | 10,153 | 30 | 592 | 78 |
+| Chiseled FP8 | 28 | 0.453 | 36 | 3.448 | 11,032 | 30 | 655 | 74 |
+
+Both Chiseled variants completed all high-effort repairs correctly, but spent 19.7% and 24.0% more time per success than Unbound. A paired bootstrap of 4,000 draws (seed 9308; resample whole case IDs within each family, keeping repetitions together) put FP8 Chiseled's high-effort change in cost per success at **−28.8% to −4.0%** for public questions but **+0.9% to +57.5%** for repairs. These intervals describe the sampled cases, not other repositories. Chiseled made valid but incorrect tool selections. Its FP8 media misses were two positions, three OCR labels and a PDF table. The three 128-request screens took 70.33, 70.23 and 70.77 s respectively. Independent exports, tuning and non-deterministic reductions can also affect grades.
+
+#### Does v3 close the gap on Chiseled?
+
+The FP8 Chiseled exports each had 106 verified graphs. Their recorded preparation arguments differed only in drafter. Swapping Dari for v3 raised eight-client repeated code from 384.8 to 427.9 tok/s. Median tool time fell from 655 to 572 ms, with 31/32 correct instead of 30/32. The geometric mean tool-turn difference was −6.75% (95% interval −17.56% to +3.35%). The media screen scored 79/80 rather than 74/80, but took 71.55 instead of 70.77 s.
+
+It didn't solve the task-quality problem. On the public questions, v3 dropped one net answer at each effort (32/36 off, 33/36 high). One off response used all 4,096 tokens; both drafters failed that case. At high effort wall time was essentially unchanged (361.90 vs 362.25 s), but v3 spent **18.8% more reasoning tokens** and time to first visible text rose from 1.155 to 1.914 s. It got 26/36 functional repairs off and 36/36 high. The high-effort cost was still 3.41 s/correct, 22.5% above Unbound + Dari. The faster repeated code does not imply faster repairs.
+
+### Swift versus Unbound
+
+The [Swift model card](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) compares against base Qwen4 and emphasizes `xhigh`. Here we used the same **off and high** settings, questions, request seeds, sampling and limits as in the Chiseled comparison, with Unbound as the control. Both Swift exports had 106 verified graphs. All 34 MoE tuning entries in each export used W4A16. Neither is an unmodified BF16 run.
+
+| Target / table | Effort | Math / 16 | IFEval / 20 | Total / 36 | Output tokens | Reasoning tokens | Median visible, s | Wall, s | s/correct |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Swift BF16 | Off | 15 | 17 | 32 | 15,296 | 0 | 0.082 | 214.01 | 6.69 |
+| Swift FP8 | Off | 16 | 14 | 30 | 14,745 | 0 | 0.085 | 205.75 | 6.86 |
+| Swift BF16 | High | 16 | 18 | 34 | 35,914 | 14,761 | 1.452 | 485.15 | 14.27 |
+| Swift FP8 | High | 16 | 17 | 33 | 30,998 | 13,143 | 1.942 | 423.20 | 12.82 |
+
+With thinking off, shorter outputs saved time but lost one or three correct answers. At high effort Swift BF16 took **10.1% longer** at the same grade as Unbound. Swift FP8's time per success was 1.0% lower, with a paired 95% interval of −15.8% to +14.2%. It lost one answer and spent **9.2% more reasoning tokens**. These data do not show a reliable reasoning-efficiency win on our workload.
+
+A different picture emerged on repeated code generation. Eight clients reached 456.3 and 468.8 tok/s with Swift BF16 and FP8, versus 428.0 on the fresh Unbound control. Corresponding prose rates were 327.4, 319.2 and 319.7 tok/s. Uncached 25K prefill fell to 6,125 and 6,098 versus 7,023 tok/s. The short media screens scored 79/80 in 73.44 s and 80/80 in 72.25 s, respectively.
+
+Swift completed **30/32** required tool calls exactly with BF16 embeddings and **31/32** with FP8, versus 32/32 for Unbound. In all three misses, the runtime reported that the model had not finished a required tool call. Neither profile received a replacement sample. After the first interrupted BF16 run, we resumed at the next unsent request and checked all 64 request hashes against the control. The restart changes cache conditions, so we do not report a continuous 64-turn time for that run. Both Swift profiles matched 6/32 replay edits exactly.
+
+On the separate functional repairs, both Swift variants scored **30/36 off** and **36/36 high**. At high effort the BF16-table variant used 9,146 reasoning tokens and 2.978 s/correct, and FP8 used 9,928 and 3.156 s/correct. That is 7.1% and 13.5% more time per solved repair than Unbound + Dari. The result is sensitive to the task, the effort and the cost of an incorrect answer. For example, counting only correct high-effort repairs delivered in three seconds, Dari managed 22/36, v2 27/36, v3 26/36, Chiseled BF16 and FP8 21/36 and 22/36, and Swift 24/36 and 23/36. The three-second cutoff is illustrative, not an SLA.
+
+### Full media and long-context confirmation
+
+We repeated the 504-request panel rather than promoting a checkpoint from repeated code or the shorter screen. **All** includes four- and eight-client bursts. The **eight-client** columns cover 336 of those requests (42 bursts); 240 have exact grades. Each row matched every source hash, lane, seed, prompt length and image-token count. All targets here have FP8 embedding tables. Unless specified, the runtime is 0.7.5, draft is Dari and kernels are stock.
+
+| Configuration | All seconds | All / 360 | Eight-client seconds | Eight / 240 | Text tok/s | Mixed tok/s | Media req/s | Mixed p95 first, s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Fresh Unbound | 332.91 | 358 | 203.09 | 238 | 235.72 | 138.54 | 2.845 | 2.862 |
+| Unbound repeat | 333.08 | 358 | 205.27 | 239 | 225.92 | 141.76 | 2.836 | 2.680 |
+| Unbound, 0.7.7 | 325.07 | 359 | 199.32 | 239 | 242.98 | 143.01 | 2.894 | 2.660 |
+| Unbound, v3 | 337.67 | 359 | 206.19 | 240 | 233.70 | 134.20 | 2.880 | 2.925 |
+| Unbound, v3, 0.7.7 | 331.53 | 359 | 203.89 | 240 | 235.19 | 143.21 | 2.809 | 2.622 |
+| Unbound, `accurate-hc` | 351.24 | 358 | 214.58 | 239 | 239.28 | 135.79 | 2.657 | 3.106 |
+| Chiseled | 330.20 | 354 | 203.08 | 236 | 237.01 | 151.37 | 2.718 | 2.951 |
+| Swift | 340.01 | 354 | 209.67 | 238 | 240.03 | 143.34 | 2.675 | 2.909 |
+
+Chiseled had the highest median alternating rate but virtually identical eight-client wall time to fresh Unbound. Its six misses included three bar charts. Swift missed four PDF tables and two image labels. Even two runs of the same signed stock core exchanged two correct for two incorrect answers. A one-answer difference here does not demonstrate a quality advantage. The combination of corrected attention and cooperative hyperconnections took **5.5% more total time** than fresh stock without a higher grade.
+
+The new runtime's gain with Dari did not depend on generating fewer tokens. The 42 eight-client bursts produced **19,593 → 19,596** tokens. Restricting the comparison to the 34 bursts with identical per-lane output counts still gave a −1.81% geometric mean wall change (paired 95% interval −2.95% to −0.54%). In the 24 eight-client bursts made entirely of media, the new runtime completed 191/192 correctly in 68.01 s versus 190/192 in 69.02 s on fresh stock and 191/192 in 68.96 s on the stock repeat. V3 got 192/192 in 69.37 s (0.7.5) and 70.11 s (0.7.7). These are subsets, not additional independent runs.
+
+#### Retrieval at the actual prompt lengths
+
+Each fresh 1,048,576-token server saw three prompts containing three text codes, a PDF code near the start and a shape color near the end. Every prompt was immediately repeated. All rows recovered **30/30 facts** and gave six exactly correct answers. Cold requests reused at most 13 tokens; repeats reused the entire measured prompt. The table reports **time to first streamed token**, not time to finish the reply.
+
+| Configuration | 128,392 cold | 256,244 cold | 979,868 cold | 979,868 replay |
+|---|---:|---:|---:|---:|
+| Fresh Unbound | 18.85 s | 41.15 s | 239.54 s | 272 ms |
+| Unbound, 0.7.7 | 19.61 s | 41.47 s | 239.03 s | 69 ms |
+| Unbound, v3 | 19.15 s | 41.00 s | 238.71 s | 268 ms |
+| Unbound, v3, 0.7.7 | 20.06 s | 41.67 s | 239.16 s | 49 ms |
+| Unbound, `accurate-hc` | 20.78 s | 45.13 s | 259.01 s | 258 ms |
+| Chiseled | 19.30 s | 41.22 s | 238.72 s | 253 ms |
+| Swift | 21.66 s | 45.93 s | 258.02 s | 280 ms |
+
+On the **same signed Dari core**, 0.7.7 reduced first-token latency on all three replays. Complete reply time improved only at 979,868 tokens (803 → 490 ms); at 128,392 and 256,244 it rose from 390 to 433 ms and 407 to 446 ms. On the v3 core the 49 ms first token still meant **559 ms to complete**, versus 765 ms on 0.7.5.
+
+The historical single-lane MXFP8 Dari run used the same request hashes at 128,392 (19.46 s) and 979,868 (236.76 s cold, 1.20 s replay). The earlier middle prompt had **250,248** tokens, not 256,244, so it isn't a matched comparison. The historical original-precision 979,868-token result was 247.90 s. These are single retrieval probes, not long-form reasoning scores or evidence of a one-million-token speedup across applications.
+
+### ThinkingCap experiment
+
+[The model card](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B/blob/debbacbf319359d7ba2ec924da7dce4d4ffe44cf/README.md) reports a 29% macro-average reduction in output tokens versus the original Qwen model on other benchmarks, at `xhigh` on vLLM with H200/B300 hardware and MTP. Our comparison is against **Unbound** on one GB10. We verified the 33 BF16 shards and made a local W4A16 expert / FP8 table conversion using the Swift path. This was **not** the publisher's compressed-tensors NVFP4 checkpoint. The 106-graph core used the same export options, Dari drafter, two image slots and 0.7.5 runtime as the other FP8-table targets. This is a research build, not a new launcher target.
+
+| Task | Effort | Correct / 36 | Output tokens | Reasoning tokens | First visible, median | Seconds per success | Change vs Unbound |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Public | Off | 33 | 17,102 | 0 | 0.085 s | 7.215 | −11.4% |
+| Public | High | 31 | 37,010 | 13,968 | 1.456 s | 16.119 | +24.4% |
+| Functional repairs | Off | 31 | 870 | 0 | 0.098 s | 0.410 | −2.2% |
+| Functional repairs | High | 36 | 10,483 | 9,559 | 2.505 s | 3.117 | +12.1% |
+
+At high effort ThinkingCap gained one public answer and lost four. It generated 9.7% more tokens overall and 16.1% more reasoning tokens. One instruction-following answer reached 4,096 tokens. Removing that pair from both targets still leaves 432.07 s for 31 successes versus 385.31 s for 33. The full-sample cost-per-success change was +7.1% to +49.3% in the paired 95% interval. It solved all high-effort repairs, but spent more time to do so.
+
+ThinkingCap passed 32/32 tool selections and 80/80 on the 128-request media screen (71.10 s). The 22-case local score was 11, versus 14 in the repeated stock test. Eight-client repeated code and prose reached 458.5 and 309.1 tok/s. At 25K, prefill was 6,069 input tok/s. Faster repeated code again did not translate to fewer reasoning tokens or a cheaper high-effort solution.
+
+#### Extra-high reasoning on new math questions
+
+We repeated the model card's `xhigh` effort, temperature 1.0, top-p 0.95, top-k 20 and min-p 0 on all four FP8-table targets. The local test used six level-4 and six level-5 integer-answer MATH-500 questions outside the earlier public subset. We used seed 148923, with 6,144 reasoning tokens and 8,192 total available per request. No response was truncated or hit the reasoning cap. This is a small one-seed sensitivity check, **not** the publisher's evaluation.
+
+| Target | Correct / 12 | Output tokens | Reasoning tokens | First visible, median | Total wall | s/correct |
+|---|---:|---:|---:|---:|---:|---:|
+| Unbound | 12 | 7,212 | 3,873 | 1.376 s | 58.53 s | 4.877 |
+| Swift | 12 | 7,395 | 4,044 | 1.402 s | 60.28 s | 5.023 |
+| Chiseled | 11 | 5,990 | 2,864 | 0.918 s | 47.21 s | 4.291 |
+| ThinkingCap | 12 | 8,532 | 4,414 | 1.285 s | 68.42 s | 5.702 |
+
+The intermediate-algebra question that Chiseled missed took 26.76 s on Unbound alone. On the 11 questions all four solved, Chiseled took 30.81 s and Unbound 31.77 s. Neither Swift nor ThinkingCap improved overall time at the same score as Unbound. The direction of the result is specific to these prompts, checkpoint conversions and decoding policy.
+
+### Candidate screening beyond the baseline
+
+- [ThinkingCap NVFP4](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B-NVFP4) uses `compressed-tensors` W4A16 and per-shard FP8 embedding scales, not the ModelOpt tensors consumed by this launcher. The [BF16 version](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B/tree/debbacbf319359d7ba2ec924da7dce4d4ffe44cf) instead has the same 1,466 tensor names, configuration, tokenizer and chat template as Swift. Matching geometry does not imply matching weights.
+- [Lean NVFP4](https://huggingface.co/sojufx/Qwen4-35B-A3B-Lean-NVFP4/tree/7f0279e5abc9ad331d02258f3122598e7d78458d) has 251 additional tensor names, including inverse scales for the head and dense layers. The [SGLang benchmark](https://github.com/sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe) uses warm, temperature-zero decoding, not our sampled end-to-end timings. We did not treat either format as a drop-in target or substitute an upstream rate.
+- We verified the pinned configurations and every weight byte of the new [scoltzero v2](https://huggingface.co/scoltzero/Qwen4-35B-A3B-DFlash2-v2/tree/da38f189c036ad910aaf7c72aa839a61e1f79abd), [tokspur](https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2/tree/69f72e3b8c53f33814eb983f0ac8224a588702b7) and [Avran](https://huggingface.co/avran-ai/Qwen4-35B-A3B-abliterated-DFlash2/tree/b0f0fefc71c1d2f4c6fc4d4d9a6419765e70a4c2) drafts. All have 81 tensors with the same names, dimensions and finite BF16 format as Dari. Their training targets differ. A compatible artifact alone is not evidence of better acceptance.
+- [Arbora](https://arxiv.org/abs/2611.38735) and [Zero Entropy Speculation](https://arxiv.org/abs/2612.25280) rely on tree verification. They cannot be activated by increasing the proposal count on these linear-path graphs. [Recent selected-attention results](https://github.com/local-inference-lab/hyperflare-recipes/pull/551) measured a different attention component with one KV head. [Hyperflare's tiered transfer changes](https://github.com/NVIDIA/hyperflare-inference/pull/1117) concern host-backed extensions; our normal server keeps that tier disabled.
+- The [newer tokspur revision](https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2/tree/c9118e7472c2244978cc94454fe1b7e1288ed63f) changed the README, not the BF16 tensor or configuration. Its 98K-head measurements use Metal and Q4_K. [Lumnus W4A8](https://huggingface.co/Lumnus/Qwen4-35B-A3B-W4A8-AutoRound/tree/cc38bf640a15190fb1cb2735becbf886d73d7ac3) uses an INT8 row-scaled table and compressed-tensors, not the current loader. The [host memory accounting fix](https://github.com/NVIDIA/hyperflare-inference/pull/1207) targets host KV extensions on discrete GPUs; it isn't a general decode optimization for this integrated device.
+
 ## GB10 optimization trials
 
 The comparison point is the [December 16 Hyperflare 0.7.5 release run](README.md#benchmarks-hyperflare-vs-tensorfold), not the December 15 experiments below. Same single GB10 (SM121, driver 580.196.07, CUDA 13.0.88), [Unbound 1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/2925ce097da1f7840a408eb57cc64f5460ef07f2), vision enabled, RAM embedding table, host/disk prefix tiers off, full weight verification, one rank. The CPU and GPU share memory. No clock locking. Core signatures, publisher, checkpoint revision, context limit, graph widths, lanes and export flags were checked. Each run used a dedicated loopback server with `--no-scheduler-cost-cache`. Rates are local measurements, not extrapolations from other engines. The original signed cores and serving defaults were kept.

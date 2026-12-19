@@ -81,6 +81,8 @@ def options():
                                      description='Manage native Qwen4 Hyperflare serving. See .env.example for settings.')
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
+        parser.add_argument('--preset', choices=('default', 'agent'), default=env.get('FLARE_PRESET', 'default'),
+                            help='runtime only: agent uses 0.7.7, balanced scheduling and no saved timing history')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
         parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
         parser.add_argument('--context', default=env.get('CONTEXT', '262144'), help='shared KV token limit')
@@ -92,11 +94,18 @@ def options():
     if action == 'stop':
         return args
     args.parallel = number(args.parallel, 'PARALLEL', 8)
+    if env['PREFILL_CHUNK_SIZE'] == '512' and args.parallel != 1:
+        raise LaunchError('the 512-row reference requires PARALLEL=1')
     if env.get('PACKED_PREFILL') == '1' and args.parallel == 1:
         raise LaunchError('PACKED_PREFILL requires PARALLEL >= 2')
     args.parallel_draft = env['FLARE_PROFILE'] != 'mtp'
     args.alpha_override = env.get('DFLASH_ALPHA')
-    args.version = env.get('FLARE_VERSION', _LEGACY_FLARE)
+    if args.preset not in ('default', 'agent'):
+        raise LaunchError('FLARE_PRESET must be default or agent')
+    agent = args.preset == 'agent'
+    args.version = env.get('FLARE_VERSION') or (_MODERN_FLARE if agent else _LEGACY_FLARE)
+    if agent and args.version != _MODERN_FLARE:
+        raise LaunchError(f'agent preset requires Flare {_MODERN_FLARE}; unset FLARE_VERSION or use --preset default')
     if args.version not in (_LEGACY_FLARE, _MODERN_FLARE):
         raise LaunchError('FLARE_VERSION must be 0.7.5 or 0.7.7')
     check_retired_tuning(args)
@@ -106,12 +115,13 @@ def options():
         args.alpha = default_alpha if args.alpha_override is None else verification_alpha(args.alpha_override)
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])
     args.managed = not env.get('FLARE_BIN')
-    args.policy = env.get('FLARE_SCHEDULER_POLICY')
+    args.policy = env.get('FLARE_SCHEDULER_POLICY', 'balanced' if agent else None)
     if args.policy not in (None, 'balanced', 'interactive', 'throughput'):
         raise LaunchError('FLARE_SCHEDULER_POLICY must be balanced, interactive or throughput')
-    if env.get('SCHEDULER_COST_CACHE', '1') not in ('0', '1'):
+    cost_cache = env.get('SCHEDULER_COST_CACHE', '0' if agent else '1')
+    if cost_cache not in ('0', '1'):
         raise LaunchError('SCHEDULER_COST_CACHE must be 0 or 1')
-    args.no_cost_cache = env.get('SCHEDULER_COST_CACHE') == '0'
+    args.no_cost_cache = cost_cache == '0'
     args.coalesce = env.get('PREFIX_COALESCE_MS', '0')
     if args.coalesce != '0':
         number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
@@ -196,7 +206,10 @@ def check_runtime(args, env):
     probe = subprocess.run([args.binary, '--version'], env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=args.inspect_timeout)
     reported = probe.stdout.strip() if probe.returncode == 0 else b''
-    if args.managed or args.version == _MODERN_FLARE:
+    # Untagged cargo builds of both CLIs report 0.0.0. Only an explicit
+    # custom 0.7.7 profile may use the newer flag contract for such a build.
+    modern_source = not args.managed and args.version == _MODERN_FLARE and reported == b'flare 0.0.0'
+    if args.managed or (args.version == _MODERN_FLARE and not modern_source):
         if reported != f'flare {args.version}'.encode():
             raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
     elif reported == f'flare {_MODERN_FLARE}'.encode():
@@ -215,10 +228,13 @@ def check_runtime(args, env):
     if args.coalesce != '0':
         required[_COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
     flags = set()
-    if required or args.no_cost_cache:
+    if required or args.no_cost_cache or modern_source:
         help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
                                             stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
         flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
+    if modern_source and (_POLICY_FLAG.encode() not in flags or _ALPHA_FLAG.encode() in flags
+                          or _MAX_VERIFICATION_FLAG.encode() in flags):
+        raise LaunchError('custom source build does not support the selected FLARE_VERSION=0.7.7 scheduler')
     for flag, setting in required.items():
         if flag.encode() not in flags:
             raise LaunchError(f'FLARE_BIN does not support {setting} ({flag})')
@@ -549,6 +565,14 @@ def start(args, state, record, active, lock_fd):
     if type(capacity) is not int or capacity < args.parallel:
         raise LaunchError(f'core does not advertise capacity for {args.parallel} requests; '
                           'lower PARALLEL or re-export with scripts/prepare.sh')
+    # An old explicit core overrides the marker. Do not silently serve it
+    # under a new target's name, even when SERVED_NAME is a custom alias.
+    if env['QWEN4_TARGET'] != 'unbound':
+        target = env['PINNED_MODEL'].replace('/', '-')
+        expected = f"{target}-{env['PINNED_REVISION']}-ple-{env['PLE_DTYPE']}"
+        if model.get('model_id') != expected:
+            raise LaunchError('core does not match QWEN4_TARGET and PLE_DTYPE; '
+                              'unset FLARE_CORE or select the matching export')
     metadata = report.get('core')
     publisher = metadata.get('publisher') if isinstance(metadata, dict) else None
     # Native Linux Flare resolves its default from the account, not an overridden HOME.

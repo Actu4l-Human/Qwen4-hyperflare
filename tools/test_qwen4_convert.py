@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Exercise local checkpoint normalization with real, tiny safetensors files."""
 import hashlib
-import importlib
 import importlib.util
 import json
+import os
+import signal
 import struct
 import sys
 import tempfile
@@ -13,8 +14,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-CONVERTER = importlib.util.find_spec("qwen4_convert")
-qwen4_convert = importlib.import_module("qwen4_convert") if CONVERTER else None
+import qwen4_convert
 import qwen4_view
 
 PLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -50,7 +50,6 @@ def read_tensor(view, name):
 
 class ConverterTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(qwen4_convert, "the local checkpoint normalizer is not implemented")
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.input = root / "snapshot"
         self.input.mkdir()
@@ -73,7 +72,8 @@ class ConverterTests(unittest.TestCase):
             self.tensors[f"{p}.weight_scale"] = ("F8_E4M3", [16, 1], bytes(range(16)))
         config = {
             "model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
-            "text_config": {**qwen4_convert.CHISELED_GEOMETRY, "split_ngram_parts": 2},
+            "text_config": {**qwen4_convert.CHISELED_GEOMETRY, "split_ngram_parts": 2,
+                            "layer_types": ["linear_attention"], "mtp_layer_types": ["indexed_attention"]},
             "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16},
         }
         export = {"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "NVFP4", "group_size": 16}}
@@ -96,6 +96,18 @@ class ConverterTests(unittest.TestCase):
 
     def convert(self, source, **settings):
         qwen4_convert.normalize(self.input, self.view, source=source, state=self.state, **settings)
+
+    def test_modelopt_indexed_attention_maps_only_the_expected_layers(self):
+        config = json.loads((self.input / "config.json").read_text())
+        cfg = config["text_config"]
+        cfg["layer_types"] = ["linear_attention"] * 3 + ["indexed_attention"]
+        cfg["num_hidden_layers"] = 4
+        qwen4_convert.normalize_layer_types(cfg)
+        self.assertEqual(cfg["layer_types"], ["linear_attention"] * 3 + ["full_attention"])
+        self.assertEqual(cfg["mtp_layer_types"], ["full_attention"])
+        cfg["layer_types"][0] = "indexed_attention"
+        with self.assertRaisesRegex(ValueError, "layer_types"):
+            qwen4_convert.normalize_layer_types(cfg)
 
     def test_bf16_planes_preserve_rows_and_non_ple_semantic_bytes(self):
         source = self.make_source()
@@ -143,20 +155,41 @@ class ConverterTests(unittest.TestCase):
     def test_reuse_verifies_outputs_and_never_replaces_a_different_view(self):
         source = self.make_source()
         self.convert(source)
-        self.convert(source, check=True)
+        digest = get_pin(self.view / qwen4_convert.MANIFEST)[0]
+        self.convert(source, check=True, manifest_sha256=digest)
         with self.assertRaises(ValueError):
-            self.convert(source, ple_dtype="fp8")
+            self.convert(source, ple_dtype="fp8", manifest_sha256=digest)
         stray = self.view / "model.safetensors"
         stray.symlink_to(CORE)
         with self.assertRaisesRegex(ValueError, "files do not match"):
-            self.convert(source, check=True)
+            self.convert(source, check=True, manifest_sha256=digest)
         stray.unlink()
         path = self.view / CORE
         data = path.read_bytes()
         path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
         with self.assertRaises(qwen4_view.PinMismatch):
-            self.convert(source, check=True)
+            self.convert(source, check=True, manifest_sha256=digest)
         self.assertNotEqual(path.read_bytes(), data)
+
+    def test_modified_weights_and_a_rewritten_manifest_cannot_authorize_one_another(self):
+        source = self.make_source()
+        self.convert(source)
+        metadata = self.view / qwen4_convert.MANIFEST
+        digest = get_pin(metadata)[0]
+        self.convert(source, check=True, manifest_sha256=digest)
+        weight = self.view / CORE
+        payload = weight.read_bytes()
+        weight.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+        manifest = json.loads(metadata.read_text())
+        manifest["files"][CORE]["sha256"] = get_pin(weight)[0]
+        metadata.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        with self.assertRaises(qwen4_view.PinMismatch):
+            self.convert(source, check=True, manifest_sha256=digest)
+
+    def test_unknown_conversion_cannot_publish_a_new_view(self):
+        with self.assertRaises(qwen4_view.PinMismatch):
+            self.convert(self.make_source(), manifest_sha256="0" * 64)
+        self.assertFalse(self.view.exists())
 
     def test_mismatched_gate_up_activation_scale_does_not_publish(self):
         self.tensors[f"{EXPERT}.0.up_proj.input_scale"] = ("F32", [], struct.pack("<f", 0.25))
@@ -174,6 +207,36 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(get_pin(derived), source.shards[extra])
         derived.write_bytes(b"changed")
         self.assertEqual(get_pin(original), source.shards[extra])
+
+    def test_killed_converter_only_reclaims_its_own_interrupted_stage(self):
+        source = self.make_source()
+        unrelated = self.view.parent / ".view-unrelated"
+        unrelated.mkdir(mode=0o700)
+        (unrelated / "keep").write_text("mine")
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with qwen4_convert.staging(self.view) as stage:
+                    (stage / "partial").write_bytes(b"incomplete")
+                    os.kill(os.getpid(), signal.SIGKILL)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitpid(pid, 0)[1], signal.SIGKILL)
+        self.assertEqual(len(list(self.view.parent.rglob("partial"))), 1)
+        self.convert(source)
+        self.assertFalse(list(self.view.parent.rglob("partial")))
+        self.assertEqual((unrelated / "keep").read_text(), "mine")
+        self.assertEqual(read_tensor(self.view, self.other), self.tensors[self.other])
+
+    def test_concurrent_build_never_removes_a_live_stage(self):
+        source = self.make_source()
+        with qwen4_convert.staging(self.view) as stage:
+            part = stage / "partial"
+            part.write_bytes(b"in flight")
+            with self.assertRaisesRegex(ValueError, "in progress"):
+                self.convert(source)
+            self.assertEqual(part.read_bytes(), b"in flight")
+        self.assertFalse(self.view.exists())
 
     def test_concurrent_empty_destination_is_not_replaced(self):
         def convert(stage, config, export, tensors):

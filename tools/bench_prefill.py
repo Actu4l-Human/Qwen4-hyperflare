@@ -6,7 +6,8 @@ The seed fixes the workload and case order, not the per-invocation cache salts.
 Exit 0 for valid, correct samples, 1 for incorrect answers, 2 for unusable
 measurements. A PASS is not a claim of speedup or proof of cache coalescing.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -31,6 +32,8 @@ CHAT = "/v1/chat/completions"
 MAX_TOKENS = 32
 TIMEOUT_S = 120
 STAGGER_S = 0.2
+# Sentence count and expected raw system-token interval on Qwen4.
+STAGED_PREFIXES = {"2k": (128, 1550, 2350), "8k": (535, 7200, 9000), "27k": (1800, 25000, 29000)}
 ANSWER = "The requested code is {}. Reference check complete."
 CODE = re.compile(r"(?<![0-9])[0-9]{9}(?![0-9])")
 FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
@@ -72,6 +75,7 @@ class Case:
     choices: int = 1
     stagger_s: float = 0.0
     stream: bool = True
+    staged: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,8 +136,9 @@ def long_system(rng, sentences):
     return nonce + " ".join(client.sentence(rng) for _ in range(sentences))
 
 
-def cases_for(mode, rng, entries):
-    system = long_system(rng, 535 if mode == "choices" else 1800) if mode != "short" else None
+def cases_for(mode, rng, entries, *, prefix_size="27k", unrelated=False):
+    sentences = 535 if mode == "choices" else STAGED_PREFIXES[prefix_size][0]
+    system = long_system(rng, sentences) if mode != "short" else None
     jobs = []
     for label, marker, distractor in (entries[:1] if mode == "choices" else entries):
         oak, elm = (marker, distractor) if rng.randrange(2) == 0 else (distractor, marker)
@@ -148,6 +153,14 @@ def cases_for(mode, rng, entries):
     jobs = tuple(jobs)
     if mode == "short":
         return [Case("short_simultaneous", jobs)]
+    if mode == "staged":
+        return [Case("all_at_once", jobs), Case("after_first_content", jobs, staged=True)]
+    if mode == "gateway":
+        if unrelated:
+            jobs = jobs[:1] + tuple(Job([{"role": "system", "content": long_system(rng, sentences)},
+                                         job.messages[1]], job.marker, job.seed) for job in jobs[1:])
+        # The client always dispatches all lanes together. Only the gateway can defer them.
+        return [Case("gateway_parallel", jobs), Case("gateway_staged", jobs)]
     if mode == "choices":
         # Native n advances each sibling's seed by its choice index.
         job = jobs[0]
@@ -156,10 +169,10 @@ def cases_for(mode, rng, entries):
                 Case("many_requests_one_choice", separate, stream=False)]
     # Keep suffixes, answers, and sampling seeds fixed in all three arms. Only the
     # system prefix and/or launch schedule changes; independent salts prevent replay.
-    unrelated = jobs[:1] + tuple(Job([{"role": "system", "content": long_system(rng, 1800)}, job.messages[1]],
-                                     job.marker, job.seed) for job in jobs[1:])
+    independent = jobs[:1] + tuple(Job([{"role": "system", "content": long_system(rng, 1800)}, job.messages[1]],
+                                       job.marker, job.seed) for job in jobs[1:])
     return [Case("shared_simultaneous", jobs), Case("shared_staggered", jobs, stagger_s=STAGGER_S),
-            Case("unrelated_staggered", unrelated, stagger_s=STAGGER_S)]
+            Case("unrelated_staggered", independent, stagger_s=STAGGER_S)]
 
 
 def tokenize(**body):
@@ -170,19 +183,20 @@ def tokenize(**body):
     return count
 
 
-def size_jobs(mode, cases, model):
+def size_jobs(mode, cases, model, *, prefix_size="27k"):
     prompts, systems = {}, {}
     for case in cases:
         for job in case.jobs:
             if id(job.messages) in prompts:
                 continue
             system_stats = {}
-            if mode == "shared":
+            if mode in ("shared", "staged", "gateway"):
                 system = job.messages[0]["content"]
                 if system not in systems:
                     tokens = tokenize(model=model, prompt=system, add_special_tokens=False)
-                    if not 25000 <= tokens <= 29000:
-                        raise client.ApiError(f"shared system message falls outside 25000–29000 tokens ({tokens})")
+                    _, lo, hi = STAGED_PREFIXES[prefix_size]
+                    if not lo <= tokens <= hi:
+                        raise client.ApiError(f"shared system message falls outside {lo}–{hi} tokens ({tokens})")
                     systems[system] = {"tokenize_system_tokens": tokens, "system_sha256": digest(system)}
                 system_stats = systems[system]
             count = tokenize(model=model, messages=job.messages, max_tokens=MAX_TOKENS,
@@ -247,10 +261,10 @@ def preflight(clients, *, allow_queue=False):
     return model, lanes
 
 
-def stream_answer(body):
+def stream_answer(body, *, on_first=None, url=None):
     output, first, finish, usage, auxiliary = [], None, None, None, False
     try:
-        with server_call(client._open, CHAT, body, TIMEOUT_S, status_only=True) as response:
+        with server_call(client._open, CHAT, body, TIMEOUT_S, url=url, status_only=True) as response:
             for event in client.stream_events(CHAT, response):
                 choices = event.get("choices")
                 if not choices:
@@ -262,6 +276,8 @@ def stream_answer(body):
                 if delta.get("content"):
                     if first is None:
                         first = time.perf_counter()
+                        if on_first is not None:
+                            on_first()
                     output.append(delta["content"])
                 auxiliary |= any(delta.get(key) for key in (
                     "reasoning_content", "reasoning", "tool_calls", "function_call", "refusal",
@@ -274,8 +290,9 @@ def stream_answer(body):
     return Answer(0, "".join(output), finish, auxiliary), usage, first
 
 
-def measure(pool, case, sizes, rep, salt, model):
+def measure(pool, case, sizes, rep, salt, model, *, separate_salts=False, temperature=0.0, gateway_url=None):
     epoch = 0.0
+    release = Future() if case.staged else None
 
     def set_epoch():
         nonlocal epoch
@@ -287,13 +304,22 @@ def measure(pool, case, sizes, rep, salt, model):
     def one(lane, job, body):
         offset = lane * case.stagger_s
         gate.wait()
+        if release is not None and lane and not release.result():
+            raise client.ApiError("lead request did not produce any content")
         delay = epoch + offset - time.perf_counter()
         if delay > 0:
             time.sleep(delay)
         start = time.perf_counter()
         ttft = None
         if case.stream:
-            answer, raw_usage, first = stream_answer(body)
+            if release is not None and lane == 0:
+                try:
+                    answer, raw_usage, first = stream_answer(body, on_first=lambda: release.set_result(True))
+                finally:
+                    if not release.done():
+                        release.set_result(False)
+            else:
+                answer, raw_usage, first = stream_answer(body, url=gateway_url)
             end = time.perf_counter()
             ttft = None if first is None else first - start
             answers = [answer]
@@ -303,6 +329,8 @@ def measure(pool, case, sizes, rep, salt, model):
             answers = parse_choices(raw, case.choices)
             raw_usage = raw.get("usage")
         usage = exact_usage(raw_usage)
+        if separate_salts and usage["cached_tokens"] != 0:
+            raise client.ApiError("isolated requests require zero reused tokens and exact cache counts")
         size = sizes[id(job.messages)]
         if usage["prompt_tokens"] != size["tokenize_prompt_tokens"]:
             raise client.ApiError("completion prompt usage disagrees with /tokenize")
@@ -310,13 +338,16 @@ def measure(pool, case, sizes, rep, salt, model):
             raise client.ApiError("completion token usage is zero or exceeds the requested budget")
         return {"lane": lane, "sampling_seed": job.seed, **size, "scheduled_offset_s": offset,
                 "dispatch_offset_s": start - epoch, "wall_s": end - start,
-                "ttft_s": ttft, "usage": usage, "choices": [grade(answer, job.marker, markers) for answer in answers]}
+                "ttft_s": ttft, "ready_to_first_s": first - epoch if ttft is not None else None,
+                "usage": usage, "choices": [grade(answer, job.marker, markers) for answer in answers]}
 
     settings = {"model": model, "max_tokens": MAX_TOKENS, "chat_template_kwargs": {"enable_thinking": False},
-                "temperature": 0.0, "n": case.choices, "cache_salt": salt}
+                "temperature": temperature, "n": case.choices}
     if case.stream:
         settings.update(stream=True, stream_options={"include_usage": True})
-    bodies = [dict(settings, messages=job.messages, seed=job.seed) for job in case.jobs]
+    bodies = [dict(settings, messages=job.messages, seed=job.seed,
+                   cache_salt=f"{salt}-{lane}" if separate_salts else salt)
+              for lane, job in enumerate(case.jobs)]
     futures = [pool.submit(one, lane, job, body) for lane, (job, body) in enumerate(zip(case.jobs, bodies))]
     gate.wait()
     rows = []
@@ -360,6 +391,7 @@ def summarize(bursts):
             "first_content_s": distribution(b["first_content_s"] for b in selected),
             "request_wall_s": distribution(r["wall_s"] for r in rows),
             "ttft_s": distribution(r["ttft_s"] for r in rows),
+            "ready_to_first_s": distribution(r["ready_to_first_s"] for r in rows),
             "completion_tokens_per_s": distribution(b["completion_tokens_per_s"] for b in selected),
             "cached_tokens_per_request": distribution(r["usage"]["cached_tokens"] for r in rows),
             "prompt_tokens_per_request": distribution(r["usage"]["prompt_tokens"] for r in rows),
@@ -388,37 +420,94 @@ def calibrate():
     return {"prompt_tokens": tokens, "wall_s": time.perf_counter() - start}
 
 
+@contextmanager
+def gateway_pair(threshold):
+    """Two private, otherwise identical relays. Health, tokenization and diagnostics stay native."""
+    from media_gateway import GatewayServer
+
+    endpoint = urlsplit(client.endpoint())
+    if endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1':
+        raise client.ApiError('gateway comparison needs the native http://127.0.0.1:PORT endpoint')
+    with ExitStack() as stack:
+        relays = {}
+        for label, size in (('gateway_parallel', 0), ('gateway_staged', threshold)):
+            try:
+                server = stack.enter_context(GatewayServer(0, endpoint.port or 80, text_only=True,
+                                                           stage_prefix_chars=size))
+            except (OSError, ValueError):
+                raise client.ApiError('cannot configure the private loopback gateways') from None
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05})
+            worker.start()
+            stack.callback(worker.join)
+            stack.callback(server.shutdown)
+            relays[label] = server
+        yield relays
+
+
+def check_staging(counts, clients, *, isolated):
+    """Reject a parallel-vs-parallel result labelled as automatic staging."""
+    if counts["leaders"] + counts["followers"] != clients:
+        raise client.ApiError("not all requests qualified for gateway staging")
+    if counts["wait_timeouts"]:
+        raise client.ApiError("a gateway stage reached its wait deadline")
+    if isolated and counts["followers"]:
+        raise client.ApiError("gateway staged unrelated requests")
+    if not isolated and not counts["followers"]:
+        raise client.ApiError("no matching requests overlapped at the gateway")
+
+
 def collect(args, model, bursts):
     rng = random.Random(args.seed)
     # No target or distractor can also be another lane's code, even in a later wave.
     codes = iter(rng.sample(range(100000000, 1000000000), 2 * args.clients * args.reps))
     namespace = secrets.token_hex(16)
-    order = list(range({"short": 1, "choices": 2, "shared": 3}[args.mode]))
+    order = list(range({"short": 1, "choices": 2, "shared": 3, "staged": 2, "gateway": 2}[args.mode]))
     random.Random(args.seed).shuffle(order)
-    with ThreadPoolExecutor(max_workers=args.clients) as pool:
+    with ExitStack() as stack:
+        relays = stack.enter_context(gateway_pair(args.stage_prefix_chars)) if args.mode == "gateway" else {}
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=args.clients))
         for rep in range(1, args.reps + 1):
             rep_seed = rng.getrandbits(63)
             rep_rng = random.Random(rep_seed)
             entries = [(f"{rep}-{lane} ({rep_rng.getrandbits(32):08x})", str(next(codes)), str(next(codes)))
                        for lane in range(args.clients)]
-            cases = cases_for(args.mode, rep_rng, entries)
+            cases = cases_for(args.mode, rep_rng, entries, prefix_size=args.prefix_size, unrelated=args.unrelated)
+            if args.mode == "gateway" and any(len(j.messages[0]["content"]) < args.stage_prefix_chars
+                                              for j in cases[0].jobs):
+                raise client.ApiError("system message shorter than --stage-prefix-chars; lower the threshold")
             # Rotate the initial order to balance positions over consecutive repetitions.
             k = (rep - 1) % len(order)
-            sizes = size_jobs(args.mode, cases, model)
+            sizes = size_jobs(args.mode, cases, model, prefix_size=args.prefix_size)
             for i in order[k:] + order[:k]:
                 case = cases[i]
                 before = require_idle()
                 salt = f"prefill-{namespace}-{rep}-{case.label}"
-                row = measure(pool, case, sizes, rep, salt, model)
+                relay = relays.get(case.label)
+                if relay:
+                    counters = relay.prefix_stage_counts()
+                row = measure(pool, case, sizes, rep, salt, model, separate_salts=args.separate_salts,
+                              temperature=args.temperature,
+                              gateway_url=f"http://127.0.0.1:{relay.server_address[1]}" if relay else None)
                 row["workload_seed"] = rep_seed
                 bursts.append(row)
                 row["server_counter_deltas"] = metric_deltas(before, require_idle(previous_burst=True))
+                if relay:
+                    counts = {k: v - counters[k] for k, v in relay.prefix_stage_counts().items()}
+                    row["gateway_counts"] = counts
+                    if case.label == "gateway_staged":
+                        check_staging(counts, args.clients, isolated=args.separate_salts or args.unrelated)
 
 
 def main():
     parser = client.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--mode", required=True, choices=("choices", "shared", "short"),
-                        help="n choices vs separate calls, shared-prefix overlap, or independent short waves")
+    parser.add_argument("--mode", required=True, choices=("choices", "shared", "short", "staged", "gateway"),
+                        help="n choices, prefix overlap, short waves, client staging, or automatic gateway staging")
+    parser.add_argument("--prefix-size", choices=STAGED_PREFIXES, default=None,
+                        help="staged/gateway: approximate shared system-message size (default: 27k)")
+    parser.add_argument("--separate-salts", action="store_true",
+                        help="staged/gateway: isolate each request to test that reuse disappears")
+    parser.add_argument("--stage-prefix-chars", type=int, help="gateway: minimum shared system characters (65536)")
+    parser.add_argument("--unrelated", action="store_true", help="gateway: distinct system messages per request")
     parser.add_argument("--clients", type=int, default=4, help="parallel clients/choices (default: 4)")
     parser.add_argument("--reps", type=int, default=3, help="repetitions per case (default: 3)")
     parser.add_argument("--seed", type=int, default=14123, help="workload and ordering seed (default: 14123)")
@@ -428,6 +517,17 @@ def main():
                         help="first measure 11 unrelated graph sizes; report this cost separately")
     parser.add_argument("--receipt", type=Path, required=True, help="JSON result path (parent must exist)")
     args = parser.parse_args()
+    if args.mode not in ("staged", "gateway") and (args.prefix_size or args.separate_salts):
+        parser.error("--prefix-size and --separate-salts require --mode staged or gateway")
+    if args.mode != "gateway" and (args.unrelated or args.stage_prefix_chars is not None):
+        parser.error("--unrelated and --stage-prefix-chars require --mode gateway")
+    if args.mode == "gateway":
+        if args.stage_prefix_chars is None:
+            args.stage_prefix_chars = 65536
+        if not 1 <= args.stage_prefix_chars <= 1 << 20 or args.clients > 8:
+            parser.error("gateway requires 1–1048576 prefix characters and at most eight clients")
+    args.prefix_size = args.prefix_size or "27k"
+    args.temperature = 0.7 if args.mode in ("staged", "gateway") else 0.0
     if args.allow_queue and args.mode != "short":
         parser.error("--allow-queue requires --mode short")
     if not 2 <= args.clients <= 64 or not 1 <= args.reps <= 100 or not 0 <= args.seed < 2**63:
@@ -445,8 +545,18 @@ def main():
                                  "is summed. API prompt/cache totals are not comparable measures of GPU work.")
     receipt = {"schema": "bench-prefill-v1", "started_utc": datetime.now(timezone.utc).isoformat(),
                "mode": args.mode, "clients": args.clients, "reps": args.reps, "seed": args.seed,
-               "settings": {"max_tokens": MAX_TOKENS, "thinking": False, "temperature": 0.0, "timeout_s": TIMEOUT_S},
+               "settings": {"max_tokens": MAX_TOKENS, "thinking": False, "temperature": args.temperature, "timeout_s": TIMEOUT_S},
                "limitations": limitations, "bursts": []}
+    if args.mode in ("staged", "gateway"):
+        receipt["settings"].update(prefix_size=args.prefix_size, separate_salts=args.separate_salts)
+    if args.mode == "gateway":
+        receipt["settings"].update(stage_prefix_chars=args.stage_prefix_chars, unrelated=args.unrelated)
+        limitations["staging"] = ("Both arms dispatch simultaneously to an eight-slot text-only loopback gateway. "
+                                  "Only gateway_staged can wait. Inspect gateway_counts, cache use and elapsed time.")
+    if args.mode == "staged":
+        limitations["staging"] = ("All questions are ready together. The staged arm sends one real question first. "
+                                  "ready_to_first_s includes the wait; ttft_s measures from HTTP dispatch. "
+                                  "A first content delta does not guarantee a reusable checkpoint.")
     error = None
     try:
         model, lanes = preflight(args.clients, allow_queue=args.allow_queue)
@@ -469,8 +579,12 @@ def main():
     receipt["verdict"] = verdict
     write_receipt(args.receipt, receipt)
     for label, row in receipt["summary"].items():
-        ttft = row["ttft_s"]
-        latency = "" if ttft is None else f"; median TTFT {ttft['p50']:.3f}s"
+        if args.mode in ("staged", "gateway"):
+            first = row["ready_to_first_s"]
+            latency = "" if first is None else f"; median first content including wait {first['p50']:.3f}s"
+        else:
+            ttft = row["ttft_s"]
+            latency = "" if ttft is None else f"; median TTFT {ttft['p50']:.3f}s"
         print(f"{label}: median burst wall {row['burst_wall_s']['p50']:.3f}s{latency}; "
               f"{row['completion_tokens_per_s']['p50']:.2f} aggregate tok/s; "
               f"correct {row['correct']}/{row['choices']}; cross-talk {row['cross_talk']}")

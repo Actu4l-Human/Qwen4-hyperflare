@@ -271,6 +271,59 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertNotEqual(self.prepare(FLARE_PROFILE='mtp', DFLASH_DRAFTER='dari').returncode, 0)
         self.assertFalse(self.state.exists())
 
+    def test_small_reference_prefill_is_an_independent_single_lane_export(self):
+        args = dict(FLARE_PROFILE='dflash2', PREFILL_CHUNK_SIZE='512', DFLASH_DRAFTER='dari',
+                    B12X_DYNAMIC_DETERMINISTIC_OUTPUT='1', DRY_RUN='1')
+        result = self.prepare(**args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('core-dflash2-dari-p512-deterministic.path', result.stdout)
+        self.assertIn('--prefill-chunk-size 512', result.stdout)
+        self.assertIn('--online-mxfp8-scope draft', result.stdout)
+        self.assertNotIn('--packed-prefill', result.stdout)
+        self.assertNotEqual(self.prepare(**args, PARALLEL='8').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_experimental_exports_do_not_reuse_a_release_core_or_compiler(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
+        for draft in ('agent-v2', 'agent-v3'):
+            trial = self.prepare(**opts, DFLASH_DRAFTER=draft)
+            self.assertEqual(trial.returncode, 0, trial.stderr)
+            self.assertIn('/exporter-next/venv/bin/ignition', trial.stdout)
+            self.assertIn('--dflash2-drafter ' + draft, trial.stdout)
+            self.assertIn(f'core-dflash2-mxfp8-{draft}-batch-packed-images2.path', trial.stdout)
+        for kernels in ('hc', 'accurate', 'accurate-hc'):
+            trial = self.prepare(**opts, PREFILL_KERNELS=kernels)
+            self.assertEqual(trial.returncode, 0, trial.stderr)
+            self.assertIn(f'/exporter-next-{kernels}/venv/bin/ignition', trial.stdout)
+            self.assertIn(f'-dari-{kernels}-batch-packed-images2.path', trial.stdout)
+        for invalid in (dict(PREFILL_KERNELS='../other'), dict(PREFILL_KERNELS='accurate', B12X_PROFILE='gb10'),
+                        dict(PREFILL_KERNELS='hc', KV_CACHE_FORMAT='nvfp4_4o6kv'),
+                        dict(DFLASH_DRAFTER='agent-v3', B12X_PROFILE='gb10')):
+            trial = self.prepare(**opts, **invalid)
+            self.assertNotEqual(trial.returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_model_and_embedding_variants_cannot_share_metadata_or_cores(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
+        for target, repo, rev in (
+            ('chiseled', 'WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4',
+             'ade21818ea2487f9bd35a4e44319e41ca0474487'),
+            ('swift', 'ukisai/Swift-Qwen4-35B-A3B', '1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f'),
+        ):
+            for dtype in ('bf16', 'fp8'):
+                trial = self.prepare(**opts, QWEN4_TARGET=target, PLE_DTYPE=dtype)
+                self.assertEqual(trial.returncode, 0, trial.stderr)
+                self.assertIn(f'{repo}@{rev}', trial.stdout)
+                self.assertIn(f'{rev}-ple-{dtype}', trial.stdout)
+                self.assertIn(f'core-{target}-{dtype}-dflash2-mxfp8-dari-batch-packed-images2.path', trial.stdout)
+                self.assertNotIn(MODEL, trial.stdout)
+        for invalid in (dict(QWEN4_TARGET='latest'), dict(QWEN4_TARGET='chiseled', PLE_DTYPE='auto'),
+                        dict(QWEN4_TARGET='swift', MODEL_REVISION=REV), dict(PLE_DTYPE='bf16')):
+            self.assertNotEqual(self.prepare(**opts, **invalid).returncode, 0)
+        self.assertNotEqual(self.prepare(DRY_RUN='1', QWEN4_TARGET='swift').returncode, 0)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.activity.exists())
+
     def test_packed_and_four_bit_exports_require_separate_recipes_and_markers(self):
         opts = dict(FLARE_PROFILE='dflash2', DRY_RUN='1', IGNITION_BIN='')
         packed = self.prepare(**opts, PARALLEL='8', PACKED_PREFILL='1', DFLASH_DRAFTER='dari')

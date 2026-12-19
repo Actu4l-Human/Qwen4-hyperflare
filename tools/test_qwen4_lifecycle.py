@@ -28,11 +28,12 @@ if a[0] == 'inspect':
     core = {'signatures_verified': True}
     if os.getenv('REVIEW'):
         core['publisher'] = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
-    print(json.dumps({'model': {'max_active': int(os.getenv('CAPACITY', '1'))}, 'engram_tables': 1, 'core': core}))
+    model = {'max_active': int(os.getenv('CAPACITY', '1')), 'model_id': os.getenv('CORE_ID', 'fixture')}
+    print(json.dumps({'model': model, 'engram_tables': 1, 'core': core}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert 'HF_TOKEN' not in os.environ
 version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
-new_runtime = version == '0.7.7'
+new_runtime = version == '0.7.7' or bool(os.getenv('MODERN_SOURCE_BUILD'))
 legacy = ('--mtp-max-verification-token-budget', '--mtp-adaptive-verification-alpha')
 if a == ['--version']:
     print(f'flare {version}')
@@ -123,7 +124,8 @@ class Lifecycle(unittest.TestCase):
         self.root = Path(temp.name)
         self.state = self.root / 'state'
         for script in ('start.sh', 'stop.sh', 'scripts/config.sh', 'scripts/prepare.sh',
-                       'scripts/qwen4_view.py', 'tools/qwen4_service.py', 'tools/hyperflare_ready.py', 'tools/client.py'):
+                       'scripts/qwen4_view.py', 'scripts/qwen4_convert.py', 'scripts/qwen4_swift.py',
+                       'tools/qwen4_service.py', 'tools/hyperflare_ready.py', 'tools/client.py', 'tools/request_policy.py'):
             (self.root / script).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / script, self.root / script)
         self.core = self.root / 'model core.safetensors'
@@ -289,6 +291,27 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 out = self.invoke('--dry-run', '--parallel', lanes, **env, **override)
                 inspect, run = map(shlex.split, out.splitlines())
                 self.assertEqual((inspect[2], run[2]), (str(expected), str(expected)))
+
+    def test_reference_prefill_uses_effective_cli_lane_count(self):
+        args = dict(FLARE_PROFILE='dflash2', PARALLEL='8', FLARE_CORE='', PREFILL_CHUNK_SIZE='512')
+        self.invoke('--dry-run', ok=False, **args, errors=('512',))
+        plan = self.invoke('--dry-run', '--parallel', '1', **args)
+        self.assertIn('core-dflash2-p512.path', plan)
+        self.assertIn('--prefill-chunk-size 512', plan)
+
+    def test_alternate_target_and_embedding_must_match_before_restart(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        options = dict(QWEN4_TARGET='chiseled', FLARE_PROFILE='dflash2-mxfp8', SERVED_NAME='local')
+        expected = ('WarCollarIndustries-Qwen4-35B-A3B-Chiseled-NVFP4-'
+                    'ade21818ea2487f9bd35a4e44319e41ca0474487-ple-bf16')
+        for bad in ('fixture', expected.replace('bf16', 'fp8'), expected + '-other'):
+            with self.subTest(bad=bad):
+                self.invoke('restart', **options, CORE_ID=bad, ok=False, errors=('QWEN4_TARGET',))
+                self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', **options, CORE_ID=expected)
+        self.assertNotEqual(self.record.read_bytes(), original)
 
     def test_dflash_batch_cold_launch_checks_capacity_before_replacing_single_core(self):
         self.state.mkdir(mode=0o700)
@@ -545,6 +568,46 @@ if not target.exists():
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / 'work').exists())
 
+    def test_agent_preset_reuses_batch_core_and_cli_can_restore_defaults(self):
+        self.state.mkdir(mode=0o700)
+        marker = self.state / 'core-dflash2-mxfp8-dari-batch-packed-images2.path'
+        marker.write_text(str(self.core) + '\n')
+        options = dict(FLARE_BIN='', FLARE_CORE='', PARALLEL='8', PREPARE='0')
+
+        def plan(*args, **env):
+            return shlex.split(self.invoke('--dry-run', *args, **options, **env).splitlines()[-1])
+
+        original = plan()
+        (self.root / '.env').write_text('FLARE_PRESET=agent\n')
+        agent = plan()
+        self.assertEqual(agent, plan('--preset', 'agent', FLARE_PRESET='default'))
+        self.assertEqual(original, plan('--preset', 'default'))
+        self.assertEqual(agent[2], original[2])
+        self.assertTrue(agent[0].endswith('/flare-0.7.7/flare'))
+        self.assertIn('--verify-weights', agent)
+        self.assertNotIn('--mtp-adaptive-verification-alpha', agent)
+        self.assertIn('--no-scheduler-cost-cache', agent)
+        self.assertEqual(agent[agent.index('--scheduler-policy') + 1], 'balanced')
+        override = plan(SCHEDULER_COST_CACHE='1', FLARE_SCHEDULER_POLICY='interactive')
+        self.assertNotIn('--no-scheduler-cost-cache', override)
+        self.assertEqual(override[override.index('--scheduler-policy') + 1], 'interactive')
+        self.assertEqual(marker.read_text(), str(self.core) + '\n')
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_invalid_agent_preset_or_conflicting_tuning_cannot_stop_a_running_server(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        for options, field in [({'FLARE_PRESET': 'fastest'}, 'FLARE_PRESET'),
+                               ({'FLARE_PRESET': 'agent', 'FLARE_VERSION': '0.7.5'}, 'FLARE_VERSION'),
+                               ({'FLARE_PRESET': 'agent', 'DFLASH_ALPHA': '1.0'}, 'DFLASH_ALPHA')]:
+            self.invoke('restart', ok=False, errors=(field,), **options)
+            self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', '--preset', 'agent', FIXTURE_FLARE_VERSION='0.7.7')
+        self.assertIn('--no-scheduler-cost-cache', json.loads(self.record.read_text())['command'])
+        self.invoke('restart', '--preset', 'default')
+        self.assertEqual(json.loads(self.record.read_text())['command'], json.loads(original)['command'])
+
     def test_managed_runtime_switch_keeps_the_same_prepared_core(self):
         # Replace only the download boundary; real staging paths and lifecycle
         # operations must use the runtime selected for each launch.
@@ -600,6 +663,17 @@ shutil.copy2({str(flare)!r}, path)
         self.assertNotIn('--mtp-max-verification-token-budget', cmd)
         self.assertNotIn('--mtp-adaptive-verification-alpha', cmd)
         self.assertIn('Hyperflare ready', self.invoke(**settings))
+
+    def test_unversioned_source_requires_explicit_new_cli_and_matching_flags(self):
+        self.addCleanup(self.invoke, stop=True)
+        settings = dict(FIXTURE_FLARE_VERSION='0.0.0', FLARE_PROFILE='dflash2')
+        self.invoke(**settings, FLARE_VERSION='0.7.7', ok=False, errors=('FLARE_VERSION',))
+        self.invoke(**settings, MODERN_SOURCE_BUILD='1', ok=False, errors=('DFlash2',))
+        self.invoke(**settings, FLARE_VERSION='0.7.7', MODERN_SOURCE_BUILD='1', SCHEDULER_COST_CACHE='0')
+        cmd = json.loads(self.record.read_text())['command']
+        self.assertNotIn('--mtp-max-verification-token-budget', cmd)
+        self.assertNotIn('--mtp-adaptive-verification-alpha', cmd)
+        self.assertIn('--verify-weights', cmd)
 
     def test_custom_runtime_can_accept_timing_opt_out_without_listing_it_in_help(self):
         self.addCleanup(self.invoke, stop=True)

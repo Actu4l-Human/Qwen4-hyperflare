@@ -8,7 +8,7 @@ import time
 
 
 _FIELDS = {'model', 'messages', 'stream', 'n', 'cache_salt', 'chat_template_kwargs', 'stream_options',
-           'max_tokens', 'max_completion_tokens', 'temperature', 'seed'}
+           'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'top_k', 'min_p', 'seed'}
 _NEWLINE = re.compile(rb'\r\n?|\n')
 _HASH_CHARS = 64 << 10
 _EVENT_LIMIT = 1 << 20
@@ -51,13 +51,17 @@ class PrefixStages:
                 and isinstance(salt, str) and salt and not salt.isspace()
                 and isinstance(messages, list) and len(messages) >= 2 and len(messages) % 2 == 0):
             return None
-        if not (_flag_option(body, 'chat_template_kwargs', 'enable_thinking')
-                and _flag_option(body, 'stream_options', 'include_usage')):
+        # Thinking can consume the entire wait budget without any visible content.
+        # Do not guess the server's default when the template flag is absent.
+        template = body.get('chat_template_kwargs')
+        if (not isinstance(template, dict) or template.keys() != {'enable_thinking'}
+                or template['enable_thinking'] is not False
+                or not _flag_option(body, 'stream_options', 'include_usage')):
             return None
         if (any(type(body[key]) is not int or body[key] < 1 for key in ('max_tokens', 'max_completion_tokens')
                 if key in body) or {'max_tokens', 'max_completion_tokens'} <= body.keys()
-                or ('seed' in body and type(body['seed']) is not int)
-                or ('temperature' in body and type(body['temperature']) not in (int, Decimal))):
+                or any(type(body[k]) is not int for k in ('seed', 'top_k') if k in body)
+                or any(type(body[k]) not in (int, Decimal) for k in ('temperature', 'top_p', 'min_p') if k in body)):
             return None
         # Only literal text in an unambiguous chat layout. The suffix is not part of the prefix key.
         for index, message in enumerate(messages):
@@ -70,10 +74,9 @@ class PrefixStages:
             return None
         # Use a per-server keyed, unambiguous fingerprint so the live wave map holds no request data.
         # Compare the exact forwarded Authorization value; anonymous requests still require an explicit salt.
-        template = body.get('chat_template_kwargs')
         digest = hashlib.blake2b(key=self._secret, digest_size=32)
         try:
-            for field in (str(upstream), auth or '', model, salt, repr(template), prefix):
+            for field in (str(upstream), auth or '', model, salt, prefix):
                 # UTF-8 is self-delimiting; framing by code point count avoids encoding the entire
                 # prefix up front solely to determine byte length.
                 digest.update(len(field).to_bytes(8, 'big'))

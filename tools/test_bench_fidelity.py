@@ -109,10 +109,10 @@ class FidelityCliTests(unittest.TestCase):
                 'usage': {'prompt_tokens': size, 'completion_tokens': 1, 'total_tokens': size + 1,
                           'prompt_tokens_details': {'cached_tokens': cached}}}
 
-    def capture(self, *, name='reference', checkpoint=CHECKPOINT, url=URL, response=None):
+    def capture(self, *, name='reference', checkpoint=CHECKPOINT, url=URL, response=None, panel='mixed'):
         output = self.directory / f'{name}.json'
         args = ['capture', '--url', url, '--checkpoint', checkpoint, '--tokenizer', str(self.tokenizer),
-                '--label', name, '--output', str(output), '--alternatives', '2']
+                '--label', name, '--output', str(output), '--alternatives', '2', '--panel', panel]
         with patch.object(fidelity, 'request', side_effect=response or self.server), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(fidelity.main(args), 0)
         return output
@@ -140,6 +140,26 @@ class FidelityCliTests(unittest.TestCase):
         self.assertNotIn('server-produced text', ref.read_text())
         self.assertNotIn('server-produced text', json.dumps(report))
         self.assertEqual(report['comparisons'][0]['summary']['top1_matches'], len(rows))
+
+    def test_prefill_panel_requires_positions_beyond_the_legacy_fast_path_boundary(self):
+        with self.assertRaisesRegex(client.ApiError, '512'):
+            self.capture(panel='prefill')
+        self.assertFalse((self.directory / 'reference.json').exists())
+
+    def test_prefill_compare_cannot_mix_short_positions_or_change_suite(self):
+        def tokenizer(url, path, body, timeout):
+            if path == '/tokenize':
+                self.prompts.setdefault(body['prompt'], [len(self.prompts) + 2000] + [91] * 1024)
+            return self.server(url, path, body, timeout)
+        new = self.capture(name='large', panel='prefill', response=tokenizer)
+        old = self.capture()
+        with self.assertRaisesRegex(client.ApiError, 'panel'):
+            self.compare(old, new)
+        data = json.loads(new.read_text())
+        data['probes'][0]['prompt_tokens'] = 512
+        new.write_text(json.dumps(data))
+        with self.assertRaisesRegex(client.ApiError, 'position'):
+            self.compare(new, new)
 
     def test_capture_refuses_cache_reuse_or_missing_scores_without_writing_evidence(self):
         for response, diagnostic in (({'cached': 1}, 'cache'), ({'omit_scores': True}, 'logprob')):

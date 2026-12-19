@@ -207,11 +207,21 @@ def run_cases(args, rows):
             request = dict(messages=history, max_tokens=budget, temperature=0.7, top_p=0.95, top_k=20,
                            seed=rng.getrandbits(32), thinking=False, stream=True, tools=TOOLS,
                            tool_choice=choice, parallel_tool_calls=len(calls) > 1)
+            # Fixture generation and both seeds still advance. Never replace
+            # a failed sample or condition a replay on the generated answer.
+            if 2 * i + int(phase == 'edit_replay') < args.skip_turns:
+                continue
             row = dict(case=i + 1, kind=kind, phase=phase,
                        request_sha256=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest())
             rows.append(row)
             before = counters() if args.metrics else None
-            reply = client.chat(timeout=150, **request)
+            try:
+                reply = client.chat(timeout=150, **request)
+            except client.ApiError:
+                row['error'] = 'request-failed'
+                if not args.continue_on_error:
+                    raise
+                continue
             after = counters() if args.metrics else None
             valid, reason = grade(reply, want)
             finish = reply.finish_reason if reply.finish_reason in ('stop', 'tool_calls', 'length', 'content_filter') else 'other'
@@ -239,9 +249,15 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=61937)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--metrics', action='store_true', help='sample native process-wide speculative counters around each turn')
+    parser.add_argument('--skip-turns', type=int, default=0,
+                        help='resume at the next unsent turn with the same seed and case count; use a new receipt')
+    parser.add_argument('--continue-on-error', action='store_true',
+                        help='attempt remaining independent turns after a failed request; never retry it; still exit 2')
     args = parser.parse_args(argv)
     if args.cases < 1 or args.seed < 0:
         parser.error('--cases must be positive and --seed nonnegative')
+    if not 0 <= args.skip_turns < 2 * args.cases:
+        parser.error('--skip-turns must leave at least one turn')
     client.API_URL = client.normalize_api_url(args.url)
     if not client._is_loopback(urlsplit(client.API_URL).hostname):
         parser.error('use a dedicated loopback Flare endpoint')
@@ -253,18 +269,20 @@ def main(argv=None):
                 run_cases(args, rows)
             except client.ApiError:
                 failed = True
-                if rows:
-                    rows[-1]['error'] = 'request-failed'
+            errors = sum('error' in row for row in rows)
+            failed = failed or bool(errors)
             summary = dict(phases=phase_stats(rows), timed_turns=sum(bool(r.get('timing', {}).get('valid')) for r in rows),
                            valid_turns=sum(bool(r.get('valid')) for r in rows), exact_turns=sum(bool(r.get('exact')) for r in rows))
             json.dump(dict(version=VERSION, workload='synthetic-agent-replay', seed=args.seed, cases=args.cases,
+                           skipped_turns=args.skip_turns, failed_requests=errors,
                            complete=not failed, error='request-failed' if failed else None, metrics_enabled=args.metrics,
                            summary=summary, rows=rows), file, indent=2, allow_nan=False)
             file.write('\n')
     except OSError:
         raise client.ApiError('could not write receipt (path must be new and writable)') from None
     print(f"agent replay: {'request failed' if failed else 'complete'}, "
-          f"{summary['timed_turns']} timed, {summary['valid_turns']} valid, {summary['exact_turns']} exact / {2 * args.cases} turns")
+          f"{summary['timed_turns']} timed, {summary['valid_turns']} valid, {summary['exact_turns']} exact / "
+          f"{2 * args.cases - args.skip_turns} turns" + (f", {args.skip_turns} skipped" if args.skip_turns else ''))
     if not failed:
         for name, phase in summary['phases'].items():
             wall, rate = phase['median_wall_s'], phase['median_decode_tps']

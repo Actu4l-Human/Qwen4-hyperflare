@@ -13,6 +13,7 @@ if [[ -f .env ]]; then
       *)
         [[ ${1:-} != stop ]] || continue
         case $_key in
+          FLARE_PRESET|FLARE_VERSION|FLARE_SCHEDULER_POLICY|QWEN4_TARGET|PLE_DTYPE|PREFILL_KERNELS) ;;
           DFLASH_IMAGE_SLOTS|DFLASH_ALPHA|DFLASH_DRAFTER|PREFILL_CHUNK_SIZE|B12X_DYNAMIC_DETERMINISTIC_OUTPUT) ;;
           PACKED_PREFILL|KV_CACHE_FORMAT|PREFIX_COALESCE_MS|B12X_PROFILE|SCHEDULER_COST_CACHE) ;;
           HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
@@ -38,8 +39,31 @@ export DRY_RUN=${DRY_RUN-0}
 [[ $DRY_RUN == 0 || $DRY_RUN == 1 ]] || die 'DRY_RUN must be 0 or 1'
 [[ ${1:-} != stop ]] || return 0
 
-export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound-NVFP4
-export PINNED_REVISION=2925ce097da1f7840a408eb57cc64f5460ef07f2
+# The runtime-only preset is resolved after parsing start.sh's CLI. Keep an
+# omitted version distinguishable from an explicit, incompatible release pin.
+case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7) ;; *) die 'FLARE_VERSION must be 0.7.5 or 0.7.7' ;; esac
+export QWEN4_TARGET=${QWEN4_TARGET:-unbound}
+case $QWEN4_TARGET in
+  unbound)
+    export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound-NVFP4
+    export PINNED_REVISION=2925ce097da1f7840a408eb57cc64f5460ef07f2
+    [[ ${PLE_DTYPE:-fp8} == fp8 ]] || die 'Unbound ships an FP8 embedding table; unset PLE_DTYPE'
+    export PLE_DTYPE=fp8 ;;
+  chiseled)
+    export PINNED_MODEL=WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4
+    export PINNED_REVISION=ade21818ea2487f9bd35a4e44319e41ca0474487 ;;
+  swift)
+    export PINNED_MODEL=ukisai/Swift-Qwen4-35B-A3B
+    export PINNED_REVISION=1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f ;;
+  *) die 'QWEN4_TARGET must be unbound, chiseled or swift' ;;
+esac
+export PLE_DTYPE=${PLE_DTYPE:-bf16}
+[[ $PLE_DTYPE == bf16 || $PLE_DTYPE == fp8 ]] || die 'PLE_DTYPE must be bf16 or fp8'
+export PREFILL_KERNELS=${PREFILL_KERNELS:-stock}
+case $PREFILL_KERNELS in
+  stock|hc|accurate|accurate-hc) ;;
+  *) die 'PREFILL_KERNELS must be stock, hc, accurate or accurate-hc' ;;
+esac
 export HF_CACHE=${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}
 # Don't pick up a different release or an unpatched exporter from another shell.
 export QWEN4_TOOLS="$PWD/work/spark-0.7.5"
@@ -68,10 +92,16 @@ export PARALLEL=${PARALLEL:-1}
 export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
 export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
 case $DFLASH_DRAFTER in
-  radixark|dari|agent-v1|quant-mind|blackwellboy|incoai) ;;
+  radixark|dari|agent-v1|agent-v2|agent-v3|quant-mind|blackwellboy|incoai) ;;
   *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
 esac
-[[ $PREFILL_CHUNK_SIZE == 4096 || $PREFILL_CHUNK_SIZE == 8192 ]] || die 'PREFILL_CHUNK_SIZE must be 4096 or 8192'
+case $PREFILL_CHUNK_SIZE in
+  4096|8192) ;;
+  512)
+    [[ $FLARE_PROFILE == dflash2 && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
+      die 'the 512-row reference requires dflash2, pinned kernels and FP8 KV' ;;
+  *) die 'PREFILL_CHUNK_SIZE must be 512 (reference), 4096 or 8192' ;;
+esac
 [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT =~ ^[01]$ ]] || die 'B12X_DYNAMIC_DETERMINISTIC_OUTPUT must be 0 or 1'
 [[ $batch_packed =~ ^[01]$ ]] || die 'PACKED_PREFILL must be 0 or 1'
 case $KV_CACHE_FORMAT in
@@ -88,6 +118,15 @@ case $B12X_PROFILE in
       die 'experimental B12X_PROFILE requires a DFlash2 profile with FP8 KV and standard prefill' ;;
   *) die 'unsupported B12X_PROFILE; see .env.example' ;;
 esac
+# The extended recipe includes the packing switch, new drafters and both
+# embedding layouts. Never silently reuse an older exporter with the same name.
+extended_exporter=
+if [[ $QWEN4_TARGET != unbound || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] ]]; then
+  [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
+    die 'new targets, PREFILL_KERNELS and agent-v2/v3 require DFlash2 with B12X_PROFILE=pinned and FP8 KV'
+  extended_exporter=exporter-next
+  if [[ $PREFILL_KERNELS != stock ]]; then extended_exporter+="-$PREFILL_KERNELS"; fi
+fi
 case $FLARE_PROFILE in
   mtp)
     [[ $DFLASH_DRAFTER == radixark && $PREFILL_CHUNK_SIZE == 4096 && $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 &&
@@ -103,8 +142,11 @@ case $FLARE_PROFILE in
     [[ $DFLASH_IMAGE_SLOTS =~ ^[1-8]$ ]] || die 'DFLASH_IMAGE_SLOTS must be 1–8'
     # Only export-time options select a different signed core. Keep the original
     # names for existing installations and let --parallel choose the lane count.
-    stem="$STATE_DIR/core-$FLARE_PROFILE"
+    stem="$STATE_DIR/core"
+    if [[ $QWEN4_TARGET != unbound ]]; then stem+="-$QWEN4_TARGET-$PLE_DTYPE"; fi
+    stem+="-$FLARE_PROFILE"
     if [[ $DFLASH_DRAFTER != radixark ]]; then stem+="-$DFLASH_DRAFTER"; fi
+    if [[ $PREFILL_KERNELS != stock ]]; then stem+="-$PREFILL_KERNELS"; fi
     if [[ $PREFILL_CHUNK_SIZE != 4096 ]]; then stem+="-p$PREFILL_CHUNK_SIZE"; fi
     if [[ $KV_CACHE_FORMAT != fp8 ]]; then stem+="-kv4"; fi
     if [[ $B12X_PROFILE != pinned ]]; then stem+="-b12x-$B12X_PROFILE"; fi

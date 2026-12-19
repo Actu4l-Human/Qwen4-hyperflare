@@ -1,0 +1,14 @@
+diff --git a/hyperflare_recipes/recipes/qwen38/draft_config.py b/hyperflare_recipes/recipes/qwen38/draft_config.py
+--- a/hyperflare_recipes/recipes/qwen38/draft_config.py
++++ b/hyperflare_recipes/recipes/qwen38/draft_config.py
+@@ -41,6 +41,10 @@
+              _COMPACT, "c2f9f5cf51477acd210f79da64de2cba8053b784979bc8e3d4995cefc96e8b39"),
+     "agent-v1": ("omkardamame/Qwen4-35B-A3B-DFlash2-v1", "ea628ae40ed0dc61395d3eff04c3fd308a0fc282",
+                  _COMPACT, "eb888c58d532679e30c080e8deaf8eba8973100316753d2951bcdaa7d88eb12c"),
++    "agent-v2": ("omkardamame/Qwen4-35B-A3B-DFlash2-v2", "902d3d6dde868ccff08da134b47889a023ed1ce6",
++                 _COMPACT, "2bf6c0c36ae899c1c60f3258c32ab7d6e2cf9589dd09f140069f7a797b2ab0db"),
++    "agent-v3": ("omkardamame/Qwen4-35B-A3B-DFlash2-v3", "4c7e1c7a86dfa934d8f7b74081807740d4adf964",
++                 _COMPACT, "2d323b4646c98f394ac182c3b47642cad2fda632d5828adfa711ee6ae901a5f2"),
+     "quant-mind": ("quant-mind/Qwen4-35B-A3B-Dflash2-Uncensored-Agent", "f262c6699cda57acbd9230e90fd079b458ce2e50",
+                    _ORIGINAL, "8cee149f1f954958cba8750652266c45e9f6e18d73b5f0606b650bde41ac1255"),
+     "blackwellboy": ("BlackwellBoy/Qwen4-35B-A3B-BE-DFlash2", "14b71c5b52cdb86c9b292becf24962f246e67927",

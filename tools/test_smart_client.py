@@ -233,6 +233,31 @@ class RequestPolicyTest(unittest.TestCase):
                        'completion_tokens_details': {'reasoning_tokens': reasoning}}
         return r
 
+    def test_structured_retry_charges_both_calls_but_not_the_next_question(self):
+        session = smart_client.Session(profile='instant', stream=True)
+        with patch.object(client, 'chat', side_effect=[
+            self.reply('null', completion=3, reasoning=0), self.reply('7', completion=4, reasoning=0),
+            self.reply('next', completion=2, reasoning=0),
+        ]):
+            fixed = session.ask([], schema={'type': 'integer'}, retry=True)
+            later = session.ask([])
+        self.assertEqual(fixed.content, '7')
+        self.assertEqual(smart_client.spent(fixed)['completion_tokens'], 7)
+        self.assertEqual(smart_client.spent(later)['requests'], 1)
+
+    def test_checked_fanout_charges_unselected_candidates_and_one_correction(self):
+        def send(history, **settings):
+            corrected = len(history) > 1
+            return self.reply('right' if corrected else 'wrong', completion=3 if corrected else 5, reasoning=1)
+
+        with patch.object(client, 'chat', side_effect=send):
+            selection = smart_client.Session(profile='instant', stream=True).solve(
+                [{'role': 'user', 'content': 'Count.'}], candidates=2, corrections=1, seed=71,
+                verify=lambda r: None if r.content == 'right' else 'invalid-value')
+        cost = smart_client.spent(selection.reply)
+        self.assertEqual(selection.reply.content, 'right')
+        self.assertEqual((cost['requests'], cost['completion_tokens'], cost['reasoning_tokens']), (3, 13, 3))
+
     def test_escalation_reruns_only_a_turn_with_no_answer_at_the_next_efforts(self):
         replies = [self.reply('', 'length', 100, 100, seconds=2.0), self.reply('', 'stop', 50, 50, seconds=1.5),
                    self.reply('done', 'stop', 40, 30, seconds=1.0)]

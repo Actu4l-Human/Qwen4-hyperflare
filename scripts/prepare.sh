@@ -8,12 +8,19 @@ source ./scripts/config.sh
 hub="$HF_CACHE/hub"
 snapshot="$hub/models--${PINNED_MODEL//\//--}/snapshots/$PINNED_REVISION"
 view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
+if [[ $QWEN4_TARGET != unbound ]]; then view+="-ple-$PLE_DTYPE"; fi
 if (( PARALLEL == 1 )); then
   [[ ${PACKED_PREFILL:-0} == 0 ]] || die 'PACKED_PREFILL requires PARALLEL >= 2'
   batch_packed=0
+elif [[ $PREFILL_CHUNK_SIZE == 512 ]]; then
+  die 'the 512-row reference requires PARALLEL=1'
 fi
 exporter=exporter
-if [[ $B12X_PROFILE != pinned ]]; then
+if [[ -n $extended_exporter ]]; then
+  exporter=$extended_exporter
+  [[ $PREFILL_KERNELS == stock || -z ${IGNITION_BIN:-} ]] ||
+    die 'PREFILL_KERNELS selects a managed exporter; unset IGNITION_BIN'
+elif [[ $B12X_PROFILE != pinned ]]; then
   [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
   exporter="exporter-$B12X_PROFILE"
 elif [[ $batch_packed == 1 ]]; then
@@ -98,7 +105,16 @@ download() {
   HF_HOME="$HF_CACHE" "$hf" download "$repo" --revision "$revision" --cache-dir "$hub" "$@"
 }
 
-checkpoint_view() { "$launcher_python" -I scripts/qwen4_view.py "$@"; }
+checkpoint_view() {
+  if [[ $QWEN4_TARGET == unbound ]]; then
+    "$launcher_python" -I scripts/qwen4_view.py "$@"
+  else
+    # Conversion uses the locked exporter environment, not the OS Python.
+    local python="${ignition%/*}/python"
+    [[ -x $python ]] || { echo 'Alternate targets require Python beside IGNITION_BIN' >&2; return 2; }
+    "$python" -IB scripts/qwen4_view.py --checkpoint "$QWEN4_TARGET" --ple-dtype "$PLE_DTYPE" "$@"
+  fi
+}
 if verification=$(checkpoint_view --state "$STATE_DIR" "$snapshot" "$view" 2>&1); then
   printf '%s\n' "$verification"
 else
@@ -156,6 +172,8 @@ print('[paths]')
 kernels = 'kernels'
 if os.environ['B12X_PROFILE'] != 'pinned':
     kernels += '-' + os.environ['B12X_PROFILE']
+if os.environ['PREFILL_KERNELS'] != 'stock':
+    kernels += '-' + os.environ['PREFILL_KERNELS']
 if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':
     kernels += '-deterministic'
 for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / kernels)]:

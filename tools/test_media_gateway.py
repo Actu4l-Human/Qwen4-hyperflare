@@ -408,8 +408,9 @@ class PrefixStageTests(unittest.TestCase):
                 with self.subTest(turn=turn), ExitStack() as stack:
                     for barrier in (partial, visible, finish):
                         stack.callback(barrier.set)
-                    lead_wire = self.payload('lead', seed=turn)
-                    follower_wire = self.payload('follow', seed=turn + 1, stream_options={'include_usage': True})
+                    lead_wire = self.payload('lead', seed=turn, temperature=0.7, max_tokens=32)
+                    follower_wire = self.payload('follow', seed=turn + 1, top_p=0.95, top_k=20,
+                                                 stream_options={'include_usage': True})
                     auth = 'Bearer fixture-key'
                     lead = self.post(stack, server, lead_wire, auth)
                     reply = stack.enter_context(lead.getresponse())
@@ -482,9 +483,23 @@ class PrefixStageTests(unittest.TestCase):
                 self.assertEqual(exchange(port, 'POST', CHAT, media, {'Authorization': auth})[0], 200)
                 self.assertEqual([(path, credential) for path, _, credential in seen[-2:]],
                                  [(MODELS, auth), (CHAT, auth)])
-                self.wait_counts(server, leaders=7, followers=0)
+                self.wait_counts(server, leaders=6, followers=0)
                 done.set()
                 self.assertEqual(reply.read(), b'')
+
+    def test_explicit_or_implicit_thinking_does_not_create_a_waiting_wave(self):
+        def respond(handler, _):
+            handler.reply(b'{}')
+
+        with bridge(respond, return_server=True, stage_prefix_chars=64) as server:
+            for template in (None, {}, {'enable_thinking': True}, {'enable_thinking': 0}):
+                body = json.loads(self.payload('think'))
+                if template is None:
+                    del body['chat_template_kwargs']
+                else:
+                    body['chat_template_kwargs'] = template
+                self.assertEqual(exchange(server.server_address[1], 'POST', CHAT, self.wire(body))[0], 200)
+            self.assertEqual(server.prefix_stage_counts(), dict(leaders=0, followers=0, wait_timeouts=0))
 
     def test_failure_and_no_content_release_already_waiting_anonymous_followers(self):
         for outcome in ('denied', 'done', 'eof', 'broken', 'error', 'malformed', 'upstream-timeout'):

@@ -1,5 +1,6 @@
 """Local still-image conversion inside media_worker. Pixel ceilings match Qwen4 vision graphs."""
 import base64
+from decimal import Decimal
 import io
 from math import ceil, floor, ulp
 
@@ -24,14 +25,18 @@ def validate_region(region):
             region = tuple(map(float, region.split(',', 4)))
         except ValueError:
             raise ValueError('image region must be top-quarter or LEFT,TOP,RIGHT,BOTTOM') from None
+    # The gateway preserves JSON decimals. Check exact bounds before rounding
+    # to the shared worker/cache representation, so 1 + epsilon cannot pass.
     if (not isinstance(region, (list, tuple)) or len(region) != 4 or
-            not all(type(v) in (int, float) and 0 <= v <= 1 for v in region)):
+            not all((type(v) in (int, float) or isinstance(v, Decimal) and v.is_finite())
+                    and 0 <= v <= 1 for v in region)):
         raise ValueError('image region must be top-quarter or four coordinates in [0,1]')
-    left, top, right, bottom = region
+    rectangle = tuple(float(v) if v else 0.0 for v in region)
+    left, top, right, bottom = rectangle
     minimum = 1 / MAX_EDGE  # smaller spans cannot cover a pixel of any supported image
     if right < left + minimum or bottom < top + minimum:
         raise ValueError('image region must have positive width and height of at least 1/16384')
-    return tuple(float(v) if v else 0.0 for v in region)
+    return rectangle
 
 
 def _pixel(edge, fraction):

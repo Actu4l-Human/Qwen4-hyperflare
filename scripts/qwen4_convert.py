@@ -2,8 +2,8 @@
 
 Library only; qwen4_view.py owns the command line. normalize() verifies the pinned input with qwen4_view, converts
 into a private staging directory next to VIEW, and publishes it with one rename. Input files are only read. The
-published view records every output's SHA-256 in qwen4-normalized.json, so reuse verifies the view (through
-qwen4_view's private stat record when a state directory is given) and never converts again.
+published view records every output's SHA-256 in qwen4-normalized.json. The launcher pins this manifest independently
+of the cache. Reuse verifies the view (through qwen4_view's private stat record when a state directory is given).
 
 Normalized layout (flat directory): config.json, hf_quant_config.json, model.safetensors.index.json, tokenizer and
 preprocessor assets at the root, the converted model shards, and ple-NNNNN-of-00128.safetensors holding one plane of
@@ -25,13 +25,12 @@ import contextlib
 import ctypes
 import fcntl
 import hashlib
-import importlib.util
 import json
 import math
 import os
 import shutil
+import stat
 import struct
-import sys
 import tempfile
 import time
 from collections import defaultdict
@@ -39,11 +38,11 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
 
-INDEX = "model.safetensors.index.json"
+import qwen4_view as qv
+from qwen4_view import EXPERT, INDEX, PLE
+
 MANIFEST = "qwen4-normalized.json"
 SCHEMA = "qwen4-normalized/1"
-PLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-EXPERT = "model.language_model.layers.{}.mlp.experts"
 PLE_DTYPES = ("bf16", "fp8")
 PLE_PLANES = 128
 PLE_ROWS = 1250028
@@ -95,20 +94,6 @@ class Source(NamedTuple):
     shards: dict
     assets: dict
     convert: Callable
-
-
-def _view():
-    module = sys.modules.get("qwen4_view")
-    if module is None:
-        spec = importlib.util.spec_from_file_location("qwen4_view", Path(__file__).with_name("qwen4_view.py"))
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["qwen4_view"] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            del sys.modules["qwen4_view"]
-            raise
-    return module
 
 
 def _read_exact(file, buffer):
@@ -188,7 +173,7 @@ def read_pinned(path, pin):
     with path.open("rb") as file:
         data = file.read(size + 1)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-        raise _view().PinMismatch(f"{path}: changed after it was verified")
+        raise qv.PinMismatch(f"{path}: changed after it was verified")
     return data
 
 
@@ -275,6 +260,15 @@ def _scalar(stack, handles, tensor, name):
     return raw
 
 
+def normalize_layer_types(text):
+    """ModelOpt spells Qwen4's indexed full-attention blocks differently from Qwen4Exp."""
+    expected = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in range(text["num_hidden_layers"])]
+    if text.get("layer_types") != expected or text.get("mtp_layer_types") != ["indexed_attention"]:
+        raise ValueError("config.json: unexpected Qwen4 decoder or MTP layer_types")
+    text["layer_types"] = ["full_attention" if name == "indexed_attention" else name for name in expected]
+    text["mtp_layer_types"] = ["full_attention"]
+
+
 def convert_chiseled(stage, config, export, tensors):
     """Validate the pinned Chiseled checkpoint and split its PLE table; every other tensor stays as stored."""
     del stage
@@ -286,6 +280,7 @@ def convert_chiseled(stage, config, export, tensors):
             raise ValueError(f"config.json: text_config.{key} must be {expected}")
     if text.get("split_ngram_parts") != PLE_PLANES or text.get("ple_embedding_dtype") is not None:
         raise ValueError(f"config.json: expected split_ngram_parts {PLE_PLANES} and no ple_embedding_dtype")
+    normalize_layer_types(text)
     for where, quant in (("config.json quantization_config", config.get("quantization_config", {})),
                          ("hf_quant_config.json quantization", export.get("quantization", config.get("quantization_config", {})))):
         if (quant.get("quant_algo"), quant.get("group_size"), quant.get("kv_cache_quant_algo")) != ("NVFP4", 16, None):
@@ -372,7 +367,7 @@ def plan_digest(source, ple_dtype):
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _group_source(snapshot, source, qv):
+def _group_source(snapshot, source):
     mapping = json.loads(read_pinned(snapshot / INDEX, source.assets[INDEX])).get("weight_map")
     if not isinstance(mapping, dict) or not mapping:
         raise ValueError(f"{INDEX}: expected a nonempty weight_map")
@@ -400,7 +395,7 @@ def _publish(file, written, digest, chunk):
     return written + len(chunk)
 
 
-def _write_shard(qv, path, tensors):
+def _write_shard(path, tensors):
     entries, offset = {}, 0
     for name in sorted(tensors):
         tensor = tensors[name]
@@ -422,7 +417,7 @@ def _write_shard(qv, path, tensors):
         return digest.hexdigest(), written, qv.stat_key(os.fstat(file.fileno()))
 
 
-def _copy_unchanged(qv, source, path):
+def _copy_unchanged(source, path):
     with source.open("rb") as origin, path.open("xb") as target:
         try:
             fcntl.ioctl(target.fileno(), FICLONE, origin.fileno())
@@ -469,8 +464,8 @@ def _asset_destinations(assets):
     return chosen
 
 
-def _build(snapshot, stage, source, ple_dtype, qv):
-    groups = _group_source(snapshot, source, qv)
+def _build(snapshot, stage, source, ple_dtype):
+    groups = _group_source(snapshot, source)
     tensors = {name: tensor for group in groups.values() for name, tensor in group.items()}
     config = json.loads(read_pinned(snapshot / "config.json", source.assets["config.json"]))
     export = (json.loads(read_pinned(snapshot / "hf_quant_config.json", source.assets["hf_quant_config.json"]))
@@ -487,9 +482,9 @@ def _build(snapshot, stage, source, ple_dtype, qv):
         group = outputs[name]
         if name in source.shards and group == groups[name]:
             files[name] = source.shards[name]
-            keys[name] = _copy_unchanged(qv, snapshot / name, stage / name)
+            keys[name] = _copy_unchanged(snapshot / name, stage / name)
         else:
-            digest, size, keys[name] = _write_shard(qv, stage / name, group)
+            digest, size, keys[name] = _write_shard(stage / name, group)
             files[name] = (digest, size)
         for tensor in group:
             if weight_map.setdefault(tensor, name) != name:
@@ -511,17 +506,20 @@ def _build(snapshot, stage, source, ple_dtype, qv):
     return manifest, keys
 
 
-def _manifest_pins(qv, files):
+def _manifest_pins(files):
     pins = {name: (entry["sha256"], entry["size"]) for name, entry in files.items()}
     return qv.Pins({n: p for n, p in pins.items() if n.endswith(".safetensors")},
                    {n: p for n, p in pins.items() if not n.endswith(".safetensors")})
 
 
-def _read_manifest(qv, view, plan):
+def _read_manifest(view, plan, manifest_sha256):
     path = view / MANIFEST
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 1 << 20:
         raise ValueError(f"{path}: missing or invalid normalized manifest")
-    manifest = qv.json_object(path)
+    raw = path.read_bytes()
+    if manifest_sha256 is None or hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise qv.PinMismatch(f"{path}: not the pinned normalization manifest")
+    manifest = json.loads(raw)
     files = manifest.get("files")
     ok = (manifest.get("schema") == SCHEMA and isinstance(files, dict) and all(name in files for name in GENERATED) and all(
         Path(name).name == name and name != MANIFEST and isinstance(entry, dict)
@@ -538,7 +536,7 @@ def _read_manifest(qv, view, plan):
     return manifest
 
 
-def _seed_record(qv, view, state, pins, keys):
+def _seed_record(view, state, pins, keys):
     """Let the next launch skip hashing files this run wrote and hashed: only if their stat is unchanged since."""
     if state is None or not keys:
         return
@@ -565,15 +563,50 @@ def _rename_new(stage, view):
         raise OSError(error, os.strerror(error), view)
 
 
-def normalize(snapshot, view, *, ple_dtype="bf16", state=None, check=False, source=CHISELED):
+@contextlib.contextmanager
+def staging(view):
+    """Serialize builders across STATE_DIRs sharing a cache. A Swift stage can exceed 100 GiB."""
+    name = hashlib.sha256(os.fsencode(view.name)).hexdigest()
+    lock = view.parent / f".qwen4-{name}.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as held:
+        info = os.fstat(held.fileno())
+        if not qv.Record.private(info, stat.S_ISREG):
+            raise ValueError(f"{lock}: expected a private conversion lock")
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"{view}: another conversion is in progress") from None
+        if view.is_symlink() or view.exists():
+            raise ValueError(f"{view}: another conversion finished; retry preparation")
+        # A unique lock inode, not a filename, identifies abandoned builds.
+        if info.st_nlink > 1:
+            for old in view.parent.glob(".view-*"):
+                try:
+                    if not qv.Record.private(old.lstat(), stat.S_ISDIR):
+                        continue
+                    marker = (old / ".building").lstat()
+                except FileNotFoundError:
+                    continue
+                if os.path.samestat(marker, info):
+                    shutil.rmtree(old)
+        with tempfile.TemporaryDirectory(prefix=".view-", dir=view.parent) as folder:
+            os.link(lock, Path(folder) / ".building", follow_symlinks=False)
+            stage = Path(folder) / "payload"
+            stage.mkdir(mode=0o700)
+            yield stage
+
+
+def normalize(snapshot, view, *, ple_dtype="bf16", state=None, check=False, source=CHISELED, manifest_sha256=None):
     """Create VIEW from the pinned SNAPSHOT, or verify an existing VIEW made from the same pins and options.
 
+    Only a first-time calibration from verified sources may omit manifest_sha256. Reusing files in a writable
+    cache always requires a manifest digest supplied independently of that cache.
     Returns the view's manifest. An existing view is never replaced or repaired: a mismatch raises ValueError
     (qwen4_view.PinMismatch if a file's content differs, IncompleteCheckpoint if files are missing).
     """
     if ple_dtype not in PLE_DTYPES:
         raise ValueError(f"ple_dtype must be one of {PLE_DTYPES}")
-    qv = _view()
     snapshot, view = Path(snapshot).absolute(), Path(view).absolute()
     state = Path(state).absolute() if state is not None else None
     origin, target = snapshot.resolve(), view.resolve()
@@ -584,8 +617,8 @@ def normalize(snapshot, view, *, ple_dtype="bf16", state=None, check=False, sour
     if view.is_symlink() or view.exists():
         if not view.is_dir() or view.is_symlink():
             raise ValueError(f"{view}: existing normalized view is not a directory; choose a fresh view path")
-        manifest = _read_manifest(qv, view, plan_digest(source, ple_dtype))
-        qv.verify_pins(view, state, _manifest_pins(qv, manifest["files"]))
+        manifest = _read_manifest(view, plan_digest(source, ple_dtype), manifest_sha256)
+        qv.verify_pins(view, state, _manifest_pins(manifest["files"]))
         return manifest
     if check:
         raise qv.IncompleteCheckpoint(f"{view}: missing normalized checkpoint view; run scripts/prepare.sh")
@@ -599,9 +632,10 @@ def normalize(snapshot, view, *, ple_dtype="bf16", state=None, check=False, sour
     if seen.keys() != source.shards.keys():
         raise qv.IncompleteCheckpoint(f"{snapshot}: shards arrived during verification; retry preparation")
     view.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".view-", dir=view.parent))
-    try:
-        manifest, keys = _build(snapshot, stage, source, ple_dtype, qv)
+    with staging(view) as stage:
+        manifest, keys = _build(snapshot, stage, source, ple_dtype)
+        if manifest_sha256 is not None:
+            _read_manifest(stage, plan_digest(source, ple_dtype), manifest_sha256)
         for name, key in seen.items():
             if qv.stat_key((snapshot / name).stat()) != key:
                 raise qv.PinMismatch(f"{snapshot / name}: changed during conversion")
@@ -614,8 +648,5 @@ def normalize(snapshot, view, *, ple_dtype="bf16", state=None, check=False, sour
             _rename_new(stage, view)
         except OSError as exc:
             raise ValueError(f"{view}: cannot publish normalized view: {exc}") from exc
-    except BaseException:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
-    _seed_record(qv, view, state, _manifest_pins(qv, manifest["files"]), keys)
+    _seed_record(view, state, _manifest_pins(manifest["files"]), keys)
     return manifest

@@ -125,6 +125,39 @@ class BenchAgentsTests(unittest.TestCase):
                 bench.main(argv)
             self.assertEqual(receipt.read_text(), raw)
 
+    def test_resume_skips_failed_turn_without_changing_the_remaining_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(name, *, skip, fail):
+                output = Path(tmp) / name
+                args = ['--url', 'http://127.0.0.1:1', '--cases', '4', '--seed', '71863',
+                        '--skip-turns', str(skip), '--continue-on-error', '--receipt', str(output)]
+                failed = False
+
+                def send(*args, **kwargs):
+                    nonlocal failed
+                    if fail and not failed:
+                        failed = True
+                        raise client.ApiError('DO_NOT_STORE')
+                    return reply(finish='stop', text='{}')
+
+                with (patch.object(client, 'API_URL'), patch.object(client, 'model_id', return_value='local'),
+                      patch.object(client, 'chat', side_effect=send) as post, redirect_stdout(io.StringIO())):
+                    self.assertEqual(bench.main(args), 2 if fail else 0)
+                self.assertEqual(post.call_count, 8 - skip)
+                self.assertNotIn('DO_NOT_STORE', output.read_text())
+                return json.loads(output.read_text())
+
+            baseline = run('all', skip=0, fail=False)
+            resumed = run('remaining', skip=3, fail=True)
+            self.assertEqual([r['request_sha256'] for r in resumed['rows']],
+                             [r['request_sha256'] for r in baseline['rows'][3:]])
+            self.assertEqual(resumed['rows'][0]['phase'], 'edit_replay')
+            self.assertEqual(resumed['rows'][0]['error'], 'request-failed')
+            self.assertNotIn('timing', resumed['rows'][0])
+            self.assertNotIn('error', resumed['rows'][-1])
+            self.assertEqual(resumed['failed_requests'], 1)
+            self.assertFalse(resumed['complete'])
+
     def test_metrics_keep_native_series_and_reject_counter_resets(self):
         prefix = 'flare_speculative_rounds_total'
         start = f'# TYPE {prefix} counter\n{prefix}{{batch="1",width="1"}} 9007199254740993\n'

@@ -53,9 +53,9 @@ def code_archive():
             + '\n# Choose the literal value of DEFAULT_WINDOW.\nselected =')
 
 
-def probes():
+def probes(panel='mixed'):
     """Independent synthetic prefixes, fixed before either server is queried."""
-    return {
+    short = {
         'python': 'def sorted_counts(items):\n    counts = {}\n    for item in items:\n        counts[item] = counts.get(item, 0) + 1\n    return sorted(',
         'rust': 'fn squared_sum(xs: &[i64]) -> i64 {\n    xs.iter().map(|x|',
         'sql': 'CREATE TABLE visits (day DATE, city TEXT, customers INTEGER);\n'
@@ -69,9 +69,22 @@ def probes():
         'science': 'During photosynthesis, chlorophyll absorbs energy from',
         'dialogue': 'Mira: Did you find out why the bell was ringing?\nSol: Yes. The clock was broken, so',
         'continuation': 'The recipe called for fresh basil, but the garden was buried under snow. To make do, Ada reached for',
-        'harbor-long': harbor_log(),
-        'source-long': code_archive(),
     }
+    if panel == 'mixed':
+        return {**short, 'harbor-long': harbor_log(), 'source-long': code_archive()}
+    require(panel == 'prefill', 'unknown fidelity panel')
+    # Cover the actual SM121 >512-row path, not mostly short questions. Rotate
+    # both code and records across the same twelve continuations at eight depths.
+    logs = harbor_log().splitlines()[1:241]
+    functions = code_archive().split('\n', 2)[2].split('\n\n')[:240]
+    result = {}
+    for depth, count in enumerate((24, 40, 64, 80, 96, 128, 160, 200)):
+        for i, (name, suffix) in enumerate(short.items()):
+            records = logs if (i + depth) % 2 else functions
+            offset = (17 * i + 13 * depth) % (len(records) - count)
+            prefix = '\n'.join(records[offset:offset + count])
+            result[f'{name}-{depth}'] = f'{prefix}\n\n---\n{suffix}'
+    return result
 
 
 def require(condition, message):
@@ -248,8 +261,9 @@ def capture(args):
         model, vocab = card['id'], card['flare']['vocab_size']
         rows, seen = [], set()
         salt = secrets.token_hex(16)
-        for name, text in probes().items():
+        for name, text in probes(args.panel).items():
             ids = tokenize(url, model, text, vocab, timeout)
+            require(args.panel != 'prefill' or len(ids) > 512, 'prefill probe did not exceed 512 tokens')
             require(not name.endswith('-long') or len(ids) > 4096, 'long-context probe did not exceed 4096 tokens')
             ids_hash = sha_bytes(json.dumps(ids, separators=(',', ':')).encode())
             require(ids_hash not in seen, 'two independent probes tokenized to the same prompt')
@@ -268,7 +282,8 @@ def capture(args):
         raise client.ApiError(f'{name}: malformed native response') from None
     write_capture(args.output, dict(schema=SCHEMA, score_kind=SCORE_KIND, label=args.label, checkpoint=args.checkpoint,
                                    tokenizer_sha256=tokenizer_hash, vocab_size=vocab,
-                                   prefill_chunk_size=card['flare'].get('prefill_chunk_size'), alternatives=k, probes=rows))
+                                   prefill_chunk_size=card['flare'].get('prefill_chunk_size'), alternatives=k,
+                                   panel=args.panel, probes=rows))
     print(f'Captured {len(rows)} cold prefill positions for {args.label}; largest prompt: '
           f'{max(row["prompt_tokens"] for row in rows)} tokens.')
     return 0
@@ -289,7 +304,8 @@ def load_capture(path):
         chunk = result['prefill_chunk_size']
         require(chunk is None or integer(chunk, 1, 2**32 - 1), 'invalid capture prefill chunk size')
         rows = result['probes']
-        expected = probes()
+        panel = result.get('panel', 'mixed')
+        expected = probes(panel)
         require(isinstance(rows, list) and len(rows) == len(expected), 'incomplete fidelity capture')
         seen = set()
         for row, (name, text) in zip(rows, expected.items(), strict=True):
@@ -298,7 +314,8 @@ def load_capture(path):
             digest = row['prompt_ids_sha256']
             require(matches(DIGEST, digest) and digest not in seen, 'invalid or repeated prompt token IDs digest')
             seen.add(digest)
-            require(integer(row['prompt_tokens'], 4097 if name.endswith('-long') else 1, 65536)
+            minimum = 513 if panel == 'prefill' else 4097 if name.endswith('-long') else 1
+            require(integer(row['prompt_tokens'], minimum, 65536)
                     and integer(row['cached_prompt_tokens'], 0, 0), 'invalid prompt position or cache evidence')
             row['top_logprobs'] = read_top(row['top_logprobs'], k, vocab)
     except OSError:
@@ -351,6 +368,7 @@ def compare(args):
     results = []
     for path in args.candidates:
         candidate = load_capture(path)
+        require(reference.get('panel', 'mixed') == candidate.get('panel', 'mixed'), 'fidelity panel differs')
         same = reference['checkpoint'] == candidate['checkpoint']
         require(same or args.allow_different_checkpoints,
                 'source checkpoint differs; use --allow-different-checkpoints only to measure distribution shift')
@@ -400,6 +418,8 @@ def main(argv=None):
     record.add_argument('--checkpoint', required=True, help='actual source checkpoint OWNER/REPO@COMMIT, not served name')
     record.add_argument('--tokenizer', required=True, type=Path, help='trusted exported source tokenizer.json for identity')
     record.add_argument('--label', required=True, help='profile label, e.g. reference-nvfp4')
+    record.add_argument('--panel', choices=('mixed', 'prefill'), default='mixed',
+                        help='14 mixed positions (default) or 96 cold positions beyond the 512-row boundary')
     record.add_argument('--output', required=True, type=Path, help='new capture JSON path')
     record.add_argument('--alternatives', type=int, choices=range(2, 21), default=20, help='native top candidates (default: 20)')
     record.add_argument('--timeout', type=float, default=90, help='deadline in seconds per request (default: 90)')

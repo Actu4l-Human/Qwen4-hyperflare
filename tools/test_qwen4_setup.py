@@ -122,25 +122,35 @@ class SetupTest(unittest.TestCase):
         self.assertTrue((self.root / 'exporter/venv/bin/ignition').is_file())
 
     def test_runtime_only_publishes_a_matching_release_and_needs_no_compiler(self):
-        def download(stage):
+        def download(stage, *, version):
             cli = stage / 'flare/flare'
             cli.parent.mkdir()
-            cli.write_text(f'#!/bin/sh\necho flare {version}\n')
+            cli.write_text(f'#!/bin/sh\necho flare {reported}\n')
             cli.chmod(0o700)
             return cli
 
         self.download.side_effect = download
-        version = '0.0.0'
+        reported = '0.0.0'
         with self.assertRaisesRegex(RuntimeError, 'version'):
             setup.ensure(self.root, 'runtime', offline=False)
         self.assertFalse((self.root / 'flare').exists())
-        version = '0.7.5'
+        reported = '0.7.5'
         setup.ensure(self.root, 'runtime', offline=False)
         setup.ensure(self.root, 'runtime', offline=True)
         self.assertEqual(self.download.call_count, 2)
         self.prereqs.assert_not_called()
         self.build.assert_not_called()
         self.assertTrue(os.access(self.root / 'flare/flare', os.X_OK))
+        with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
+            setup.ensure(self.root, 'runtime-0.7.7', offline=True)
+        with self.assertRaisesRegex(RuntimeError, 'version'):
+            setup.ensure(self.root, 'runtime-0.7.7', offline=False)
+        reported = '0.7.7'
+        setup.ensure(self.root, 'runtime-0.7.7', offline=False)
+        setup.ensure(self.root, 'runtime-0.7.7', offline=True)
+        self.assertIn('flare 0.7.7', (self.root / 'flare-0.7.7/flare').read_text())
+        self.assertIn('flare 0.7.5', (self.root / 'flare/flare').read_text())
+        self.assertEqual(self.download.call_args.kwargs, {'version': '0.7.7'})
 
     def test_different_state_directories_cannot_race_on_shared_tools(self):
         self.root.mkdir(mode=0o700)

@@ -126,6 +126,15 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(client.ApiError):
             cs.verify(result, old)
 
+    def test_auto_focus_keeps_next_line_braces_and_matching_end(self):
+        for name, definition in (('Entry.cs', 'public class Entry\n{\n    int size;\n}'),
+                                 ('Entry.rb', 'def Entry\n  call\nend')):
+            with self.subTest(name=name):
+                sources = {name: definition + '\nEXTRA = 2'}
+                excerpt = cs.focused_excerpt(sources, 'Explain Entry.', 'auto')
+                self.assertEqual(excerpt.text.split('\n', 1)[1], definition)
+                cs.verify(excerpt, sources)
+
     def test_unresolved_auto_does_not_promote_a_single_revision(self):
         sources = {'a.py': 'REGISTRY = {"value": 1}', 'b.py': 'REGISTRY = {"value": 2}'}
         for question in ('Change REGISTRY in a.py', 'Change ABSENT'):

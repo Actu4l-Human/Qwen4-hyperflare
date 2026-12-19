@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Validate a Qwen4 A3B ModelOpt snapshot and link a local Hyperflare export view.
 
-Usage: qwen4_view.py [--checkpoint unbound|dealign] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+Usage: qwen4_view.py [--checkpoint unbound|dealign|chiseled|swift] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+Chiseled and Swift are normalized into separate directories; their n-gram table
+is kept at BF16 unless --ple-dtype fp8 is explicitly selected.
 The caller owns the revision-keyed destination. An existing view is checked,
 not replaced. Tokenizer compatibility assets are exposed at the view root for
 Ignition's native tokenizer and prompt frontend; Hub Python is never linked.
@@ -93,6 +95,14 @@ MANIFESTS = {
         INDEX: ("d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c", 13708825),
         **COMMON_ASSETS,
     }),
+}
+# SHA-256 of the complete normalized manifest, measured from the verified
+# source files. Never trust the cache to supply its own weight checksums.
+NORMALIZED_MANIFESTS = {
+    ("chiseled", "bf16"): "222be1590db612cc5ecda6aaf057c59849893c6a07a3d36711ba3c6d2660dec3",
+    ("chiseled", "fp8"): "2aadd00888fc87b277cae83d7a625cf7bc0f3a9244e2029aa84ac52543fbddd3",
+    ("swift", "bf16"): "3c2334dd32c4cee840d1ead2844f67732c58884ef2b4f5f8b7752e8c0b11ca70",
+    ("swift", "fp8"): "354eaa10b709d32c3cb58ae35478f9f3081bd773bdf3839aa78b54df239f40fa",
 }
 SAMPLES = {
     f"{EXPERT.format(0)}.0.gate_proj.weight": ("U8", [512, 1024]),
@@ -347,7 +357,8 @@ def prepare_view(snapshot, view, *, pins, check=False, state=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="qwen4_view.py")
-    parser.add_argument("--checkpoint", choices=MANIFESTS, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--checkpoint", choices=(*MANIFESTS, "chiseled", "swift"), default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--ple-dtype", choices=("bf16", "fp8"))
     parser.add_argument("--state", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
@@ -355,16 +366,49 @@ def main(argv):
     mode.add_argument("--list-files", action="store_true")
     parser.add_argument("paths", nargs="*", type=Path)
     args = parser.parse_args(argv)
-    pins = MANIFESTS[args.checkpoint]
     if len(args.paths) != (0 if args.list_files else 1 if args.snapshot_only else 2):
         parser.error("expected SNAPSHOT VIEW, --snapshot-only SNAPSHOT or --list-files")
+    source = None
+    if args.checkpoint in MANIFESTS:
+        if args.ple_dtype == "bf16":
+            parser.error("this checkpoint already stores FP8 embeddings")
+        pins = MANIFESTS[args.checkpoint]
+    else:
+        # -I omits the script directory. Load only the trusted checkout's
+        # converters, never a similarly named file in the source snapshot.
+        if __name__ == "__main__":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            sys.modules["qwen4_view"] = sys.modules[__name__]
+        from qwen4_convert import CHISELED, normalize
+        from qwen4_swift import SWIFT
+        source = CHISELED if args.checkpoint == "chiseled" else SWIFT
+        pins = Pins(source.shards, source.assets)
     # Keep the download list and validated files in the same manifest.
     if args.list_files:
         print(*pins.assets, *pins.shards, sep="\n")
         return 0
     state = args.state.absolute() if args.state else None
     try:
-        if args.snapshot_only:
+        if source is not None:
+            snapshot = args.paths[0].absolute()
+            if args.snapshot_only:
+                verify_pins(snapshot, state, pins)
+                names = json_object(snapshot / INDEX)["weight_map"].values()
+                require_pinned_set(snapshot, dict.fromkeys(names), pins.shards)
+            else:
+                dtype = args.ple_dtype or "bf16"
+                view = args.paths[1].absolute()
+                try:
+                    normalize(snapshot, view, state=state, check=args.check, source=source, ple_dtype=dtype,
+                              manifest_sha256=NORMALIZED_MANIFESTS[args.checkpoint, dtype])
+                except (ValueError, IncompleteCheckpoint) as exc:
+                    if not view.exists() and not view.is_symlink():
+                        raise
+                    print(f"Qwen4 checkpoint: {exc}. If the view is damaged, move the entire normalized view "
+                          f"{view} aside and rerun scripts/prepare.sh. Keep the original snapshot.", file=sys.stderr)
+                    return 3 if isinstance(exc, PinMismatch) else 2
+                print(f"Qwen4 {args.checkpoint} ({dtype} embeddings) verified: {view}")
+        elif args.snapshot_only:
             checkpoint_files(args.paths[0].absolute(), state, pins)
         else:
             prepare_view(*(path.absolute() for path in args.paths), pins=pins, check=args.check, state=state)

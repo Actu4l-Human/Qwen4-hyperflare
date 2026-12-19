@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native Flare thinking tiers on fixed synthetic tasks over loopback HTTP.
+"""Compare native Flare thinking tiers on fixed synthetic tasks or pinned public subsets over loopback HTTP.
 
 Coding answers are restricted integer expressions graded on hidden inputs, not
 literal edits. No returned code is compiled, run, replayed or written. Receipts
@@ -8,8 +8,6 @@ contain case IDs, hashes, controls, grades and measurements, never model text.
 import argparse
 import ast
 import hashlib
-import http.client
-import io
 import ipaddress
 import itertools
 import json
@@ -22,17 +20,18 @@ import sys
 import time
 import uuid
 import warnings
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import client
 
 TIERS = {'off': 'none', 'low': 'low', 'high': 'high', 'xhigh': 'xhigh'}
 SUITES = ('coding', 'reasoning', 'instruction')
 SAMPLING = {'temperature': 0.7, 'top_p': 0.95, 'top_k': 20, 'min_p': 0.0,
             'repetition_penalty': 1.0, 'presence_penalty': 0.0, 'frequency_penalty': 0.0}
-MAX_WIRE_BYTES = 32 * 1024 * 1024
-MAX_EVENT_BYTES = 256 * 1024
+CHAT = '/v1/chat/completions'
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_EXPRESSION = 1024
 MAX_INTEGER = (1 << 63) - 1
@@ -45,6 +44,7 @@ class Case:
     expected: object = None
     names: tuple = ()
     samples: object = None
+    grader: Callable | None = None
 
 
 EXPRESSION_FORMAT = '''Replace only the right-hand-side expression. Reply with a JSON object with one key,
@@ -118,6 +118,65 @@ Do not include contacts, tags, status, extra keys, surrounding prose, or Markdow
                               [{'id': 3, 'region': 'east'}, {'id': 21, 'region': 'east'},
                                {'id': 2, 'region': 'west'}, {'id': 11, 'region': 'west'}]),
 }
+
+
+def repair_cases():
+    """Additional opt-in integer edits, graded on boundary inputs rather than strings."""
+    import calendar
+    from decimal import Decimal, ROUND_HALF_UP
+
+    cases = {name: case for name, case in CASES.items() if case.suite == 'coding'}
+
+    def add(name, function, args, broken, requirement, domains, oracle):
+        def samples():
+            for values in itertools.product(*domains):
+                yield values, oracle(*values)
+        prompt = (f'Fix the regression in this integer function:\n\ndef {function}({args}):\n    return {broken}\n\n'
+                  f'{requirement}\n{EXPRESSION_FORMAT}')
+        cases[name] = Case('coding', prompt, names=tuple(args.split(', ')), samples=samples)
+
+    signed = (-105, -60, -17, -8, -3, -1, 0, 1, 2, 5, 11, 19, 128)
+    sizes = (1, 2, 3, 4, 7, 10, 16, 29)
+    counts = (0, 1, 2, 3, 5, 9, 16, 24, 29, 41)
+    minutes = (0, 1, 5, 60, 143, 720, 1439)
+    add('ceiling', 'ceil_ratio', 'n, d', 'n // d',
+        'Return the mathematical ceiling of n divided by d. n may be negative and d is positive.',
+        (signed, sizes), lambda n, d: math.ceil(Decimal(n) / d))
+    add('wrap-minute', 'minutes_until', 'now, target', 'abs(target - now)',
+        'Both inputs are minutes since midnight, 0 through 1439. Return minutes forward to target, '
+        'crossing midnight when necessary. Return zero when equal.',
+        (minutes, minutes), lambda n, t: t - n if t >= n else 1440 + t - n)
+    add('last-chunk', 'final_size', 'n, size', 'n % size',
+        'Split n >= 0 items into consecutive chunks of positive size. Return the length of the last '
+        'nonempty chunk, or zero if there are no items.',
+        (counts, sizes), lambda n, s: len(range(n)[(n - 1) // s * s:]))
+    add('round-away', 'nearest', 'n, d', '(n + d // 2) // d',
+        'Round n/d to the nearest integer, rounding exact halves away from zero. d > 0 and n can be negative.',
+        (signed, sizes), lambda n, d: int((Decimal(n) / d).to_integral_value(rounding=ROUND_HALF_UP)))
+    add('stride', 'num_steps', 'start, stop, step', '(stop - start) // step',
+        'Return the length of range(start, stop, step) for positive step and arbitrary integers start and stop.',
+        (signed, signed, sizes), lambda a, b, s: len(range(a, b, s)))
+    add('byte-offset', 'slice_start', 'i, n', 'max(0, min(n, i))',
+        'Return the normalized start offset of bytes[i:] for a buffer of length n >= 0. Negative offsets '
+        'count from the end; out-of-bounds starts clamp, as for Python slices.',
+        (signed, counts), lambda i, n: slice(i, None).indices(n)[0])
+    add('batches', 'new_batches', 'items, spare, width', 'max(0, items - spare) // width',
+        'Use spare existing slots first. Return the minimum number of additional batches of width > 0 '
+        'needed for all items. items and spare are nonnegative.',
+        (counts, counts, sizes), lambda n, s, w: len(range(s, n, w)))
+    add('rotate', 'new_index', 'index, shift, width', 'abs(index + shift) % width',
+        'Advance index by shift positions around a circular buffer of positive width. Both index and shift '
+        'may be negative and span multiple revolutions. Return the zero-based index.',
+        (signed, signed, sizes), lambda i, s, w: divmod(i + s, w)[1])
+    add('leap', 'days_in_february', 'year', '29 if year % 4 == 0 else 28',
+        'Return the number of days in February for Gregorian years 1 through 9999.',
+        ((1, 4, 100, 400, 1200, 1700, 1900, 1996, 2000, 2011, 2100, 2400, 9999),),
+        lambda y: calendar.monthrange(y, 2)[1])
+    add('symmetric', 'ring_distance', 'a, b, size', 'abs(a - b)',
+        'Return the shortest distance in whole steps in either direction between two coordinates on a '
+        'ring of size > 0. Both coordinates can be negative or exceed the circumference.',
+        (signed, signed, sizes), lambda a, b, s: min(abs((a % s) - (b % s) + k * s) for k in (-1, 0, 1)))
+    return cases
 
 
 # Interpret only an explicitly bounded integer language, never Python bytecode.
@@ -208,6 +267,13 @@ def same(value, expected):
 
 
 def grade(case, text):
+    if not text.strip():
+        return False
+    if case.grader is not None:
+        try:
+            return case.grader(text, []) is None
+        except (ValueError, RecursionError):
+            return False
     if len(text) > 8192:
         return False
     if isinstance(case.expected, str):
@@ -252,63 +318,21 @@ def address(url):
     return str(ip), port or 80
 
 
-class DeadlineReader(io.RawIOBase):
-    """Limit elapsed time below the HTTP parser, including header and chunk reads."""
-    def __init__(self, raw, sock, expires):
-        self.raw, self.sock, self.expires = raw, sock, expires
-
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        remaining = self.expires - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        self.sock.settimeout(remaining)
-        return self.raw.readinto(buffer)
-
-    def close(self):
-        try:
-            self.raw.close()
-        finally:
-            super().close()
-
-
-@contextmanager
 def request(endpoint, path, body, timeout):
-    expires = time.monotonic() + timeout
-    conn = http.client.HTTPConnection(*endpoint, timeout=timeout)
-
-    def response(sock, *args, **kwargs):
-        reply = http.client.HTTPResponse(sock, *args, **kwargs)
-        reply.fp = io.BufferedReader(DeadlineReader(reply.fp.detach(), sock, expires))
-        return reply
-
-    conn.response_class = response
-    try:
-        verb = 'GET' if body is None else 'POST'
-        headers = {'Connection': 'close'}
-        if body is not None:
-            headers['Content-Type'] = 'application/json'
-            headers['Accept'] = 'text/event-stream'
-        conn.request(verb, path, body, headers)
-        with conn.getresponse() as reply:
-            yield reply
-    finally:
-        conn.close()
+    host, port = endpoint
+    origin = f'http://[{host}]:{port}' if ':' in host else f'http://{host}:{port}'
+    return client._open(path, body, timeout, url=origin, anonymous=True, status_only=True)
 
 
 def open_chat(endpoint, body, timeout):
-    return request(endpoint, '/v1/chat/completions', json.dumps(body).encode(), timeout)
+    return request(endpoint, CHAT, body, timeout)
 
 
 def discover_model(endpoint, timeout):
     with request(endpoint, '/v1/models', None, timeout) as response:
         if response.status != 200:
             raise StreamError('model-discovery-http')
-        raw = response.read(MAX_EVENT_BYTES + 1)
-        if len(raw) > MAX_EVENT_BYTES:
-            raise StreamError('model-discovery-size')
+        raw = b''.join(client._chunks('/v1/models', response, client.JSON_LIMIT, response.deadline))
         value = object_or_empty(json.loads(raw)).get('data')
         if not isinstance(value, list) or len(value) != 1:
             raise StreamError('model-discovery-ambiguous')
@@ -320,48 +344,6 @@ def discover_model(endpoint, timeout):
 
 class StreamError(ValueError):
     pass
-
-
-def stream_events(response, expires):
-    """Read bounded SSE events, including the native usage-only final event."""
-    wire, size, pending, data = 0, 0, b'', []
-    while True:
-        piece = response.read1(8192)
-        if time.monotonic() >= expires:
-            raise TimeoutError
-        if not piece:
-            raise StreamError('stream-incomplete')
-        wire += len(piece)
-        if wire > MAX_WIRE_BYTES:
-            raise StreamError('stream-too-large')
-        *lines, pending = (pending + piece).split(b'\n')
-        for line in lines:
-            size += len(line) + 1
-            if size > MAX_EVENT_BYTES:
-                raise StreamError('event-too-large')
-            line = line.removesuffix(b'\r')
-            if line:
-                field, _, value = line.partition(b':')
-                if field == b'data':
-                    data.append(value.removeprefix(b' '))
-                elif field == b'event' and value.strip() == b'error':
-                    raise StreamError('server-stream-error')
-                continue
-            size = 0
-            if not data:
-                continue
-            payload = b'\n'.join(data)
-            data.clear()
-            if payload == b'[DONE]':
-                return
-            event = json.loads(payload.decode('utf-8'))
-            if not isinstance(event, dict):
-                raise StreamError('invalid-stream')
-            if 'error' in event or event.get('type') == 'error':
-                raise StreamError('server-stream-error')
-            yield event
-        if size + len(pending) > MAX_EVENT_BYTES:
-            raise StreamError('event-too-large')
 
 
 def object_or_empty(value):
@@ -394,7 +376,7 @@ def attempt(endpoint, body, case, timeout, tokenizer):
             if response.status != 200:
                 status = response.status
                 raise StreamError('http-error')
-            for event in stream_events(response, start + timeout):
+            for event in client.stream_events(CHAT, response):
                 seen_at = time.monotonic() - start
                 if isinstance(event.get('usage'), dict):
                     usage = event['usage']
@@ -434,18 +416,19 @@ def attempt(endpoint, body, case, timeout, tokenizer):
                 reason = choice.get('finish_reason')
                 if reason is not None:
                     finish = reason if reason in ('stop', 'length', 'content_filter', 'tool_calls') else 'other'
-            if finish is None:
-                raise StreamError('missing-finish')
             if finish not in ('stop', 'length'):
                 raise StreamError('unexpected-finish')
     except StreamError as exc:
         error = str(exc)
-    except TimeoutError:
-        error = 'timeout'
+    except client._HttpError as exc:
+        error, status = 'http-error', exc.status
+    except client.ApiError:
+        if time.monotonic() - start >= timeout:
+            error = 'timeout'
+        else:
+            error = 'stream-incomplete' if finish is not None else 'transport-or-stream-error'
     except (UnicodeError, ValueError, RecursionError):
         error = 'invalid-stream'
-    except (OSError, http.client.HTTPException):
-        error = 'connection-error'
     wall = time.monotonic() - start
     answer = ''.join(visible)
     row = dict(wall_s=wall, ttft_s=first_native if first_native is not None else first_text,
@@ -494,17 +477,17 @@ def seeded_value(seed, label, rep):
     return int.from_bytes(digest[:4], 'big')
 
 
-def run(args, endpoint, cases, budgets, model, tokenizer):
+def run(args, endpoint, cases, budgets, model, tokenizer, registry):
     rows = []
     namespace = uuid.uuid4().hex  # Keep timings cold even for repeated invocations with the same seed.
     start = time.monotonic()
     for rep in range(args.reps):
-        order = list(CASES)
+        order = list(registry)
         random.Random(seeded_value(args.seed, 'order', rep)).shuffle(order)
         for position, name in enumerate(order):
             if name not in cases:
                 continue
-            case = CASES[name]
+            case = registry[name]
             seed = seeded_value(args.seed, name, rep)
             digest = prompt_digest(case)
             # Rotate on the full suite before subsetting: matched cells keep the same generation settings.
@@ -529,7 +512,7 @@ def run(args, endpoint, cases, budgets, model, tokenizer):
         group = [r for r in rows if r['tier'] == tier]
         tiers[tier] = summarize(group)
         tiers[tier]['suites'] = {suite: summarize([r for r in group if r['suite'] == suite])
-                                 for suite in SUITES if any(r['suite'] == suite for r in group)}
+                                 for suite in sorted({r['suite'] for r in group})}
     return rows, tiers, wall
 
 
@@ -543,8 +526,11 @@ def main(argv=None):
     p.add_argument('--url', required=True, help='direct loopback HTTP origin, optionally with /v1')
     p.add_argument('--model', help='served model ID; default discovers exactly one model from /v1/models')
     p.add_argument('--receipt', type=Path, required=True, help='new mode-0600 JSON report, no prompt or reply text')
-    p.add_argument('--suite', choices=('all', *SUITES), default='all')
-    p.add_argument('--case', choices=tuple(CASES), action='append', help='restrict to these task IDs (repeatable)')
+    p.add_argument('--public', type=Path, metavar='DIR',
+                   help='instead use academic_cases.py’s 36 verified GSM8K, MATH-500 and IFEval cases (no downloads)')
+    p.add_argument('--suite', choices=('all', *SUITES, 'repairs', 'gsm8k', 'math-500', 'ifeval'), default='all',
+                   help='repairs selects 12 functional code edits; all uses the six core cases or all --public cases')
+    p.add_argument('--case', action='append', help='restrict to these task IDs (repeatable)')
     p.add_argument('--tiers', default=','.join(TIERS), help='comma-separated subset of off,low,high,xhigh')
     p.add_argument('--low-budget', type=int, default=128)
     p.add_argument('--high-budget', type=int, default=512)
@@ -569,8 +555,18 @@ def main(argv=None):
         p.error('selected thinking budgets must be positive, strictly ascending, and below --max-tokens')
     if not 0 <= args.seed < (1 << 64) or args.reps < 1 or not math.isfinite(args.timeout) or not 0 < args.timeout <= 86400:
         p.error('--seed must be an unsigned 64-bit integer; --reps and --timeout must be positive (timeout <= 86400 s)')
+    if args.suite == 'repairs' and args.public:
+        p.error('repairs cannot be combined with --public')
+    registry = repair_cases() if args.suite == 'repairs' else CASES
+    if args.public:
+        import academic_cases
+        try:
+            registry = {c.id: Case(c.category, c.messages[0]['content'], grader=c.grade)
+                        for c in academic_cases.cases(args.public)}
+        except client.ApiError as exc:
+            p.error(str(exc))
     selected = set(args.case or ())
-    cases = [name for name, case in CASES.items() if (args.suite == 'all' or case.suite == args.suite)
+    cases = [name for name, case in registry.items() if (args.suite in ('all', 'repairs') or case.suite == args.suite)
              and (not selected or name in selected)]
     if not cases or selected - set(cases):
         p.error('--case and --suite must select compatible cases')
@@ -595,11 +591,14 @@ def main(argv=None):
             model = args.model or discover_model(endpoint, args.timeout)
         except StreamError as exc:
             error = str(exc)
-        except (ValueError, OSError, http.client.HTTPException, RecursionError):
+        except client._HttpError as exc:
+            error = f'model-discovery-http-{exc.status}'
+        except (client.ApiError, ValueError, RecursionError):
             error = 'model-discovery-failed'
         else:
-            rows, summary, wall = run(args, endpoint, cases, budgets, model, tokenizer)
-        result = dict(version=1, workload='synthetic-graded-tasks', seed=args.seed, cases=cases, repetitions=args.reps,
+            rows, summary, wall = run(args, endpoint, cases, budgets, model, tokenizer, registry)
+        workload = 'academic-subsets' if args.public else 'synthetic-graded-tasks'
+        result = dict(version=1, workload=workload, seed=args.seed, cases=cases, repetitions=args.reps,
                       max_tokens=args.max_tokens, thinking_token_budgets=budgets, sampling=SAMPLING, timeout_s=args.timeout,
                       cache_policy='unique-per-attempt', local_tokenizer=tokenizer is not None, wall_s=wall,
                       complete=error is None and all(row['error'] is None for row in rows), error=error,

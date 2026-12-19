@@ -267,7 +267,11 @@ def _auto_end(lines, start, indented_body):
             body = line.lstrip(' \t')
             if not body:
                 continue
-            if len(line)-len(body) <= depth:
+            indent = len(line) - len(body)
+            if indent == depth and body.rstrip() == 'end':
+                return i if i - start < MAX_FOCUS_LINES and size <= MAX_FOCUS_CHARS else None
+            # Allman-style declarations put the opening brace *after* the header.
+            if indent < depth or (indent == depth and not (end == start and body.startswith('{'))):
                 break
         if i-start >= MAX_FOCUS_LINES or size > MAX_FOCUS_CHARS:
             return None

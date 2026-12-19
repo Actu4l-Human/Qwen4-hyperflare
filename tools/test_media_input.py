@@ -3,6 +3,7 @@ import base64
 import contextlib
 import copy
 import ctypes.util
+from decimal import Decimal
 import importlib.util
 import io
 import os
@@ -93,6 +94,7 @@ class InputChecks(unittest.TestCase):
 
     def test_gateway_rejects_invalid_regions_before_decoding(self):
         invalid = (None, True, 'center', '0,0,NaN,1', [0, 0, float('inf'), 1], [0, 0, True, 1],
+                   [0, 0, Decimal('NaN'), 1], [0, 0, Decimal('1.000000000000000000001'), 1],
                    [0, 0, '0.5', 1], [0, 0, 1], [-0.1, 0, 1, 1], [0, 0, 1, 1.1],
                    [0.5, 0, 0.5, 1], [0, 0.6, 1, 0.5], [0, 0, 1, 0.000001])
         cache = media.MediaCache(1 << 20)
@@ -224,7 +226,8 @@ class RealMedia(unittest.TestCase):
         with patch.object(media, 'run_worker', wraps=media.run_worker) as convert:
             with self.image(prepare('Bearer first', region='top-quarter')) as top:
                 self.assertEqual(top.size, (8, 2))
-            right = prepare('Bearer first', region=[0.5, 0, 1, 1])
+            # The HTTP gateway parses JSON fractional numbers as Decimal.
+            right = prepare('Bearer first', region=[Decimal('0.5'), 0, 1, 1])
             with self.image(right) as crop:
                 self.assertEqual(crop.size, (4, 8))
                 self.assertEqual(crop.getcolors(), [(32, (0, 0, 255))])

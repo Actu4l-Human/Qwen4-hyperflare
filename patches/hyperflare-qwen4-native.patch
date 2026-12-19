@@ -1,0 +1,268 @@
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+@@ -30,7 +30,7 @@
+ 
+ _FP8_SCALE_DTYPES = frozenset({None, "torch.float8_e4m3fn", "float8_e4m3fn", "fp8_e4m3"})
+ _FP4_STRATEGIES = frozenset({None, "tensor_group", "group"})
+-_PLE_DTYPE_TO_ALGO = {"fp8": "FP8", "float8_e4m3fn": "FP8", "nvfp4": "NVFP4"}
++_PLE_DTYPE_TO_ALGO = {"fp8": "FP8", "float8_e4m3fn": "FP8", "nvfp4": "NVFP4", "bf16": "BF16"}
+ 
+ 
+ def is_compressed_tensors_quantization(config: Mapping) -> bool:
+@@ -470,6 +470,9 @@
+     allowed_ple_dtypes = (
+         (None, "fp8", "float8_e4m3fn", "nvfp4") if compressed else (None, "fp8", "nvfp4")
+     )
++    qwen4 = geometry is qwen38.QWEN4_35B_GEOMETRY and not compressed
++    if qwen4:
++        allowed_ple_dtypes += ("bf16",)
+     for section, expected in (
+         ("text_config", geometry.text_geometry), ("vision_config", geometry.vision_geometry)
+     ):
+@@ -499,19 +502,29 @@
+         actual = qwen38_quantized_layers(config, geometry)
+         expected = qwen38.expected_quantization(geometry)
+         ple_key = f"{qwen38.PLE_PREFIX}.ngram_embedding"
++        # Only accept the complete Qwen4 fused BF16 layout, never a mix of
++        # calibrated and uncalibrated experts or a missing calibration entry.
++        bf16_experts = qwen4 and all(
++            actual.get(f"{qwen38.TEXT_PREFIX}.layers.{i}.mlp.experts") == {"quant_algo": "BF16"}
++            for i in range(geometry.num_hidden_layers)
++        )
+         for name, recipe in expected.items():
+             if allow_flexible_quant and name not in actual:
+                 if (name.endswith(".experts") and not name.startswith("mtp.")) or name == ple_key:
+                     raise CheckpointError(f"missing required quantization declaration for {name}")
+                 continue
+             if name.endswith(".experts"):
++                if bf16_experts and not name.startswith("mtp."):
++                    continue
+                 fmt, mode = expert_format(actual, name)
+                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
+                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
+             elif name == ple_key:
+                 ple_entry = actual.get(name)
+                 valid_fp8_ple = allow_flexible_quant and ple_entry == {"quant_algo": "FP8"}
+-                if ple_entry != recipe and not valid_fp8_ple:
++                valid_bf16_ple = (qwen4 and ple_entry == {"quant_algo": "BF16"}
++                                  and config["text_config"].get("ple_embedding_dtype") == "bf16")
++                if ple_entry != recipe and not (valid_fp8_ple or valid_bf16_ple):
+                     raise CheckpointError(
+                         f"quantized_layers.{name}: expected {recipe!r}, got {ple_entry!r}"
+                     )
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+@@ -233,11 +233,13 @@
+     yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
+     compressed = _is_compressed_tensors_map(quantization)
+     allow_bf16 = not geometry.strict_frontend_hashes or compressed
+-    fused_bf16_mtp = (
+-        mtp and allow_bf16 and quantization is not None and f"{prefix}.experts" not in quantization
++    fused_bf16 = allow_bf16 and quantization is not None and (
++        (mtp and f"{prefix}.experts" not in quantization)
++        or (not mtp and geometry is QWEN4_35B_GEOMETRY
++            and quantization.get(f"{prefix}.experts") == {"quant_algo": "BF16"})
+     )
+     expert_quant = "W4A16_NVFP4" if mtp else "CSF"
+-    if quantization is not None and not fused_bf16_mtp:
++    if quantization is not None and not fused_bf16:
+         from ignition.preparation.quantization import expert_format
+ 
+         entry = quantization[f"{prefix}.experts"]
+@@ -261,7 +263,7 @@
+     ):
+         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
+                            quantization=quantization, allow_unquantized=allow_bf16)
+-    if fused_bf16_mtp:
++    if fused_bf16:
+         yield f"{prefix}.experts.gate_up_proj", "BF16", (geometry.num_experts, 2 * intermediate, hidden)
+         yield f"{prefix}.experts.down_proj", "BF16", (geometry.num_experts, hidden, intermediate)
+     else:
+@@ -319,11 +321,12 @@
+         yield f"{ple}.{norm}.weight", ple_norm, (residual,)
+     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
+         yield f"{PLE_PREFIX}.{name}", "I64", shape
+-    ple_fp8 = (
+-        quantization is not None
+-        and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
+-    )
+-    if ple_fp8:
++    ple_format = (quantization or {}).get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo")
++    if ple_format == "BF16" and geometry is QWEN4_35B_GEOMETRY:
++        for i in range(geometry.ple_table_planes):
++            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
++            yield f"{prefix}.weight", "BF16", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
++    elif ple_format == "FP8":
+         # Qwen4 ModelOpt checkpoints can store the FP8 table's scalar in FP32.
+         scale_dtype = ("BF16", "F32") if geometry is QWEN4_35B_GEOMETRY else "BF16"
+         yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", scale_dtype, (1,)
+diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recipes/qwen38/ple.py
+--- a/hyperflare_recipes/recipes/qwen38/ple.py
++++ b/hyperflare_recipes/recipes/qwen38/ple.py
+@@ -587,6 +587,11 @@
+     return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
+ 
+ 
++def _ple_is_bf16(manifest: CheckpointManifest) -> bool:
++    return (manifest.geometry is QWEN4_35B_GEOMETRY
++            and manifest.tensors[f"{PLE_PREFIX}.ngram_embedding.shard_0.weight"].dtype == "BF16")
++
++
+ def _fp8_lookup_scale(scale: torch.Tensor, geometry) -> torch.Tensor:
+     """Bind the stored scalar losslessly to b12x's BF16 FP8 lookup operand."""
+     f32 = geometry is QWEN4_35B_GEOMETRY and scale.dtype == torch.float32 and scale.shape == (1,)
+@@ -638,8 +643,9 @@
+             "make_ngram_vocab_size_divisible_by": g.ple_table_alignment,
+             **config,
+         }
++    bf16 = _ple_is_bf16(manifest)
+     caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
+-                 quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
++                 quant_mode="bf16" if bf16 else "fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
+     geometry = ple_embedding.compute_geometry(
+         caps,
+         prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
+@@ -647,12 +653,12 @@
+         multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
+     )
+     layout = ple_embedding.storage_layout(caps, geometry=geometry)
+-    if fp8:
++    if fp8 or bf16:
+         if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
+-            raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
++            raise ValueError(f"unexpected PLE scale plane {layout.weight_scale_shape}")
+         if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
+             raise ValueError(
+-                f"FP8 PLE checkpoint requires {g.ple_table_planes} planes totaling {g.ple_table_rows} rows"
++                f"PLE checkpoint requires {g.ple_table_planes} planes totaling {g.ple_table_rows} rows"
+             )
+     elif (
+         layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
+@@ -669,7 +675,7 @@
+     config: dict
+     layout: ple_embedding.TableLayout
+     geometry: ple_embedding.GeometryTensors
+-    scale: torch.Tensor
++    scale: torch.Tensor | None
+     weights: torch.Tensor
+     scales: torch.Tensor | None
+     hashes: torch.Tensor
+@@ -693,9 +699,15 @@
+         g = manifest.geometry
+         fp8 = _ple_is_fp8(manifest)
+         raw_config = json.loads((manifest.snapshot / "config.json").read_text())
+-        allow_bf16_norms = fp8 or is_compressed_tensors_quantization(raw_config)
++        bf16 = _ple_is_bf16(manifest)
++        allow_bf16_norms = fp8 or bf16 or is_compressed_tensors_quantization(raw_config)
+         config, layout = table_layout(manifest, device, raw_config=raw_config)
+-        if fp8:
++        if bf16:
++            scale = lookup_scale = None
++            plane_specs = (("weight", g.ple_embedding_width, "BF16"),)
++            weight_cols = 2 * g.ple_embedding_width  # compact staging is byte-addressed
++            table_bytes = 2 * g.ple_fp8_bytes
++        elif fp8:
+             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
+             lookup_scale = _fp8_lookup_scale(scale, g)
+             plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
+@@ -740,14 +752,14 @@
+                     prefetch_mailbox.host_view.zero_()
+                 ready = torch.cuda.Event(external=True)
+                 ready.record(torch.cuda.current_stream(device))
+-                scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
++                scales_buf = None if fp8 or bf16 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
+                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
+                     allocate=persistent_empty),
+-                    persistent_empty(lookup_scale.shape, lookup_scale.dtype, device).copy_(lookup_scale),
++                    None if bf16 else persistent_empty(lookup_scale.shape, lookup_scale.dtype, device).copy_(lookup_scale),
+                     torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
+                     scales_buf,
+                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
+-                    float(scale.item()), prefetch_mailbox=prefetch_mailbox,
++                    0.0 if bf16 else float(scale.item()), prefetch_mailbox=prefetch_mailbox,
+                     allow_bf16_norms=allow_bf16_norms)
+             except BaseException:
+                 if prefetch_mailbox is not None:
+@@ -778,7 +790,8 @@
+             hashes[target] = list(getattr(self.layout.geometry, name))
+         weight_shape = getattr(self.layout, "weight_shape", None)
+         caps = self.layout.caps
+-        fp8 = self.scales is None and len(self.sources) == 1
++        single_plane = self.scales is None and len(self.sources) == 1
++        encoding = "BF16" if self.scale is None else "FP8_E4M3_GLOBAL" if single_plane else "NVFP4_E4M3_GLOBAL"
+         if weight_shape is not None:
+             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
+             embedding_width = caps.embedding_dim // caps.head_count
+@@ -786,13 +799,13 @@
+             table_rows = TABLE_ROWS
+             embedding_width = 160
+         table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
+-            scale_block=0 if fp8 else 16,
+-            encoding="FP8_E4M3_GLOBAL" if fp8 else "NVFP4_E4M3_GLOBAL",
+-            weight_buffer="ple_weights", scale_buffer="" if fp8 else "ple_scales",
++            scale_block=0 if single_plane else 16,
++            encoding=encoding,
++            weight_buffer="ple_weights", scale_buffer="" if single_plane else "ple_scales",
+             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
+             **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
+             global_scale=self.global_scale, hash=hashes)
+-        plane_names = ("weights",) if fp8 else ("weights", "scales")
++        plane_names = ("weights",) if single_plane else ("weights", "scales")
+         for name, sources in zip(plane_names, self.sources, strict=True):
+             table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
+                            for source in sources]
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -493,7 +493,8 @@
+             raise UsageError(str(error)) from error
+     else:
+         qlayers = qcfg.get("quantized_layers") or {}
+-    ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
++    ple_format = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo")
++    ple_fp8 = ple_format == "FP8"
+     layer_experts = tuple(
+         qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
+         for layer in range(geometry.num_hidden_layers)
+@@ -516,9 +517,16 @@
+     lm_head_entry = qlayers.get("lm_head")
+     mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
+     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
+-        if ple_fp8 or not is_csf or mxfp8_lm_head:
+-            ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
+-            values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
++        if ple_format in ("FP8", "BF16") or not is_csf or mxfp8_lm_head:
++            ple_bytes = {"FP8": geometry.ple_fp8_bytes, "BF16": 2 * geometry.ple_fp8_bytes}.get(
++                ple_format, geometry.ple_table_bytes)
++            resident = replacement.stored_bytes - ple_bytes
++            if geometry is QWEN4_35B_GEOMETRY and all(entry == {"quant_algo": "BF16"} for entry in layer_experts):
++                # The fused BF16 sources are streamed one expert at a time.
++                experts = geometry.num_hidden_layers * geometry.num_experts
++                elements = experts * 3 * geometry.hidden_size * geometry.moe_intermediate_size
++                resident -= elements * 2 - (elements * 9 // 16 + experts * 8)
++            values["device_bytes"] = max(1, resident)
+         if mxfp8_lm_head:
+             # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
+             values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
+diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
+--- a/hyperflare_recipes/recipes/qwen38/weights.py
++++ b/hyperflare_recipes/recipes/qwen38/weights.py
+@@ -462,6 +462,16 @@
+         g = self.geometry
+         ids = _expert_ids(layer, expert_ids, geometry=g)
+         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
++        if self.quantization[prefix] == {"quant_algo": "BF16"}:
++            if self.force_moe_decode_a16:
++                raise ValueError("BF16 expert sources do not contain calibrated A4 prefill scales")
++            return self.load_bf16_experts_as_nvfp4(
++                prefix, num_experts=g.num_experts, hidden_size=g.hidden_size,
++                intermediate_size=g.moe_intermediate_size,
++                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
++                scale_compression=self.expert_scale_compression, scale_scratch=scale_scratch,
++                expert_ids=ids,
++            )
+         fmt, mode = expert_format(self.quantization, prefix)
+         activation_options = {}
+         if self.force_moe_decode_a16:
