@@ -37,8 +37,29 @@ STAGED_PREFIXES = {"2k": (128, 1550, 2350), "8k": (535, 7200, 9000), "27k": (180
 ANSWER = "The requested code is {}. Reference check complete."
 CODE = re.compile(r"(?<![0-9])[0-9]{9}(?![0-9])")
 FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
-WORK_COUNTERS = ("prefill_tokens", "generated_tokens", "reused_tokens", "host_reused_tokens",
-                 "prefill_launches", "mixed_launches", "accepted_drafts", "draft_rounds")
+PROMETHEUS_COUNTERS = {
+    "prefill_tokens_total": "prefill_tokens", "generated_tokens_total": "generated_tokens",
+    "cache_reused_tokens_total": "reused_tokens", "host_cache_reused_tokens_total": "host_reused_tokens",
+    "accepted_draft_tokens_total": "accepted_drafts", "draft_request_rounds_total": "draft_rounds",
+    **{f'graph_launches_total{{kind="{kind}"}}': f"{kind}_launches"
+       for kind in ("prefill", "mixed", "snapshot", "restore")},
+    **{f"{name}_total": name for name in (
+        "cache_lookups", "cache_hits", "cache_misses", "cache_lookup_tokens", "snapshot_publications",
+        "message_checkpoints", "prompt_checkpoints", "snapshot_evictions", "checkpoint_extra_work_nanoseconds",
+        "host_cache_lookups", "host_cache_hits", "host_cache_stored", "host_cache_fetched",
+        "host_cache_fetch_failed", "device_kv_pages_demoted", "device_kv_pages_promoted",
+    )},
+    **{f'checkpoint_captures_total{{role="{role}"}}': f"checkpoint_captures_{role}"
+       for role in ("anchor", "message", "endpoint")},
+    **{f'checkpoint_skips_total{{reason="{reason}"}}': f"checkpoint_skips_{reason}"
+       for reason in ("unknown_cost", "work_budget", "storage")},
+    **{f'sampling_parameter_clamped_total{{parameter="{parameter}"}}': f"sampling_clamped_{parameter}"
+       for parameter in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                         "presence_penalty", "frequency_penalty")},
+}
+METRIC_KEYS = {f"flare_{series}".encode(): key for series, key in PROMETHEUS_COUNTERS.items()}
+WORK_COUNTERS = tuple(PROMETHEUS_COUNTERS.values())
+CACHE_COVERAGE = ("cold", "template_only", "partial_system", "full_system", "nonshared", "unavailable")
 LIMITATIONS = {
     "timing": (
         "End-to-end client timings include one fresh connection per request, upload, queueing and download. "
@@ -49,12 +70,17 @@ LIMITATIONS = {
         "Fresh salts isolate bursts if the server honors cache_salt; this is not independently probed. Prompt "
         "nonces change across repetitions, but paired cases intentionally use the same prompt text. Usage reports "
         "cache reuse, not physical work, in-flight sharing, or when a prefix became available. Missing cache "
-        "usage is null, not zero."
+        "usage is null, not zero. Full coverage requires the cached prefix to reach the last independently "
+        "tokenized system-content token in the rendered prompt (not the entire chat template). "
+        "For unordered shared waves without a gate, exclude the least-reused request as an accounting prime; "
+        "this does not identify the native scheduler leader. Gateway-staged waves count only observed gate "
+        "followers. A missing boundary or cache count makes that follower's coverage unknown."
     ),
     "probes": (
         "Untimed /tokenize measures template-expanded prompt size and raw shared-system size without chat "
         "inference. /metrics checks the scheduler before and after each burst; it excludes ingress and does not "
-        "prove server overlap. Metric deltas are process-wide and require a dedicated server. Match configured "
+        "prove server overlap. Metric deltas are process-wide and require a dedicated server; null means "
+        "a counter was absent, invalid, or went backwards between scrapes. Match configured "
         "lanes, binary, profile and cache budget externally; /v1/models only advertises a maximum concurrency."
     ),
     "grading": "This synthetic exact-answer check detects other lanes' intact markers in visible replies, not arbitrary contamination.",
@@ -175,12 +201,33 @@ def cases_for(mode, rng, entries, *, prefix_size="27k", unrelated=False):
             Case("unrelated_staggered", independent, stagger_s=STAGGER_S)]
 
 
-def tokenize(**body):
+def _tokenization(body):
     reply = server_call(client.post_json, "/tokenize", body, 30)
     count = reply.get("count") if isinstance(reply, dict) else None
     if type(count) is not int or count <= 0:
         raise client.ApiError("/tokenize did not report a positive token count")
-    return count
+    return reply
+
+
+def tokenize(**body):
+    return _tokenization(body)["count"]
+
+
+def _token_ids(reply):
+    ids = reply.get("tokens")
+    if not isinstance(ids, list) or len(ids) != reply["count"] or any(type(t) is not int or t < 0 for t in ids):
+        return None
+    return ids
+
+
+def _system_position(prompt, system):
+    # In these Qwen fixtures the leading system's raw IDs are unchanged by the template.
+    # Cache use counts from the start of the rendered prompt, not from the first system token.
+    if prompt is not None and system is not None:
+        for i in range(len(prompt) - len(system) + 1):
+            if prompt[i] == system[0] and all(prompt[i + j] == token for j, token in enumerate(system)):
+                return i, i + len(system)
+    return None, None
 
 
 def size_jobs(mode, cases, model, *, prefix_size="27k"):
@@ -190,17 +237,26 @@ def size_jobs(mode, cases, model, *, prefix_size="27k"):
             if id(job.messages) in prompts:
                 continue
             system_stats = {}
+            body = dict(model=model, messages=job.messages, max_tokens=MAX_TOKENS,
+                        chat_template_kwargs={"enable_thinking": False})
             if mode in ("shared", "staged", "gateway"):
                 system = job.messages[0]["content"]
                 if system not in systems:
-                    tokens = tokenize(model=model, prompt=system, add_special_tokens=False)
+                    raw = _tokenization(dict(model=model, prompt=system, add_special_tokens=False))
+                    tokens = raw["count"]
                     _, lo, hi = STAGED_PREFIXES[prefix_size]
                     if not lo <= tokens <= hi:
                         raise client.ApiError(f"shared system message falls outside {lo}–{hi} tokens ({tokens})")
-                    systems[system] = {"tokenize_system_tokens": tokens, "system_sha256": digest(system)}
+                    rendered = _tokenization(body)
+                    start, end = _system_position(_token_ids(rendered), _token_ids(raw))
+                    systems[system] = {"tokenize_system_tokens": tokens, "system_sha256": digest(system),
+                                       "template_prefix_tokens": start, "system_prefix_end_tokens": end}
+                    count = rendered["count"]
+                else:
+                    count = tokenize(**body)
                 system_stats = systems[system]
-            count = tokenize(model=model, messages=job.messages, max_tokens=MAX_TOKENS,
-                             chat_template_kwargs={"enable_thinking": False})
+            else:
+                count = tokenize(**body)
             if mode == "short" and count > 128:
                 raise client.ApiError(f"short chat prompt exceeds 128 tokens including its template ({count})")
             if mode == "choices" and not 7500 <= count <= 9000:
@@ -220,8 +276,10 @@ def require_idle(previous_burst=False):
             raise client.ApiError("/metrics does not report native scheduler active/pending counts")
         if not active and not pending:
             text = server_call(client.response_bytes, "/metrics?format=prometheus", timeout=5)
-            for kind, count in re.findall(rb'^flare_graph_launches_total\{kind="(prefill|mixed)"\} (\d+)$', text, re.M):
-                snapshot[kind.decode() + "_launches"] = int(count)
+            for line in text.splitlines():
+                series, _, value = line.partition(b" ")
+                if (key := METRIC_KEYS.get(series)) is not None and len(value) <= 20 and value.isdigit():
+                    snapshot[key] = int(value)
             return snapshot
         if not previous_burst or pending or time.perf_counter() >= until:
             raise client.ApiError(f"need a dedicated idle server; scheduler reports {active} active, {pending} pending")
@@ -288,6 +346,47 @@ def stream_answer(body, *, on_first=None, url=None):
     if usage is None:
         raise client.ApiError("completion stream is missing terminal usage")
     return Answer(0, "".join(output), finish, auxiliary), usage, first
+
+
+def _cache_coverage(rows, *, separate_salts, ordered=True, gateway_followers=None):
+    if "system_sha256" not in rows[0]:
+        return None
+    if gateway_followers is not None:
+        prime, selection = None, "gateway_gate"
+        # Membership proves that the request shared an exact key with a leader.
+        followers_rows = [row for row in rows if row["sampling_seed"] in gateway_followers]
+    else:
+        if ordered or separate_salts or len({row["system_sha256"] for row in rows}) != 1:
+            prime, selection = 0, "designated"
+        else:
+            # Removing one lowest reported count retains all hits when there is a cold prime.
+            cached_counts = [row["usage"]["cached_tokens"] for row in rows]
+            prime = min(range(len(rows)), key=lambda i: (cached_counts[i] is None, cached_counts[i]))
+            selection = "least_reported_reuse"
+        followers_rows = (row for i, row in enumerate(rows) if i != prime)
+    counts = dict.fromkeys(CACHE_COVERAGE, 0)
+    for row in followers_rows:
+        cached = row["usage"]["cached_tokens"]
+        end = row["system_prefix_end_tokens"]
+        if cached is None:
+            status = "unavailable"
+        elif cached == 0:
+            status = "cold"
+        elif end is not None and cached <= row["template_prefix_tokens"]:
+            status = "template_only"
+        elif prime is not None and (separate_salts or row["system_sha256"] != rows[prime]["system_sha256"]):
+            status = "nonshared"
+        elif end is None:
+            status = "unavailable"
+        elif cached < end:
+            status = "partial_system"
+        else:
+            status = "full_system"
+        counts[status] += 1
+    followers = sum(counts.values())
+    return {"prime_lane": prime, "follower_selection": selection, "followers": followers, "counts": counts,
+            "full_system_fraction": (counts["full_system"] / followers if followers and not counts["unavailable"]
+                                     else None)}
 
 
 def measure(pool, case, sizes, rep, salt, model, *, separate_salts=False, temperature=0.0, gateway_url=None):
@@ -365,7 +464,9 @@ def measure(pool, case, sizes, rep, salt, model, *, separate_salts=False, temper
     return {"label": case.label, "rep": rep, "cache_salt_sha256": digest(salt), "stream": case.stream,
             "choices_per_request": case.choices, "stagger_s": case.stagger_s, "wall_s": wall,
             "first_content_s": None if first is None else first - started, "usage": tokens,
-            "completion_tokens_per_s": tokens["completion_tokens"] / wall, "requests": rows}
+            "completion_tokens_per_s": tokens["completion_tokens"] / wall, "requests": rows,
+            "cache_coverage": _cache_coverage(rows, separate_salts=separate_salts,
+                                              ordered=case.staged or case.stagger_s > 0)}
 
 
 def distribution(values):
@@ -382,6 +483,7 @@ def summarize(bursts):
         selected = [burst for burst in bursts if burst["label"] == label]
         rows = [row for burst in selected for row in burst["requests"]]
         choices = [choice for row in rows for choice in row["choices"]]
+        coverage = [b["cache_coverage"] for b in selected if b.get("cache_coverage") is not None]
         summaries[label] = {
             "bursts": len(selected), "requests": len(rows), "choices": len(choices),
             "correct": sum(choice["correct"] for choice in choices),
@@ -394,6 +496,9 @@ def summarize(bursts):
             "ready_to_first_s": distribution(r["ready_to_first_s"] for r in rows),
             "completion_tokens_per_s": distribution(b["completion_tokens_per_s"] for b in selected),
             "cached_tokens_per_request": distribution(r["usage"]["cached_tokens"] for r in rows),
+            "full_system_followers_per_burst": distribution(w["counts"]["full_system"] for w in coverage
+                                                            if not w["counts"]["unavailable"]),
+            "full_system_follower_fraction": distribution(w["full_system_fraction"] for w in coverage),
             "prompt_tokens_per_request": distribution(r["usage"]["prompt_tokens"] for r in rows),
             "completion_tokens_per_burst": distribution(b["usage"]["completion_tokens"] for b in selected),
             "server_counter_deltas": {k: distribution(b.get("server_counter_deltas", {}).get(k) for b in selected)
@@ -424,6 +529,32 @@ def calibrate():
 def gateway_pair(threshold):
     """Two private, otherwise identical relays. Health, tokenization and diagnostics stay native."""
     from media_gateway import GatewayServer
+    from prefix_stage import PrefixStages
+
+    class ObservedStages(PrefixStages):
+        # The private benchmark relay handles each connection on its own thread.
+        # Record only request seeds, never prompt or response data.
+        def __init__(self, min_chars, wait_s):
+            super().__init__(min_chars, wait_s)
+            self.request = threading.local()
+            self.follower_seeds = set()
+            self.receipt_lock = threading.Lock()
+
+        def key(self, body, auth, upstream):
+            self.request.seed = body.get("seed")
+            return super().key(body, auth, upstream)
+
+        def arrive(self, key):
+            wave, leader = super().arrive(key)
+            if not leader:
+                with self.receipt_lock:
+                    self.follower_seeds.add(self.request.seed)
+            return wave, leader
+
+        def take_followers(self):
+            with self.receipt_lock:
+                followers, self.follower_seeds = self.follower_seeds, set()
+                return followers
 
     endpoint = urlsplit(client.endpoint())
     if endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1':
@@ -436,6 +567,9 @@ def gateway_pair(threshold):
                                                            stage_prefix_chars=size))
             except (OSError, ValueError):
                 raise client.ApiError('cannot configure the private loopback gateways') from None
+            if server._prefix_stages is not None:
+                stages = server._prefix_stages
+                server._prefix_stages = ObservedStages(stages.min_chars, stages.wait_s)
             worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05})
             worker.start()
             stack.callback(worker.join)
@@ -496,6 +630,13 @@ def collect(args, model, bursts):
                     row["gateway_counts"] = counts
                     if case.label == "gateway_staged":
                         check_staging(counts, args.clients, isolated=args.separate_salts or args.unrelated)
+                        followers = relay._prefix_stages.take_followers()
+                        if len(followers) != counts["followers"] or not followers <= {
+                            request["sampling_seed"] for request in row["requests"]
+                        }:
+                            raise client.ApiError("could not attribute gateway follower cache use to measured requests")
+                        row["cache_coverage"] = _cache_coverage(row["requests"], separate_salts=args.separate_salts,
+                                                               gateway_followers=followers)
 
 
 def main():
@@ -585,9 +726,11 @@ def main():
         else:
             ttft = row["ttft_s"]
             latency = "" if ttft is None else f"; median TTFT {ttft['p50']:.3f}s"
+        coverage = row["full_system_follower_fraction"]
+        cache = "" if coverage is None else f"; median followers with full system {coverage['p50']:.0%}"
         print(f"{label}: median burst wall {row['burst_wall_s']['p50']:.3f}s{latency}; "
               f"{row['completion_tokens_per_s']['p50']:.2f} aggregate tok/s; "
-              f"correct {row['correct']}/{row['choices']}; cross-talk {row['cross_talk']}")
+              f"correct {row['correct']}/{row['choices']}; cross-talk {row['cross_talk']}{cache}")
     print(f"{verdict}" + (f": {error}" if error else ""))
     return code
 
