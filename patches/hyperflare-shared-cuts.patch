@@ -1,0 +1,1089 @@
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -755,6 +755,7 @@
+             video_dir: None,
+             audio_voices_dir: None,
+             scheduler_policy: "balanced".into(),
++            shared_prefix_checkpoints: false,
+             sleep_on_idle: None,
+             sleep_on_idle_level: None,
+             wake_on_request: false,
+@@ -1002,6 +1003,7 @@
+                 .scheduler_policy
+                 .clone()
+                 .unwrap_or_else(|| "balanced".into()),
++            shared_prefix_checkpoints: false,
+             sleep_on_idle: self.sleep_on_idle,
+             sleep_on_idle_level: self.sleep_on_idle_level,
+             wake_on_request: self.wake_on_request,
+@@ -1189,6 +1191,10 @@
+         value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
+     pub scheduler_policy: String,
+ 
++    /// Learn shared prompt divergence checkpoints and retain proven recurrent forks.
++    #[arg(long, help_heading = "Serving options")]
++    pub shared_prefix_checkpoints: bool,
++
+     /// Put the server to sleep automatically after this whole-second idle duration (e.g. 5m, 300s, off) [default: server.sleep_on_idle, else off].
+     #[arg(long, value_name = "DURATION|off", value_parser = flare_helios::execution::parse_sleep_on_idle, help_heading = "Serving options")]
+     pub sleep_on_idle: Option<std::time::Duration>,
+@@ -1587,6 +1593,7 @@
+             video_dir: None,
+             audio_voices_dir: None,
+             scheduler_policy: "balanced".to_owned(),
++            shared_prefix_checkpoints: false,
+             scheduler: SchedulerOptions::default(),
+             bypass_performance_check: false,
+             config_memory_limit: None,
+@@ -1885,6 +1892,13 @@
+     }
+ 
+     #[test]
++    fn shared_prefix_checkpoints_is_an_opt_in_run_flag() {
++        let args = ["flare", "run", "model.safetensors"];
++        assert!(!run(&args).shared_prefix_checkpoints);
++        assert!(run(&[args[0], args[1], args[2], "--shared-prefix-checkpoints"]).shared_prefix_checkpoints);
++    }
++
++    #[test]
+     fn doctor_parses_gpus_json_and_plain_conflicts() {
+         let cli = Cli::try_parse_from(["flare", "doctor"]).unwrap();
+         let Command::Doctor(doctor) = cli.command else {
+--- a/flare-cli/src/main.rs
++++ b/flare-cli/src/main.rs
+@@ -433,6 +433,11 @@
+     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
+         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+     }
++    if args.shared_prefix_checkpoints {
++        config["scheduler_shared_prefix_checkpoints"] = true.into();
++    } else if let Some(enabled) = configuration.server.scheduler_shared_prefix_checkpoints {
++        config["scheduler_shared_prefix_checkpoints"] = enabled.into();
++    }
+     if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
+         config["sleep_on_idle_seconds"] = idle.as_secs().into();
+         if args.sleep_on_idle_from_config {
+--- a/flare/src/configuration.rs
++++ b/flare/src/configuration.rs
+@@ -44,6 +44,7 @@
+     pub scheduler_policy: Option<String>,
+     pub thinking_token_budget: Option<std::num::NonZeroU32>,
+     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
++    pub scheduler_shared_prefix_checkpoints: Option<bool>,
+     pub sleep_on_idle: Option<String>,
+     pub sleep_on_idle_level: Option<String>,
+     pub wake_on_request: Option<bool>,
+--- a/helios/src/cache.rs
++++ b/helios/src/cache.rs
+@@ -68,6 +68,7 @@
+ /// Reuse priority multiplier for cross-request reused checkpoints in GDSF
+ /// eviction ordering (`f = 4` for reused entries, `1` for un-reused entries).
+ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
++const PROVEN_FORK_PRIORITY_MULTIPLIER: u128 = 8;
+ 
+ /// Cold-start prefill cost fallback (8,000 tokens/s = 125,000 ns/token) used
+ /// when a checkpoint is published before prefill graphs have been measured.
+@@ -99,12 +100,19 @@
+     role: RetentionRole,
+     preserve_boundary: bool,
+     reused: bool,
++    adaptive_fork: Option<AdaptiveFork>,
+     prefill_ns: u64,
+     snapshot_backing_pages: usize,
+     host_restore_ns: Option<u64>,
+     clock_base_l: u128,
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++enum AdaptiveFork {
++    Learning { creator: Option<PrefixKey>, first: Option<PrefixKey> },
++    Proven,
++}
++
+ impl Checkpoint {
+     pub fn retention_rank(&self) -> RetentionRank {
+         RetentionRank {
+@@ -138,6 +146,10 @@
+         self.ready
+     }
+ 
++    pub(crate) fn is_adaptive_fork(&self) -> bool {
++        self.adaptive_fork.is_some()
++    }
++
+     pub fn pin_count(&self) -> u64 {
+         self.pins
+     }
+@@ -395,7 +407,11 @@
+ 
+     /// Whether a checkpoint carries cross-request reuse protection weight.
+     fn is_protected(&self, node: &Checkpoint) -> bool {
+-        node.reused
++        match node.adaptive_fork {
++            Some(AdaptiveFork::Proven) => true,
++            Some(AdaptiveFork::Learning { .. }) => false,
++            None => node.reused,
++        }
+     }
+ 
+     fn node_span_tokens(&self, node: &Checkpoint) -> u64 {
+@@ -446,10 +462,11 @@
+         if miss == 0 {
+             return 0;
+         }
+-        let mult = if node.reused {
+-            REUSE_PRIORITY_MULTIPLIER
+-        } else {
+-            1
++        let mult = match node.adaptive_fork {
++            Some(AdaptiveFork::Proven) => PROVEN_FORK_PRIORITY_MULTIPLIER,
++            Some(AdaptiveFork::Learning { .. }) => 1,
++            None if node.reused => REUSE_PRIORITY_MULTIPLIER,
++            None => 1,
+         };
+         let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
+         let density = u128::from(miss).saturating_mul(mult) / freed;
+@@ -504,6 +521,40 @@
+         Ok(())
+     }
+ 
++    pub(crate) fn mark_adaptive_fork(&mut self, id: CheckpointId, creator: Option<PrefixKey>) {
++        self.nodes.get_mut(&id).unwrap().adaptive_fork = Some(AdaptiveFork::Learning {
++            creator,
++            first: None,
++        });
++    }
++
++    /// Only successful restores contribute, and only distinct continuations
++    /// beyond the creator's branch establish repeated value for this fork.
++    pub(crate) fn record_adaptive_restore(
++        &mut self,
++        id: CheckpointId,
++        branch: Option<PrefixKey>,
++    ) -> bool {
++        let node = self.nodes.get_mut(&id).unwrap();
++        let Some(AdaptiveFork::Learning { creator: Some(creator), first }) = node.adaptive_fork.as_mut() else {
++            return false;
++        };
++        let Some(branch) = branch.filter(|branch| *branch != *creator) else {
++            return false;
++        };
++        match first {
++            None => *first = Some(branch),
++            Some(first) if *first == branch => {}
++            Some(_) => {
++                node.adaptive_fork = Some(AdaptiveFork::Proven);
++                // Compaction transfers KV pages but destroys this fork's recurrent state.
++                node.preserve_boundary = true;
++                return true;
++            }
++        }
++        false
++    }
++
+     pub fn promote(&mut self, id: CheckpointId, role: RetentionRole, use_epoch: u64) -> Result<()> {
+         self.touch(id, use_epoch)?;
+         let node = self.nodes.get_mut(&id).unwrap();
+@@ -632,7 +683,9 @@
+         }
+         let inherited_reuse = proposal.parent.is_some_and(|parent_id| {
+             let parent = &self.nodes[&parent_id];
+-            self.is_protected(parent) && parent_len.saturating_mul(2) >= tail_tokens
++            parent.adaptive_fork.is_none()
++                && self.is_protected(parent)
++                && parent_len.saturating_mul(2) >= tail_tokens
+         });
+         let next_id = self
+             .next_id
+@@ -658,6 +711,7 @@
+             role,
+             preserve_boundary: false,
+             reused: inherited_reuse,
++            adaptive_fork: None,
+             prefill_ns: cost.prefill_ns,
+             snapshot_backing_pages: cost.snapshot_backing_pages,
+             host_restore_ns: cost.host_restore_ns,
+--- a/helios/src/cache/lifecycle_tests.rs
++++ b/helios/src/cache/lifecycle_tests.rs
+@@ -79,6 +79,7 @@
+                                 role: node.role,
+                                 preserve_boundary: node.preserve_boundary,
+                                 reused: node.reused,
++                                adaptive_fork: node.adaptive_fork,
+                                 prefill_ns: node.prefill_ns,
+                                 snapshot_backing_pages: node.snapshot_backing_pages,
+                                 host_restore_ns: node.host_restore_ns,
+--- a/helios/src/cache/tests.rs
++++ b/helios/src/cache/tests.rs
+@@ -1770,6 +1770,28 @@
+ }
+ 
+ #[test]
++fn shared_prefix_retention_requires_distinct_restored_branches() {
++    let mut cache = cache();
++    let stem = history(1, 100);
++    let cold = created(&mut cache, &history(10, 1000), &proposal(None, 640, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1, 0));
++    let cost = CheckpointCost { prefill_ns: 2_000_000, ..Default::default() };
++    let fork = cache.publish_with_retention_and_cost(&stem, &proposal(None, 64, &[0], 0, 0), RetentionRole::Message, 1, false, cost).unwrap().id();
++    let branch = |token| {
++        let mut h = stem.clone();
++        h.append(&[token], &[]).unwrap();
++        h.key_at(65)
++    };
++    cache.mark_adaptive_fork(fork, branch(1));
++    assert!(!cache.record_adaptive_restore(fork, branch(1)));
++    assert!(!cache.record_adaptive_restore(fork, branch(2)));
++    assert!(!cache.record_adaptive_restore(fork, branch(2)));
++    assert_eq!(cache.eviction_candidate(None, false), Some(fork));
++    assert!(cache.record_adaptive_restore(fork, branch(3)));
++    assert!(!cache.record_adaptive_restore(fork, branch(4)));
++    assert_eq!(cache.eviction_candidate(None, false), Some(cold));
++}
++
++#[test]
+ fn gdsf_eviction_protects_high_prefill_cost_session_until_host_offload_completes() {
+     let mut cache = PrefixCheckpointCache::new([7; 32], 32, 16, 64).unwrap();
+     // Long coding session: 4 pages, quadratic prefill cost (400 ms -> 100 ms/page).
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -19,6 +19,7 @@
+ mod policy;
+ mod refresh;
+ mod service;
++mod shared_prefix;
+ mod sharing;
+ mod utility;
+ pub use utility::ValueRate;
+@@ -211,6 +212,10 @@
+     pub checkpoint_skip_unknown_cost: u64,
+     pub checkpoint_skip_work_budget: u64,
+     pub checkpoint_skip_storage: u64,
++    pub checkpoint_shared_prefix_candidates: u64,
++    pub checkpoint_shared_prefix_captures: u64,
++    pub checkpoint_shared_prefix_restores: u64,
++    pub checkpoint_shared_prefix_promotions: u64,
+     pub checkpoint_extra_work_ns: u64,
+     pub checkpoint_anchor_guards: usize,
+ }
+@@ -332,6 +337,8 @@
+     anchor_guard: Option<SnapshotId>,
+     checkpoint_capture: Option<checkpoints::ArmedCapture>,
+     checkpoint_copy_ns: u64,
++    observe_shared_prefix: bool,
++    shared_prefix_media: Option<Vec<std::ops::Range<usize>>>,
+     message_snapshot: Option<SnapshotId>,
+     prompt_snapshot: Option<SnapshotId>,
+     boundary_capture: Option<BoundaryCapture>,
+@@ -901,6 +908,7 @@
+     policy: PolicyConfig,
+     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
+     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
++    shared_prefixes: shared_prefix::SharedPrefixIndex,
+     stats: SchedulerStats,
+     speculative_widths: Vec<usize>,
+     speculative_fixed_width: Option<usize>,
+@@ -1020,6 +1028,7 @@
+             policy: PolicyConfig::default(),
+             candidates: policy::scratch(),
+             checkpoint_selections: Default::default(),
++            shared_prefixes: Default::default(),
+             stats: SchedulerStats::default(),
+             speculative_widths: Vec::new(),
+             speculative_fixed_width: None,
+@@ -3049,7 +3058,9 @@
+         };
+         checkpoints.clear_reservations();
+         let demand_epoch = checkpoints.demand_epoch;
+-        if let Some(id) = lookup.checkpoint {
++        if let Some(id) = lookup.checkpoint
++            && !self.cache.checkpoint(id)?.is_adaptive_fork()
++        {
+             if fresh_admission {
+                 self.cache.touch_hit(id, demand_epoch)?;
+             } else {
+@@ -3057,6 +3068,11 @@
+             }
+         }
+         let message_boundaries = spec.message_boundaries;
++        let observe_shared_prefix = self.policy.shared_prefix_checkpoints
++            && self.policy.checkpoint_extra_work_fraction > 0.0
++            && self.limits.snapshots > 0
++            && fresh_admission
++            && !spec.prompt_logprobs;
+         self.slots[slot].generation = generation;
+         self.slots[slot].request = Some(LiveRequest {
+             image_slot: None,
+@@ -3102,6 +3118,8 @@
+             anchor_guard: None,
+             checkpoint_capture: None,
+             checkpoint_copy_ns: 0,
++            observe_shared_prefix,
++            shared_prefix_media: (observe_shared_prefix && spec.conditioning.is_empty()).then(Vec::new),
+             message_snapshot: None,
+             prompt_snapshot: None,
+             boundary_capture: None,
+@@ -3428,6 +3446,36 @@
+         self.stats.host_lookups += 1;
+     }
+ 
++    fn observe_shared_prefix(&mut self, handle: RequestHandle) -> Result<()> {
++        let request = self.slots[handle.slot as usize].request.as_mut().unwrap();
++        let prompt = request.prompt_tokens;
++        let prefix = request.prefix_tokens;
++        if let Some(id) = request.prefix
++            && self.cache.checkpoint(id)?.is_adaptive_fork()
++        {
++            self.cache.touch(id, request.checkpoints.demand_epoch)?;
++            let branch = shared_prefix::branch_key(&request.history, prefix, prompt);
++            self.stats.checkpoint_shared_prefix_restores += 1;
++            self.stats.checkpoint_shared_prefix_promotions += u64::from(self.cache.record_adaptive_restore(id, branch));
++        }
++        let Some(media) = request.shared_prefix_media.take() else {
++            // A generic API caller supplied conditioning without giving us the
++            // media spans; don't create an endpoint in unknown input geometry.
++            return Ok(());
++        };
++        let shared = self.shared_prefixes.observe(
++            &request.history,
++            prompt,
++            self.capabilities.page_tokens,
++            self.limits.snapshots as usize,
++            |end| request.checkpoint_endpoint_eligible(end)
++                && !media.iter().any(|span| span.start < end && end < span.end),
++        ).filter(|&end| end > prefix as usize);
++        self.stats.checkpoint_shared_prefix_candidates += u64::from(shared.is_some());
++        request.checkpoints.set_shared_cut(shared);
++        Ok(())
++    }
++
+     /// Keep model-declared bidirectional spans inside one prefill submission.
+     pub fn set_prefill_spans(
+         &mut self,
+@@ -3666,6 +3714,9 @@
+         );
+         request.conditioned_inputs_ready = inputs.is_empty();
+         request.checkpoints.retain_window_ends(windows.iter().map(|window| window.prefill_end));
++        if request.observe_shared_prefix && !inputs.is_empty() {
++            request.shared_prefix_media = Some(inputs.iter().map(|input| input.token_span.clone()).collect());
++        }
+         request.conditioned_windows = windows;
+         Ok(())
+     }
+@@ -4593,6 +4644,11 @@
+                         }
+                     }
+                     request.phase = request.prompt_phase();
++                    if matches!(kind, GraphKind::Init | GraphKind::Restore)
++                        && std::mem::take(&mut request.observe_shared_prefix)
++                    {
++                        self.observe_shared_prefix(lane.request)?;
++                    }
+                 }
+                 if was_terminal_cleanup {
+                     self.costs.clear_cold_seed_backoff();
+@@ -4800,6 +4856,7 @@
+                         request.checkpoints.reserve_copy(copy_ns - capture.copy_ns);
+                     }
+                     request.checkpoint_copy_ns = copy_ns;
++                    request.checkpoints.set_shared_capture(capture.shared);
+                     Some(capture.snapshot)
+                 } else {
+                     self.request_mut(handle)?.checkpoints.refund_copy(capture.copy_ns);
+@@ -4884,6 +4941,9 @@
+         let preserve_boundary = capture.role == RetentionRole::Anchor
+             && request.preserve_message_anchor
+             && capture.consumed_tokens < request.prompt_tokens as u64;
++        let adaptive_branch = request.checkpoints.is_shared_capture().then(|| {
++            shared_prefix::branch_key(&history, capture.consumed_tokens, request.prompt_tokens)
++        });
+         let result = self.cache.publish_with_retention_and_cost(
+             &history,
+             &proposal,
+@@ -4899,6 +4959,10 @@
+             if !ready {
+                 return Err("completed boundary copy was not GPU-ready".into());
+             }
++            if let Some(branch) = adaptive_branch {
++                self.cache.mark_adaptive_fork(id, branch);
++                self.stats.checkpoint_shared_prefix_captures += 1;
++            }
+             self.record_publication(id);
+             self.cache.pin(id)?;
+             if let Some(parent) = self.request(handle)?.prefix {
+@@ -4950,6 +5014,7 @@
+             BoundaryKind::ConditionedWindow => unreachable!(),
+         }
+         request.boundary_capture = None;
++        request.checkpoints.set_shared_capture(false);
+         request.phase = if capture.resume == RequestPhase::Snapshot {
+             RequestPhase::Finishing
+         } else {
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -29,6 +29,8 @@
+     window_ends: Vec<usize>,
+     reserved_ns: u64,
+     fallback_spent_work: u64,
++    shared_cut: Option<usize>,
++    shared_capture: bool,
+     cuts: Vec<Cut>,
+ }
+ 
+@@ -49,8 +51,22 @@
+     pub(super) fn clear_reservations(&mut self) {
+         self.cuts.clear();
+         self.reserved_ns = 0;
++        self.shared_cut = None;
++        self.shared_capture = false;
+     }
+ 
++    pub(super) fn set_shared_cut(&mut self, end: Option<usize>) {
++        self.shared_cut = end;
++    }
++
++    pub(super) fn set_shared_capture(&mut self, shared: bool) {
++        self.shared_capture = shared;
++    }
++
++    pub(super) fn is_shared_capture(&self) -> bool {
++        self.shared_capture
++    }
++
+     pub(super) fn reserve_copy(&mut self, cost: u64) {
+         self.reserved_ns = self.reserved_ns.saturating_add(cost);
+     }
+@@ -67,6 +83,7 @@
+     split_ns: u64,
+     copy_ns: u64,
+     fallback_split_work: u64,
++    shared: bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -75,6 +92,7 @@
+     pub endpoint: u64,
+     pub role: RetentionRole,
+     pub copy_ns: u64,
++    pub shared: bool,
+     pub fence: Fence,
+ }
+ 
+@@ -821,7 +839,7 @@
+             .unwrap_or(self.prompt_tokens)
+     }
+ 
+-    fn checkpoint_endpoint_eligible(&self, end: usize) -> bool {
++    pub(super) fn checkpoint_endpoint_eligible(&self, end: usize) -> bool {
+         !self
+             .prefill_spans
+             .iter()
+@@ -1409,6 +1427,7 @@
+                 split_ns: anchor_split_ns,
+                 copy_ns: 0,
+                 fallback_split_work: 0,
++                shared: false,
+             });
+         }
+         if request.capture_prompt_endpoint
+@@ -1421,6 +1440,7 @@
+                 split_ns: 0,
+                 copy_ns: 0,
+                 fallback_split_work: 0,
++                shared: false,
+             });
+         }
+         if fraction == 0.0 {
+@@ -1462,9 +1482,19 @@
+         {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        // Leave ordinary anchors/message cuts in their existing order and budget them first.
++        // A coincident frontend cut never loses eligibility or gains adaptive provenance.
++        let shared = accounting.shared_cut.filter(|&end| {
++            start < end
++                && end >= start.saturating_add(self.policy.prefill_merge_min_rows)
++                && end != anchor
++                && end < request.prompt_tokens
++                && request.message_boundaries.binary_search(&end).is_err()
++        });
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+-        for (endpoint, role) in candidates {
++        for (endpoint, role) in candidates.into_iter().chain(shared.map(|end| (end, RetentionRole::Message))) {
++            let shared = Some(endpoint) == shared;
+             let left = accounting
+                 .cuts
+                 .iter()
+@@ -1479,6 +1509,13 @@
+                 .filter(|&cut| endpoint < cut)
+                 .min()
+                 .unwrap_or(request.prompt_tokens);
++            // Advancing the prefill cursor without a new checkpoint does not
++            // reduce the work that a future miss would replay.
++            let saved_left = if shared && left == start {
++                request.prefix_tokens as usize
++            } else {
++                left
++            };
+             let measured_split = if available.is_some() {
+                 if endpoint == right {
+                     Some(0)
+@@ -1502,6 +1539,23 @@
+                     continue;
+                 };
+                 let charge = split_ns.saturating_add(copy_ns);
++                if shared {
++                    let miss = if saved_left == left {
++                        between.and_then(|(_, nanos)| nanos)
++                    } else if (saved_left, right) == (baseline_start, baseline_end) {
++                        accounting.initial_prefill_ns
++                    } else {
++                        pricer.interval_prefill_ns(saved_left, right)
++                    };
++                    let saved = miss
++                        .zip(pricer.interval_prefill_ns_with_hint(endpoint, right, TailCacheHint::SuffixLimit))
++                        .map(|(miss, hit)| miss.saturating_sub(hit));
++                    if !saved.is_some_and(|saved| saved > 0 && charge <= saved) {
++                        unknown |= saved.is_none();
++                        budget |= saved.is_some();
++                        continue;
++                    }
++                }
+                 let new_ns = accounting
+                     .extra_spent_ns
+                     .saturating_add(accounting.reserved_ns)
+@@ -1545,6 +1599,13 @@
+                     unknown = true;
+                     continue;
+                 };
++                if shared && !unmeasured_interval_work(&catalog, saved_left, right)
++                    .zip(unmeasured_interval_work(&catalog, endpoint, right))
++                    .is_some_and(|(miss, hit)| miss > hit && split_work <= miss - hit)
++                {
++                    budget = true;
++                    continue;
++                }
+                 let new_work = fallback_used_work.saturating_add(split_work);
+                 let new_ns = accounting
+                     .extra_spent_ns
+@@ -1577,14 +1638,18 @@
+                 .filter(|cut| cut.endpoint > start)
+                 .count()
+                 - usize::from(request.anchor_guard.is_some() && start < anchor);
+-            let protected_budget = (role == RetentionRole::Endpoint).then(|| {
+-                Self::span_prefill_ns_from_catalog(
+-                    &catalog,
+-                    terminal_window,
+-                    left as u64,
+-                    endpoint as u64,
+-                )
+-            });
++            let protected_budget = if shared {
++                Some(0)
++            } else {
++                (role == RetentionRole::Endpoint).then(|| {
++                    Self::span_prefill_ns_from_catalog(
++                        &catalog,
++                        terminal_window,
++                        left as u64,
++                        endpoint as u64,
++                    )
++                })
++            };
+             if quote_storage
+                 && self
+                     .quote_snapshots_preserving_with_budget(
+@@ -1606,6 +1671,7 @@
+                 split_ns,
+                 copy_ns,
+                 fallback_split_work,
++                shared,
+             });
+         }
+         accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
+@@ -1698,9 +1764,15 @@
+                 .len()
+                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
+                 .max(rows);
+-            let protected_budget = cut
+-                .filter(|cut| cut.role == RetentionRole::Endpoint)
+-                .map(|cut| self.checkpoint_span_prefill_ns(request.prefix_tokens, cut.endpoint as u64));
++            let protected_budget = cut.and_then(|cut| {
++                if cut.shared {
++                    Some(0)
++                } else {
++                    (cut.role == RetentionRole::Endpoint).then(|| {
++                        self.checkpoint_span_prefill_ns(request.prefix_tokens, cut.endpoint as u64)
++                    })
++                }
++            });
+             let wait_snapshots = pool.as_ref().map_or(1, |pool| {
+                 self.free_snapshots
+                     .len()
+@@ -1903,6 +1975,7 @@
+                     endpoint: cut.endpoint as u64,
+                     role: cut.role,
+                     copy_ns: cut.copy_ns,
++                    shared: cut.shared,
+                     fence,
+                 };
+                 self.request_mut(handle)?.checkpoint_capture = Some(capture);
+@@ -2886,6 +2959,93 @@
+     }
+ 
+     #[test]
++    fn shared_prefix_cuts_publish_before_reuse_and_respect_opt_in() {
++        use super::super::tests::{records, scheduler, spec};
++
++        for enabled in [false, true] {
++            let mut s = scheduler(1, 128, 8);
++            // Only 256- and 512-token buckets, with one unit of launch overhead
++            // for breaking equal-throughput ties in favor of the larger chunk.
++            s.prefill_graphs(&[256, 512]).unwrap();
++            measure(&mut s, GraphKind::Prefill, 256, 256_001);
++            measure(&mut s, GraphKind::Prefill, 512, 512_001);
++            measure(&mut s, GraphKind::Snapshot, 1, 1);
++            s.configure_policy(PolicyConfig {
++                shared_prefix_checkpoints: enabled,
++                ..Default::default()
++            }).unwrap();
++            let mut sequence = 0;
++            let mut execute = |s: &mut RequestScheduler, handle, kind, consumed, status| {
++                let plan = s.plan().unwrap();
++                assert_eq!(plan.kind, kind);
++                sequence += 1;
++                let fence = Fence(sequence);
++                s.commit(&plan, fence).unwrap();
++                s.complete(fence, &records(handle, sequence, consumed, 0, -1, status), Default::default()).unwrap();
++            };
++            let seen = s.admit(spec(1024, 1)).unwrap();
++            execute(&mut s, seen, GraphKind::Init, 0, 1);
++            s.cancel(seen).unwrap();
++
++            let mut divergent = spec(1024, 1);
++            divergent.prompt[768] += 17;
++            let capture = s.admit(divergent).unwrap();
++            execute(&mut s, capture, GraphKind::Init, 0, 1);
++            execute(&mut s, capture, GraphKind::Prefill, 512, 1);
++            let plan = s.plan().unwrap();
++            assert_eq!(plan.lanes[0].tokens, if enabled { 256 } else { 512 });
++            assert_eq!(s.stats().checkpoint_shared_prefix_captures, 0);
++            if !enabled {
++                assert_eq!(s.stats().checkpoint_shared_prefix_candidates, 0);
++                continue;
++            }
++
++            execute(&mut s, capture, GraphKind::Prefill, 768, 1);
++            assert_eq!(s.stats().checkpoint_shared_prefix_captures, 0);
++            execute(&mut s, capture, GraphKind::Snapshot, 768, 1);
++            assert_eq!(s.stats().checkpoint_shared_prefix_captures, 1);
++            // 512 + 256 + 256 instead of 512 + 512 adds one launch,
++            // then the single recurrent Snapshot adds one more unit.
++            assert_eq!(s.stats().checkpoint_extra_work_ns, 2);
++            s.cancel(capture).unwrap();
++
++            for branch in [17, 20, 20, 21] {
++                let mut next = spec(1024, 1);
++                next.prompt[768] += branch;
++                let handle = s.admit(next).unwrap();
++                execute(&mut s, handle, GraphKind::Restore, 768, 1);
++                s.cancel(handle).unwrap();
++                assert_eq!(s.stats().checkpoint_shared_prefix_promotions, u64::from(branch == 21));
++            }
++            assert_eq!(s.stats().checkpoint_shared_prefix_restores, 4);
++        }
++    }
++
++    #[test]
++    fn shared_prefix_cut_cannot_displace_an_ordinary_boundary_or_bypass_zero_budget() {
++        use super::super::tests::{scheduler, spec};
++        for (fraction, ordinary, expected) in [(0.05, true, 512), (0.0, false, 1024)] {
++            let mut s = scheduler(1, 128, 8);
++            linear_costs(&mut s);
++            s.configure_policy(PolicyConfig {
++                shared_prefix_checkpoints: true,
++                checkpoint_extra_work_fraction: fraction,
++                ..Default::default()
++            }).unwrap();
++            let mut req = spec(1024, 1);
++            if ordinary {
++                req.message_boundaries = vec![512, 1024];
++            }
++            let handle = s.admit(req).unwrap();
++            let req = s.request_mut(handle).unwrap();
++            req.checkpoints.set_shared_cut(Some(512));
++            let req = s.request(handle).unwrap();
++            assert_eq!(s.checkpoint_cut(req), Some(expected));
++            assert!(s.checkpoint_selection(req).0.cuts.iter().all(|cut| !cut.shared));
++        }
++    }
++
++    #[test]
+     fn missing_cost_retries_original_uncached_interval_after_progress() {
+         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+         scheduler
+@@ -2975,6 +3135,7 @@
+             endpoint: 6062,
+             role: RetentionRole::Message,
+             copy_ns: 0,
++            shared: false,
+             fence: Fence(1),
+         };
+         assert!(cold_large.checkpoint_copy_allowed(h_large, armed_sys).unwrap());
+@@ -6577,6 +6738,7 @@
+             endpoint: 512,
+             role: RetentionRole::Message,
+             copy_ns: 20_000_000,
++            shared: false,
+             fence: Fence(1),
+         };
+         let req = scheduler.request_mut(handle).unwrap();
+@@ -6755,6 +6917,7 @@
+             endpoint: 512,
+             role: RetentionRole::Message,
+             copy_ns: 0,
++            shared: false,
+             fence: Fence(1),
+         };
+         let anchor_capture = ArmedCapture {
+@@ -7297,6 +7460,7 @@
+                 endpoint: 9999,
+                 role: RetentionRole::Message,
+                 copy_ns,
++                shared: false,
+                 fence: Fence(2),
+             });
+         }
+@@ -8357,6 +8521,7 @@
+             endpoint: 1024,
+             role: RetentionRole::Endpoint,
+             copy_ns: 0,
++            shared: false,
+             fence: Fence(1),
+         };
+         assert!(zero_frac.checkpoint_copy_allowed(h_zero, forced_capture).unwrap());
+--- a/helios/src/scheduler/diffusion.rs
++++ b/helios/src/scheduler/diffusion.rs
+@@ -913,6 +913,7 @@
+             policy: PolicyConfig::default(),
+             candidates: policy::scratch(),
+             checkpoint_selections: Default::default(),
++            shared_prefixes: Default::default(),
+             stats: SchedulerStats::default(),
+             speculative_widths: Vec::new(),
+             speculative_fixed_width: None,
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -60,6 +60,8 @@
+     /// empty, `adaptive_verification_alpha` applies to every batch size.
+     pub adaptive_verification_alpha_by_batch: Vec<(usize, f64)>,
+     pub checkpoint_extra_work_fraction: f64,
++    /// Learn page-aligned recurrent checkpoint cuts from observed prompt divergence.
++    pub shared_prefix_checkpoints: bool,
+     /// Wait since arrival after which a request still awaiting its first token takes the next
+     /// round; zero disables the guard.
+     pub ttft_target_ms: f64,
+@@ -95,6 +97,7 @@
+             adaptation_ms: 100.0,
+             estimate_ttl_ns: 30_000_000_000,
+             checkpoint_extra_work_fraction: 0.05,
++            shared_prefix_checkpoints: false,
+             adaptive_verification_alpha: 1.0,
+             adaptive_verification_alpha_by_batch: Vec::new(),
+             ttft_target_ms: 0.0,
+--- /dev/null
++++ b/helios/src/scheduler/shared_prefix.rs
+@@ -0,0 +1,207 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
++
++use crate::cache::{HASH_BLOCK_TOKENS, PrefixHistory, PrefixKey};
++
++/// Compare equal-length continuations so short suffixes and exact duplicates
++/// cannot masquerade as independent branch demand.
++pub(super) fn branch_key(history: &PrefixHistory, end: u64, prompt: usize) -> Option<PrefixKey> {
++    let next = end.checked_add(HASH_BLOCK_TOKENS as u64)?;
++    (next <= prompt as u64).then(|| history.key_at(next)).flatten()
++}
++
++const MAX_INDEXED_CUTS: usize = 65_536;
++const MAX_PROMPTS: usize = 128;
++
++/// Recent prompt history, indexed by eligible cut rather than scanned by prompt.
++/// Only chained cache digests are retained; their roots already isolate the
++/// effective core parameters and salt, and their blocks include conditioning.
++#[derive(Default)]
++pub(super) struct SharedPrefixIndex {
++    next: HashMap<PrefixKey, Continuations>,
++    recent: VecDeque<(PrefixKey, Vec<(PrefixKey, PrefixKey)>)>,
++    endpoints: HashSet<PrefixKey>,
++    indexed_cuts: usize,
++}
++
++struct Continuations {
++    first: (PrefixKey, usize),
++    other: Vec<(PrefixKey, usize)>,
++}
++
++impl Continuations {
++    fn add(&mut self, next: PrefixKey) {
++        if self.first.0 == next {
++            self.first.1 += 1;
++        } else if let Some((_, count)) = self.other.iter_mut().find(|(k, _)| *k == next) {
++            *count += 1;
++        } else {
++            self.other.push((next, 1));
++        }
++    }
++
++    /// Returns whether this was the final witness at the prefix.
++    fn remove(&mut self, next: PrefixKey) -> bool {
++        if self.first.0 == next {
++            self.first.1 -= 1;
++            if self.first.1 == 0 {
++                if let Some(other) = self.other.pop() {
++                    self.first = other;
++                } else {
++                    return true;
++                }
++            }
++        } else {
++            let pos = self.other.iter().position(|(key, _)| *key == next).unwrap();
++            self.other[pos].1 -= 1;
++            if self.other[pos].1 == 0 {
++                self.other.swap_remove(pos);
++            }
++        }
++        false
++    }
++}
++
++impl SharedPrefixIndex {
++    pub(super) fn observe(
++        &mut self,
++        history: &PrefixHistory,
++        prompt_tokens: usize,
++        page_tokens: usize,
++        snapshots: usize,
++        eligible: impl Fn(usize) -> bool,
++    ) -> Option<usize> {
++        let prompt_capacity = snapshots.min(MAX_PROMPTS);
++        if prompt_capacity == 0 || prompt_tokens <= HASH_BLOCK_TOKENS {
++            return None;
++        }
++        let gcd = |mut a, mut b| {
++            while b != 0 {
++                (a, b) = (b, a % b);
++            }
++            a
++        };
++        let stride = (page_tokens / gcd(page_tokens, HASH_BLOCK_TOKENS))
++            .checked_mul(HASH_BLOCK_TOKENS)?;
++        let cuts = ((prompt_tokens - 1) / stride).min(MAX_INDEXED_CUTS);
++        let aligned = history.aligned_boundaries();
++        let block = |i: usize| aligned[i * (stride / HASH_BLOCK_TOKENS) - 1];
++        let end = history.key_at(prompt_tokens as u64)?;
++        let mut shared = None;
++        for i in (1..=cuts).rev() {
++            let prefix = block(i);
++            if let Some(branches) = self.next.get(&prefix)
++                && eligible(i * stride)
++                && std::iter::once(&branches.first).chain(&branches.other).any(|(witness, _)| {
++                    // Compare equal-length prefixes. An exact repeat or a strict
++                    // extension is not divergence. If this prompt is shorter than
++                    // a witness, there is no evidence of a fork against that witness.
++                    witness.consumed_tokens <= end.consumed_tokens
++                        && history.key_at(witness.consumed_tokens) != Some(*witness)
++                })
++            {
++                shared = Some(i * stride);
++                break;
++            }
++        }
++        if self.endpoints.contains(&end) || cuts == 0 {
++            return shared;
++        }
++        let mut entries = Vec::new();
++        for i in 1..=cuts {
++            if !eligible(i * stride) {
++                continue;
++            }
++            let next = if i < cuts || (i + 1).saturating_mul(stride) < prompt_tokens {
++                block(i + 1)
++            } else {
++                end
++            };
++            entries.push((block(i), next));
++        }
++        if entries.is_empty() {
++            return shared;
++        }
++        while self.recent.len() >= prompt_capacity || self.indexed_cuts + entries.len() > MAX_INDEXED_CUTS {
++            let (expired, old_entries) = self.recent.pop_front().expect("bounded pending index entries");
++            self.endpoints.remove(&expired);
++            self.indexed_cuts -= old_entries.len();
++            for (prefix, next) in old_entries {
++                if let Entry::Occupied(mut entry) = self.next.entry(prefix)
++                    && entry.get_mut().remove(next)
++                {
++                    entry.remove();
++                }
++            }
++        }
++        for &(prefix, next) in &entries {
++            match self.next.entry(prefix) {
++                Entry::Vacant(entry) => {
++                    entry.insert(Continuations { first: (next, 1), other: Vec::new() });
++                }
++                Entry::Occupied(mut entry) => entry.get_mut().add(next),
++            }
++        }
++        self.indexed_cuts += entries.len();
++        self.endpoints.insert(end);
++        self.recent.push_back((end, entries));
++        shared
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cache::{ConditioningEvent, PrefixHistory};
++
++    fn prompt(tokens: &[u32], salt: Option<&str>, parameter: f32, media: u8) -> PrefixHistory {
++        let mut h = PrefixHistory::with_core_parameters_and_salt([9; 32], [("scale", parameter)], salt);
++        h.append(tokens, &[ConditioningEvent { position: 64, identity: [media; 32] }]).unwrap();
++        h
++    }
++
++    #[test]
++    fn shared_prefix_index_distinguishes_divergence_from_repeat_and_extension() {
++        let mut index = SharedPrefixIndex::default();
++        let a = vec![1; 200];
++        let mut b = a.clone();
++        b[197] = 2;
++        b.extend([4, 5]);
++        let mut extension = a.clone();
++        extension.push(3);
++        assert_eq!(index.observe(&prompt(&a, None, 1.0, 0), 200, 64, 16, |_| true), None);
++        assert_eq!(index.observe(&prompt(&a, None, 1.0, 0), 200, 64, 16, |_| true), None);
++        assert_eq!(index.observe(&prompt(&extension, None, 1.0, 0), 201, 64, 16, |_| true), None);
++        assert_eq!(index.observe(&prompt(&b, None, 1.0, 0), 202, 64, 16, |_| true), Some(192));
++    }
++
++    #[test]
++    fn shared_prefix_index_respects_alignment_domains_and_history_bound() {
++        let a = vec![1; 450];
++        let mut b = a.clone();
++        b[420] = 2;
++        let mut index = SharedPrefixIndex::default();
++        let a = prompt(&a, Some("tenant"), 1.0, 0);
++        let observe = |index: &mut SharedPrefixIndex, h: &PrefixHistory| {
++            index.observe(h, 450, 96, 8, |end| end != 384)
++        };
++        assert_eq!(observe(&mut index, &a), None);
++        for (salt, parameter, media) in [(None, 1.0, 0), (Some("tenant"), 2.0, 0), (Some("tenant"), 1.0, 1)] {
++            assert_eq!(observe(&mut index, &prompt(&b, salt, parameter, media)), None);
++        }
++        assert_eq!(observe(&mut index, &prompt(&b, Some("tenant"), 1.0, 0)), None);
++        let mut c = vec![1; 450];
++        c[200] = 2;
++        assert_eq!(observe(&mut index, &prompt(&c, Some("tenant"), 1.0, 0)), Some(192));
++
++        let mut bounded = SharedPrefixIndex::default();
++        bounded.observe(&a, 450, 96, 1, |_| true);
++        bounded.observe(&prompt(&b, Some("different"), 1.0, 0), 450, 96, 1, |_| true);
++        assert_eq!(bounded.observe(&prompt(&c, Some("tenant"), 1.0, 0), 450, 96, 1, |_| true), None);
++    }
++}
+--- a/helios/src/server/config.rs
++++ b/helios/src/server/config.rs
+@@ -496,6 +496,12 @@
+                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
+         }
++        if let Some(value) = object.get("scheduler_shared_prefix_checkpoints") {
++            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_shared_prefix_checkpoints")?;
++            scheduling_policy.shared_prefix_checkpoints = value
++                .as_bool()
++                .ok_or("scheduler_shared_prefix_checkpoints must be a boolean")?;
++        }
+         if let Some(value) = object.get("scheduler_ttft_max_chunk") {
+             reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_ttft_max_chunk")?;
+             scheduling_policy.ttft_max_chunk = value.as_u64().and_then(|v| usize::try_from(v).ok())
+@@ -1311,6 +1317,12 @@
+                 assert_eq!(defaults.server.diffusion_scheduling_policy.step_age_price, 0.0);
+                 assert!(defaults.server.diffusion_scheduling_policy.fairness > 0.0);
+             }
++            assert!(!defaults.server.scheduling_policy.shared_prefix_checkpoints);
++            let mut shared = configured.clone();
++            shared["scheduler_shared_prefix_checkpoints"] = json!(true);
++            assert!(Bootstrap::load(&shared.to_string(), &manifest).unwrap().server.scheduling_policy.shared_prefix_checkpoints);
++            shared["scheduler_shared_prefix_checkpoints"] = json!("true");
++            assert!(Bootstrap::load(&shared.to_string(), &manifest).err().unwrap().to_string().contains("scheduler_shared_prefix_checkpoints must be a boolean"));
+             for fraction in [0.0, 0.05, 1.0] {
+                 let mut overrides = configured.clone();
+                 overrides["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -560,6 +560,7 @@
+     prompt_checkpoints: AtomicU64,
+     checkpoint_captures: [AtomicU64; 3],
+     checkpoint_skips: [AtomicU64; 3],
++    checkpoint_shared_prefix: [AtomicU64; 4],
+     checkpoint_extra_work_ns: AtomicU64,
+     checkpoint_anchor_guards: AtomicU64,
+     pub(super) copyout_headroom_deferrals: AtomicU64,
+@@ -1025,6 +1026,10 @@
+             (&self.checkpoint_skips[0], stats.checkpoint_skip_unknown_cost),
+             (&self.checkpoint_skips[1], stats.checkpoint_skip_work_budget),
+             (&self.checkpoint_skips[2], stats.checkpoint_skip_storage),
++            (&self.checkpoint_shared_prefix[0], stats.checkpoint_shared_prefix_candidates),
++            (&self.checkpoint_shared_prefix[1], stats.checkpoint_shared_prefix_captures),
++            (&self.checkpoint_shared_prefix[2], stats.checkpoint_shared_prefix_restores),
++            (&self.checkpoint_shared_prefix[3], stats.checkpoint_shared_prefix_promotions),
+             (&self.checkpoint_extra_work_ns, stats.checkpoint_extra_work_ns),
+             (&self.checkpoint_anchor_guards, stats.checkpoint_anchor_guards as u64),
+             (&self.active_requests, stats.active_requests as u64),
+@@ -1433,6 +1438,14 @@
+                 let _ = writeln!(text, "flare_{name}{{{label}=\"{value}\"}} {}", counter.load(Ordering::Relaxed));
+             }
+         }
++        for (index, (name, help)) in [
++            ("checkpoint_shared_prefix_candidates_total", "Uncached aligned divergence cuts identified for a fresh prompt."),
++            ("checkpoint_shared_prefix_captures_total", "New adaptive divergence checkpoints published GPU-ready."),
++            ("checkpoint_shared_prefix_restores_total", "Successful initial GPU restores using adaptive divergence checkpoints."),
++            ("checkpoint_shared_prefix_promotions_total", "Adaptive checkpoints with successful restores by two distinct non-creator branches."),
++        ].into_iter().enumerate() {
++            metric(&mut text, name, "counter", help, self.checkpoint_shared_prefix[index].load(Ordering::Relaxed));
++        }
+         for (name, kind, counter) in [
+             ("checkpoint_extra_work_nanoseconds_total", "counter", &self.checkpoint_extra_work_ns),
+             ("checkpoint_anchor_reservations", "gauge", &self.checkpoint_anchor_guards),
+@@ -2824,6 +2837,10 @@
+             checkpoint_skip_unknown_cost: 5,
+             checkpoint_skip_work_budget: 6,
+             checkpoint_skip_storage: 7,
++            checkpoint_shared_prefix_candidates: 17,
++            checkpoint_shared_prefix_captures: 13,
++            checkpoint_shared_prefix_restores: 11,
++            checkpoint_shared_prefix_promotions: 3,
+             checkpoint_extra_work_ns: 800,
+             checkpoint_anchor_guards: 1,
+             ..Default::default()
+@@ -2837,6 +2854,10 @@
+             "flare_checkpoint_skips_total{reason=\"unknown_cost\"} 5\n",
+             "flare_checkpoint_skips_total{reason=\"work_budget\"} 6\n",
+             "flare_checkpoint_skips_total{reason=\"storage\"} 7\n",
++            "flare_checkpoint_shared_prefix_candidates_total 17\n",
++            "flare_checkpoint_shared_prefix_captures_total 13\n",
++            "flare_checkpoint_shared_prefix_restores_total 11\n",
++            "flare_checkpoint_shared_prefix_promotions_total 3\n",
+             "flare_checkpoint_extra_work_nanoseconds_total 800\n",
+             "flare_checkpoint_anchor_reservations 1\n",
+             "flare_host_cache_copyout_headroom_deferrals_total 9\n",
