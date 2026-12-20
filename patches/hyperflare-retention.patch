@@ -1,0 +1,157 @@
+diff -r a/helios/src/cache/tests.rs b/helios/src/cache/tests.rs
+--- a/helios/src/cache/tests.rs
++++ b/helios/src/cache/tests.rs
+@@ -2093,6 +2093,47 @@
+ }
+ 
+ #[test]
++fn stripped_turn_survives_pressure_only_on_a_reachable_salted_branch() {
++    let salted = |salt: &str, tail: u32| {
++        let mut hist = PrefixHistory::with_core_parameters_and_salt(
++            [7; 32], std::iter::empty(), Some(salt),
++        );
++        hist.append(&(0..64).chain(tail..tail + 192).collect::<Vec<_>>(), &[]).unwrap();
++        hist
++    };
++    let mut c = cache();
++    let hist = salted("a", 64);
++    let root = c.publish_with_retention(
++        &hist, &proposal(None, 64, &[0], 0, 0), RetentionRole::Anchor, 1,
++    ).unwrap().id();
++    let tool = c.publish_with_retention(
++        &hist, &proposal(Some(root), 192, &[1, 2], 1, 0), RetentionRole::Anchor, 2,
++    ).unwrap().id();
++    let reply = created(&mut c, &hist, &proposal(Some(tool), 256, &[3], 2, 0));
++    c.preserve_boundary(root).unwrap();
++    c.preserve_boundary(tool).unwrap();
++    c.pin(reply).unwrap();
++    let epoch = c.new_use_epoch().unwrap();
++    // No matching boundary, or only a hit on the root itself, cannot qualify.
++    c.prefer_turn_fallback(reply, &[192], 128, epoch).unwrap();
++    c.prefer_turn_fallback(reply, &[64, 192], 64, epoch).unwrap();
++    assert_eq!(c.eviction_candidate(None, false), Some(root));
++    c.prefer_turn_fallback(reply, &[64, 192], 128, epoch).unwrap();
++    let mut aged = c.clone();
++    for _ in 0..17 {
++        aged.new_use_epoch().unwrap();
++    }
++    assert_eq!(aged.eviction_candidate(None, false), Some(root));
++    let evicted = c.evict(EvictionTarget { pages: 0, snapshots: 1 });
++    assert_eq!(evicted.retired[0].checkpoint, tool);
++    assert_eq!(c.lookup(&salted("a", 800)).unwrap().consumed_tokens, 64);
++    assert_eq!(c.lookup(&salted("b", 800)).unwrap().consumed_tokens, 0);
++    // Mandatory pressure still compacts the fallback, never the pinned reply.
++    assert_eq!(c.eviction_candidate(None, false), Some(root));
++    assert_eq!(c.lookup(&hist).unwrap().consumed_tokens, 256);
++}
++
++#[test]
+ fn pinned_and_idle_cached_pages_track_pins_compaction_and_eviction() {
+     let mut cache = cache();
+     assert_eq!(cache.stats().cached_pages, 0);
+diff -r a/helios/src/cache.rs b/helios/src/cache.rs
+--- a/helios/src/cache.rs
++++ b/helios/src/cache.rs
+@@ -98,6 +98,7 @@
+     accessed: u64,
+     role: RetentionRole,
+     preserve_boundary: bool,
++    turn_fallback_until: Option<u64>,
+     reused: bool,
+     prefill_ns: u64,
+     snapshot_backing_pages: usize,
+@@ -446,11 +447,14 @@
+         if miss == 0 {
+             return 0;
+         }
+-        let mult = if node.reused {
++        let mut mult = if node.reused {
+             REUSE_PRIORITY_MULTIPLIER
+         } else {
+             1
+         };
++        if node.child_count == 1 && node.turn_fallback_until.is_some_and(|end| self.clock <= end) {
++            mult *= REUSE_PRIORITY_MULTIPLIER;
++        }
+         let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
+         let density = u128::from(miss).saturating_mul(mult) / freed;
+         node.clock_base_l.saturating_add(density)
+@@ -520,6 +524,47 @@
+         Ok(())
+     }
+ 
++    /// A tool continuation may replay a reasoning block that disappears on the
++    /// next user turn. Prefer one earlier, still-rendered message boundary over
++    /// deeper tool snapshots. Only follow the completed checkpoint's actual
++    /// (salted) ancestry; stop at a fork, never search unrelated conversations.
++    pub(crate) fn prefer_turn_fallback(
++        &mut self,
++        completed: CheckpointId,
++        boundaries: &[usize],
++        reused: u64,
++        epoch: u64,
++    ) -> Result<()> {
++        let parent = self.checkpoint(completed)?.parent;
++        let mut cursor = Some(completed);
++        let mut later_boundary = false;
++        let mut fallback = None;
++        while let Some(id) = cursor {
++            let node = self.checkpoint(id)?;
++            if node.child_count > 1 {
++                break;
++            }
++            let end = node.prefix.consumed_tokens;
++            if node.ready && node.preserve_boundary && boundaries.binary_search(&(end as usize)).is_ok() {
++                // The completion path already refreshes the last checkpoint
++                // and its parent. A hit ending at the boundary itself is not
++                // evidence of continued replay through a reasoning block.
++                if later_boundary && Some(id) != parent && end < reused {
++                    fallback = Some(id);
++                }
++                later_boundary = true;
++            }
++            cursor = node.parent;
++        }
++        if let Some(id) = fallback {
++            self.touch(id, epoch)?;
++            // Two admission/retirement waves on eight lanes. This is neither
++            // a pin nor a reuse hit, and never bypasses mandatory reclamation.
++            self.nodes.get_mut(&id).unwrap().turn_fallback_until = Some(epoch.saturating_add(16));
++        }
++        Ok(())
++    }
++
+     pub fn publish_with_retention(
+         &mut self,
+         history: &PrefixHistory,
+@@ -657,6 +702,7 @@
+             accessed: use_epoch,
+             role,
+             preserve_boundary: false,
++            turn_fallback_until: None,
+             reused: inherited_reuse,
+             prefill_ns: cost.prefill_ns,
+             snapshot_backing_pages: cost.snapshot_backing_pages,
+diff -r a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -5217,6 +5217,19 @@
+             if let Some(parent) = parent {
+                 self.cache.touch(parent, epoch)?;
+             }
++            let completed = self.slots[handle.slot as usize].request.as_ref().unwrap();
++            if publish && completed.preserve_message_anchor
++                && !completed.defer_uneconomical_anchor
++                && completed.admission_reused_tokens > 0
++                && completed.message_boundaries.len() >= 2
++            {
++                self.cache.prefer_turn_fallback(
++                    id,
++                    &completed.message_boundaries,
++                    completed.admission_reused_tokens,
++                    epoch,
++                )?;
++            }
+             if self.track_publications {
+                 if let Some(parent) = parent {
+                     self.reused.push(self.cache.checkpoint(parent)?.prefix());
