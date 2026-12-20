@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Validate a Qwen4 A3B ModelOpt snapshot and link a local Hyperflare export view.
 
-Usage: qwen4_view.py [--checkpoint unbound|dealign|chiseled|swift] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
-Chiseled and Swift are normalized into separate directories; their n-gram table
-is kept at BF16 unless --ple-dtype fp8 is explicitly selected.
+Usage: qwen4_view.py [--checkpoint NAME] [--adapter DIR] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+Alternate sources are normalized into separate directories; their n-gram
+table is kept at BF16 unless --ple-dtype fp8 is explicitly selected.
 The caller owns the revision-keyed destination. An existing view is checked,
 not replaced. Tokenizer compatibility assets are exposed at the view root for
 Ignition's native tokenizer and prompt frontend; Hub Python is never linked.
 
-Every mode verifies the metadata and eleven shards against pinned SHA-256 digests.
+Every conversion verifies the metadata and shards against pinned SHA-256 digests.
 With --state, a private record in DIR/qwen4-view remembers each verified shard
 by device, inode, size, mtime_ns and ctime_ns, so an unchanged checkpoint is
 not read again on every launch. The record lives outside the snapshot and the
@@ -103,6 +103,14 @@ NORMALIZED_MANIFESTS = {
     ("chiseled", "fp8"): "2aadd00888fc87b277cae83d7a625cf7bc0f3a9244e2029aa84ac52543fbddd3",
     ("swift", "bf16"): "3c2334dd32c4cee840d1ead2844f67732c58884ef2b4f5f8b7752e8c0b11ca70",
     ("swift", "fp8"): "354eaa10b709d32c3cb58ae35478f9f3081bd773bdf3839aa78b54df239f40fa",
+    ("mako-pro", "bf16"): "49c6dfb97921e938eff61f9be9794f0b4c6ec023f66388411b3554fe46946f24",
+    ("mako-pro", "fp8"): "53afb67b4ae465980da0309c1914cb1c2f8a1f536c0941430a6bd479c38878af",
+    ("mako-speed", "bf16"): "091c707ff176bfe5899e078ec36e635fdd702618b49517e870ccae4e96a1b870",
+    ("mako-speed", "fp8"): "eb4bc2b615c57105b6cd50605345e36b23f65177882b6a0e9db5ad14ceef6c69",
+    ("qwen", "bf16"): "ae39f26692946178429dc0b1499e6f843ff989f1bcf5467b6dce04d13d122cc4",
+    ("qwen", "fp8"): "dc3b96fe2d470eed4473faa2d2e71b5b149581a7ee7cc5868b19334c8a7d6129",
+    ("omp", "bf16"): "ee5ed0e303aa0ad9a7bdaaa9dfe856011b7a1901bed94ae0d83387c310b148b1",
+    ("omp", "fp8"): "60caaccfda43fe44b5d27249af9392eb9a6d60be233262bcde1036fe29e5dfaf",
 }
 SAMPLES = {
     f"{EXPERT.format(0)}.0.gate_proj.weight": ("U8", [512, 1024]),
@@ -357,7 +365,9 @@ def prepare_view(snapshot, view, *, pins, check=False, state=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="qwen4_view.py")
-    parser.add_argument("--checkpoint", choices=(*MANIFESTS, "chiseled", "swift"), default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--checkpoint", choices=(*MANIFESTS, "chiseled", "swift", "qwen", "omp",
+                                                "mako-pro", "mako-speed"), default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--adapter", type=Path, help="verified OMP adapter snapshot (omp only)")
     parser.add_argument("--ple-dtype", choices=("bf16", "fp8"))
     parser.add_argument("--state", type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -368,6 +378,10 @@ def main(argv):
     args = parser.parse_args(argv)
     if len(args.paths) != (0 if args.list_files else 1 if args.snapshot_only else 2):
         parser.error("expected SNAPSHOT VIEW, --snapshot-only SNAPSHOT or --list-files")
+    if args.adapter and args.checkpoint != "omp":
+        parser.error("--adapter is only valid for the omp target")
+    if args.checkpoint == "omp" and not args.list_files and not args.adapter:
+        parser.error("--checkpoint omp requires --adapter")
     source = None
     if args.checkpoint in MANIFESTS:
         if args.ple_dtype == "bf16":
@@ -381,7 +395,12 @@ def main(argv):
             sys.modules["qwen4_view"] = sys.modules[__name__]
         from qwen4_convert import CHISELED, normalize
         from qwen4_swift import SWIFT
-        source = CHISELED if args.checkpoint == "chiseled" else SWIFT
+        if args.checkpoint in ("chiseled", "swift"):
+            source = CHISELED if args.checkpoint == "chiseled" else SWIFT
+        else:
+            from qwen4_bf16 import MAKO_PRO, MAKO_SPEED, OMP_PINS, QWEN, omp_source
+            source = {"qwen": QWEN, "omp": omp_source(args.adapter),
+                      "mako-pro": MAKO_PRO, "mako-speed": MAKO_SPEED}[args.checkpoint]
         pins = Pins(source.shards, source.assets)
     # Keep the download list and validated files in the same manifest.
     if args.list_files:
@@ -391,6 +410,13 @@ def main(argv):
     try:
         if source is not None:
             snapshot = args.paths[0].absolute()
+            if args.adapter:
+                try:
+                    verify_pins(args.adapter, state, OMP_PINS)
+                except IncompleteCheckpoint:
+                    # A missing adapter must not authorize fetching over a bad base.
+                    verify_pins(snapshot, state, pins)
+                    raise
             if args.snapshot_only:
                 verify_pins(snapshot, state, pins)
                 names = json_object(snapshot / INDEX)["weight_map"].values()

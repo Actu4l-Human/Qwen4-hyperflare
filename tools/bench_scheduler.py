@@ -270,6 +270,7 @@ def main():
     if not client._is_loopback(urlsplit(client.endpoint()).hostname):
         parser.error('use a dedicated local Flare endpoint')
     model, lanes = bp.preflight(args.decoders + 1)
+    sampling = client.sampling_summary({'temperature': 0.7}, metadata=client.model_sampling(model, lookup=True))
     before = histograms()
     rows = []
     with ThreadPoolExecutor(max_workers=args.decoders) as pool:
@@ -286,7 +287,7 @@ def main():
                    per_length_p50_s={n: s['newcomer_ttft_s']['p50'] for n, s in by_size.items()},
                    server_p95_upper_bounds=bounds)
     write_receipt(args.receipt, dict(schema='bench-scheduler-v2', model=client._one_line(model), lanes=lanes,
-                                    decoder_tokens=args.tokens,
+                                    decoder_tokens=args.tokens, sampling_summary=sampling,
                                     decoders=args.decoders, prompt_tokens=targets, seed=args.seed, reps=args.reps,
                                     arrival_after_deltas=args.arrival_after_deltas, stall_threshold_s=_seconds(STALL_NS),
                                     rows=rows, summary=summary, limitations={

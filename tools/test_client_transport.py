@@ -168,6 +168,23 @@ class TransportTest(unittest.TestCase):
                 self.assertIn('clamp', result.stderr)
                 self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None)])
 
+    def test_plain_and_smart_resume_only_the_requested_namespace_and_warn_on_default_clamps(self):
+        self.server.flare = {'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}}}
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'namespace')
+            salts = []
+            for tool in ('client.py', 'smart_client.py'):
+                result = self.tool(tool, '--cache-session', path, 'hello')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('clamp', result.stderr)
+                salt = self.server.last_post['cache_salt']
+                self.assertNotIn(salt, result.stderr + result.stdout)
+                salts.append(salt)
+            self.assertEqual(salts[0], salts[1])
+            self.assertEqual(self.tool('client.py', 'hello').returncode, 0)
+            self.assertNotIn('cache_salt', self.server.last_post)
+
     def test_cli_warns_about_clamps_without_rewriting_the_request(self):
         self.server.flare = {'sampling_ranges': {'temperature': {'min': .7, 'max': 1.0}}}
         result = self.tool('client.py', '--stream', '--temperature', '.1', 'hello')
@@ -215,10 +232,11 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(client.model_id(), self.server.model)
         self.assertEqual(client.model_sampling(), {})
         self.server.flare = {'sampling_ranges': {'temperature': {'min': .1, 'max': .3}}}
+        self.server.model = 'second-tenant'
         client.chat([], temperature=.2, strict_sampling=True)
         self.assertEqual(self.server.requests, [('/v1/models', 'Bearer ' + KEY, None),
                                                 ('/v1/models', None, None),
-                                                ('/v1/chat/completions', None, self.server.model)])
+                                                ('/v1/chat/completions', None, 'second-tenant')])
 
     def test_nonfinite_json_is_rejected_before_transport(self):
         path = '/v1/chat/completions'

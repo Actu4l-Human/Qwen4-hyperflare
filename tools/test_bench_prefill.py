@@ -222,15 +222,19 @@ class CacheDiagnosticsTests(unittest.TestCase):
         before = snapshot(b'flare_cache_hits_total 5\nflare_cache_misses_total 6\n'
                           b'flare_sampling_parameter_clamped_total{parameter="temperature"} 0\n'
                           b'flare_checkpoint_captures_total{role="message"} 30\n'
+                          b'flare_checkpoint_shared_prefix_skip_storage_total 5\n'
                           b'flare_checkpoint_anchor_reservations 9\n')
         after = snapshot(b'flare_cache_hits_total 5\nflare_cache_misses_total 1\n'
                          b'flare_sampling_parameter_clamped_total{parameter="temperature"} 0\n'
                          b'flare_checkpoint_captures_total{role="message"} 32\n'
+                         b'flare_checkpoint_shared_prefix_skip_storage_total 8\n'
                          b'flare_checkpoint_anchor_reservations 4\n')
         delta = bench.metric_deltas(before, after)
         self.assertEqual((delta['cache_hits'], delta['cache_misses'], delta['reused_tokens']), (0, None, 0))
         self.assertEqual((delta['sampling_clamped_temperature'], delta['sampling_clamped_top_p']), (0, None))
         self.assertEqual(delta['checkpoint_captures_message'], 2)
+        self.assertEqual(delta['checkpoint_shared_prefix_skip_storage'], 3)
+        self.assertIsNone(delta['checkpoint_shared_prefix_restores'])
         self.assertNotIn('checkpoint_anchor_reservations', delta)
 
 

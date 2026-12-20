@@ -250,8 +250,6 @@ def main(argv=None):
         summary = summarize(rows)
         complete = error is None and all(row['status'] not in ('request_error', 'timeout') for row in rows)
         sampling_summary = client.sampling_summary(bench_tasks.SAMPLING, metadata=metadata)
-        # The actual sampling seed is per row; the root seed is not a sampler setting.
-        del sampling_summary['seed']
         result = dict(version=1, workload='synthetic-graded-repair-loop', seed=args.seed, cases=list(cases),
                       planned_attempts=len(cases) * args.reps, repetitions=args.reps, effort=args.effort,
                       thinking_token_budget=budget, max_tokens=args.max_tokens,

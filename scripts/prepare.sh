@@ -8,6 +8,12 @@ source ./scripts/config.sh
 hub="$HF_CACHE/hub"
 snapshot="$hub/models--${PINNED_MODEL//\//--}/snapshots/$PINNED_REVISION"
 view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
+adapter_args=()
+if [[ $QWEN4_TARGET == omp ]]; then
+  view+="-omp-$OMP_REVISION"
+  adapter="$hub/models--${OMP_ADAPTER//\//--}/snapshots/$OMP_REVISION"
+  adapter_args=(--adapter "$adapter")
+fi
 if [[ $QWEN4_TARGET != unbound ]]; then view+="-ple-$PLE_DTYPE"; fi
 if (( PARALLEL == 1 )); then
   [[ ${PACKED_PREFILL:-0} == 0 ]] || die 'PACKED_PREFILL requires PARALLEL >= 2'
@@ -54,8 +60,26 @@ if [[ $FLARE_PROFILE != mtp ]]; then
                --online-mxfp8-scope "$scope" --draft-head-quantization nvfp4)
   if [[ $FLARE_PROFILE == dflash2-head ]]; then export_cmd+=(--target-head-quantization mxfp8); fi
   if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
+  if [[ $DFLASH_DRAFTER == agent-merge ]]; then
+    merge_repo=ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge
+    merge_rev=12bf66bee23b4d766aff8561c7956492831a5c85
+    merge_name=DFlash2-Qwen4-35B-A3B-Agent-Merge-bf16.gguf
+    merge_view="$HF_CACHE/hyperflare-qwen4/agent-merge-$merge_rev"
+  fi
   if [[ $PREFILL_CHUNK_SIZE != 4096 ]]; then export_cmd+=(--prefill-chunk-size "$PREFILL_CHUNK_SIZE"); fi
   if [[ $batch_packed == 1 ]]; then export_cmd+=(--packed-prefill); fi
+  case $recipe_variant in
+    hybrid-experts) export_cmd+=(--force-moe-decode-a16) ;;
+    replay) export_cmd+=(--gdn-replay) ;;
+    vision-embeddings) export_cmd+=(--vision-embedding-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
+    hybrid-draft)
+      if [[ -n ${FLARE_QWEN4_DRAFT_TRACE:-} ]]; then
+        export_cmd+=(--dflash2-draft-trace)
+      else
+        export_cmd+=(--dflash2-hybrid-draft "$DFLASH_HYBRID")
+        if [[ -n ${DFLASH_CUTOFF_MODEL:-} ]]; then export_cmd+=(--dflash2-cutoff-model "$DFLASH_CUTOFF_MODEL"); fi
+      fi ;;
+  esac
   if [[ $KV_CACHE_FORMAT != fp8 ]]; then export_cmd+=(--kv-cache-format "$KV_CACHE_FORMAT"); fi
 else
   export_cmd+=(--mtp-expert-quantization nvfp4)
@@ -66,6 +90,8 @@ if [[ $DRY_RUN == 1 ]]; then
     export_cmd+=(--config "$STATE_DIR/<temporary-export-config>")
   fi
   log "Would verify $PINNED_MODEL@$PINNED_REVISION in $snapshot (HF_HUB_OFFLINE=$HF_HUB_OFFLINE)"
+  if [[ $QWEN4_TARGET == omp ]]; then log "Would verify and merge $OMP_ADAPTER@$OMP_REVISION"; fi
+  if [[ $DFLASH_DRAFTER == agent-merge ]]; then log "Would verify and convert $merge_repo@$merge_rev"; fi
   printf 'Would run:'; printf ' %q' "${export_cmd[@]}"; printf '\n'
   log "Would record the exported model.safetensors path in $CORE_MARKER"
   exit 0
@@ -108,11 +134,13 @@ download() {
 checkpoint_view() {
   if [[ $QWEN4_TARGET == unbound ]]; then
     "$launcher_python" -I scripts/qwen4_view.py "$@"
+  elif [[ $QWEN4_TARGET == eidonix ]]; then
+    "$launcher_python" -IB scripts/qwen4_eidonix.py "$@"
   else
     # Conversion uses the locked exporter environment, not the OS Python.
     local python="${ignition%/*}/python"
     [[ -x $python ]] || { echo 'Alternate targets require Python beside IGNITION_BIN' >&2; return 2; }
-    "$python" -IB scripts/qwen4_view.py --checkpoint "$QWEN4_TARGET" --ple-dtype "$PLE_DTYPE" "$@"
+    "$python" -IB scripts/qwen4_view.py --checkpoint "$QWEN4_TARGET" --ple-dtype "$PLE_DTYPE" "${adapter_args[@]}" "$@"
   fi
 }
 if verification=$(checkpoint_view --state "$STATE_DIR" "$snapshot" "$view" 2>&1); then
@@ -124,8 +152,23 @@ else
   [[ $status == 1 ]] || exit "$status"
   files=$(checkpoint_view --list-files)
   mapfile -t assets <<< "$files"
+  if [[ $QWEN4_TARGET == omp ]]; then
+    download "$OMP_ADAPTER" "$OMP_REVISION" adapter_config.json adapter_model.safetensors
+  fi
   download "$PINNED_MODEL" "$PINNED_REVISION" "${assets[@]}"
   checkpoint_view --state "$STATE_DIR" "$snapshot" "$view"
+fi
+
+if [[ $DFLASH_DRAFTER == agent-merge ]]; then
+  if [[ -e $merge_view || -L $merge_view ]]; then
+    "$launcher_python" -IB scripts/qwen4_merge.py --check "$merge_view"
+  else
+    gguf="$hub/models--${merge_repo//\//--}/snapshots/$merge_rev/$merge_name"
+    if [[ ! -e $gguf && ! -L $gguf ]]; then download "$merge_repo" "$merge_rev" "$merge_name"; fi
+    [[ -f $gguf ]] || die 'Agent-Merge requires its pinned BF16 GGUF'
+    "$launcher_python" -IB scripts/qwen4_merge.py "$gguf" "$merge_view"
+  fi
+  export HF_HUB_CACHE="$hub"
 fi
 
 if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then

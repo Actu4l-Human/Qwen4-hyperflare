@@ -1,3 +1,14 @@
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -1029,7 +1029,7 @@
+ #[derive(Clone, Debug, Args)]
+ #[command(
+     args_override_self = true,
+-    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults."
++    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults.\n\nFLARE_QWEN4_DRAFT_TRACE: run ID for qwen4_draft_v1 confidence logs on a trace-enabled core. Only cache salts prefixed with qwen4-draft-v1: opt in."
+ )]
+ pub struct Run {
+     /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
 --- a/helios/src/model.rs
 +++ b/helios/src/model.rs
 @@ -431,6 +431,8 @@
@@ -9,13 +20,15 @@
  pub fn validate_completion(
      config: &ModelConfig,
      contract: &contract::GraphContract,
-@@ -440,7 +442,15 @@
+@@ -440,7 +442,17 @@
      if ((record.status == 1 || record.status == 2)
          && record.token_id >= config.contract.vocabulary as i64)
          || record.vector.as_ref().is_some_and(|v| {
 -            v.model_reserved != -1
 +            let reserved_valid = v.model_reserved == -1
-+                || (config.model_id == "Qwen4-35B-A3B"
++                || (matches!(config.model_id.as_str(),
++                        "Qwen4-35B-A3B" |
++                        "nokeepai-Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1f7840a408eb57cc64f5460ef07f2")
 +                    && config.contract.vocabulary == 248_320
 +                    && kind == GraphKind::Speculative
 +                    && matches!(record.status, 1 | 2)
@@ -143,7 +156,7 @@
  
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
-@@ -4791,6 +4791,36 @@
+@@ -4791,6 +4791,39 @@
                      if let Some(vector) = record.vector.as_ref() {
                          let offered =
                              (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
@@ -158,7 +171,10 @@
 +                                    })
 +                                })
 +                            });
-+                            if let Some(run) = TRACE_RUN.as_ref() {
++                            if let Some(run) = TRACE_RUN.as_ref()
++                                && self.active(lane.request).and_then(|a| a.incoming.prompt.cache_salt())
++                                    .is_some_and(|salt| salt.starts_with("qwen4-draft-v1:"))
++                            {
 +                                let scheduled = lane.tokens.saturating_sub(1);
 +                                if offered <= scheduled && scheduled <= 7 {
 +                                    let peaks: Vec<_> = (0..offered)

@@ -50,6 +50,13 @@ if a[-1] == '--help':
     if not new_runtime:
         for flag in legacy:
             print(f'      {flag} <VALUE>')
+    if not os.getenv('NO_PREFIX_DISK'):
+        for suffix in ('disk', 'memory', 'max-age', 'disk-limit'):
+            print('      --prefix-cache-' + suffix + ' <VALUE>')
+    if os.getenv('SHARED_CUTS'):
+        print('      --shared-prefix-checkpoints')
+    if os.getenv('VISION_ROWS'):
+        print('      --vision-embedding-cache-entries <N>')
     if os.getenv('COALESCE_SUPPORT'):
         print('      --scheduler-prefix-coalesce-max-wait-ms <MS>')
     sys.exit(0)
@@ -186,6 +193,79 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertIn('--verify-weights', cmd)
         self.assertNotIn('--dangerously-approve-key', cmd)
         self.assertFalse(self.state.exists())
+
+    def test_nvme_prefix_cache_is_private_bounded_reusable_and_opt_in(self):
+        self.addCleanup(self.invoke, stop=True)
+        config = self.root / '.env'
+        config.write_text('PREFIX_CACHE_DISK_GIB=3\nPREFIX_CACHE_MAX_AGE_SECONDS=7200\n')
+        plan = shlex.split(self.invoke('--dry-run').splitlines()[-1])
+        directory = Path(plan[plan.index('--prefix-cache-disk') + 1])
+        self.assertEqual(directory.parent, self.state)
+        self.assertFalse(self.state.exists())
+        self.invoke()
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        control = json.loads(self.record.read_text())
+        command = control['command']
+        for flag, limit in (('disk-limit', '3G'), ('memory', '0'), ('max-age', '7200s')):
+            self.assertEqual(command[command.index('--prefix-cache-' + flag) + 1], limit)
+        self.invoke()
+        self.assertEqual(json.loads(self.record.read_text())['pid'], control['pid'])
+        self.invoke(PREFIX_CACHE_DISK_GIB='2', ok=False, errors=('restart',))
+        self.invoke(stop=True)
+        self.invoke()
+        self.assertTrue(directory.is_dir())
+        config.unlink()
+        self.invoke('restart')
+        command = json.loads(self.record.read_text())['command']
+        self.assertNotIn('--prefix-cache-disk', command)
+        self.assertEqual(command[command.index('--prefix-cache-disk-limit') + 1], '0')
+        self.assertTrue(directory.is_dir())
+
+    def test_interrupted_first_cache_publication_leaves_the_next_start_recoverable(self):
+        from unittest.mock import patch
+        import qwen4_service as service
+        path = self.root / 'cache'
+        with patch.object(Path, 'touch', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                service.ensure_cache_directory(path)
+        self.assertFalse(path.exists())
+        service.ensure_cache_directory(path)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((path / '.qwen4-prefix-store').is_file())
+
+    def test_cache_preflight_rejects_public_or_foreign_storage_without_stopping(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        serving = self.record.read_bytes()
+        key = self.root / 'key'
+        key.write_text('private-test-key')
+        key.chmod(0o600)
+        settings = {'PREFIX_CACHE_DISK_GIB': '2'}
+        for bad in ({'PREFIX_CACHE_DISK_GIB': '0.5'}, {'PREFIX_CACHE_DISK_GIB': '-1'},
+                    {'PREFIX_CACHE_MAX_AGE_SECONDS': 'off'}, {'PREFIX_CACHE_MAX_AGE_SECONDS': '0'},
+                    {'HOST': '0.0.0.0', 'FLARE_API_KEY_FILE': str(key)}, {'NO_PREFIX_DISK': '1'}):
+            with self.subTest(bad=bad):
+                self.invoke('restart', **(settings | bad), ok=False, errors=('PREFIX_CACHE',))
+                self.assertEqual(self.record.read_bytes(), serving)
+        cmd = shlex.split(self.invoke('--dry-run', **settings).splitlines()[-1])
+        directory = Path(cmd[cmd.index('--prefix-cache-disk') + 1])
+        other = self.root / 'unrelated'
+        other.mkdir(mode=0o700)
+        directory.symlink_to(other, target_is_directory=True)
+        self.invoke('restart', **settings, ok=False, errors=('prefix cache',))
+        self.assertEqual(list(other.iterdir()), [])
+        directory.unlink()
+        directory.mkdir(mode=0o700)
+        (directory / 'other.ckpt').write_text('preserve')
+        self.invoke('restart', **settings, ok=False, errors=('prefix cache',))
+        self.assertEqual((directory / 'other.ckpt').read_text(), 'preserve')
+        self.assertEqual(self.record.read_bytes(), serving)
+        directory.rename(self.root / 'unowned')
+        self.invoke('restart', **settings)
+        after = self.record.read_bytes()
+        directory.chmod(0o755)
+        self.invoke('restart', **settings, ok=False, errors=('prefix cache',))
+        self.assertEqual(self.record.read_bytes(), after)
 
     def test_dotenv_is_literal_and_cannot_override_exported_values(self):
         marker = self.root / 'unexpected'
@@ -715,6 +795,23 @@ shutil.copy2({str(flare)!r}, path)
                     PARALLEL='8', PREFIX_COALESCE_MS='5000', errors=('PREFIX_COALESCE_MS',))
         self.assertFalse(activity.exists())
         self.assertFalse(self.record.exists())
+
+    def test_checkpoint_and_encoder_options_require_capable_local_runtimes_before_restart(self):
+        self.addCleanup(self.invoke, stop=True)
+        settings = dict(FIXTURE_FLARE_VERSION='0.7.7', FLARE_PRESET='agent', PARALLEL='8', CAPACITY='8')
+        self.invoke(**settings)
+        original = self.record.read_text()
+        for name, value in [('SHARED_PREFIX_CHECKPOINTS', '1'), ('VISION_EMBEDDING_CACHE_ENTRIES', '4'),
+                            ('FLARE_QWEN4_DRAFT_TRACE', 'train-01')]:
+            self.invoke('restart', **settings, **{name: value}, ok=False, errors=(name,))
+            self.assertEqual(self.record.read_text(), original)
+            self.invoke('--dry-run', **settings, FLARE_BIN='', **{name: value}, ok=False, errors=('FLARE_BIN',))
+        self.invoke('restart', **settings, SHARED_PREFIX_CHECKPOINTS='1', SHARED_CUTS='1')
+        self.assertIn('--shared-prefix-checkpoints', json.loads(self.record.read_text())['command'])
+        active = self.record.read_text()
+        self.invoke('restart', FLARE_QWEN4_GDN_REPLAY='1', ok=False, errors=('preparation metadata',))
+        self.assertEqual(self.record.read_text(), active)
+        self.invoke('--dry-run', SHARED_PREFIX_CHECKPOINTS='on', ok=False, errors=('SHARED_PREFIX_CHECKPOINTS',))
 
     def test_prefix_wait_requires_capable_runtime_before_replacing_a_live_process(self):
         self.addCleanup(self.invoke, stop=True)

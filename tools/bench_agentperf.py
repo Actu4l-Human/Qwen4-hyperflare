@@ -174,7 +174,8 @@ def endpoint_metadata(url, model):
         match = re.fullmatch(r'v?(0\.7\.[57])(?:[+-][a-zA-Z0-9._-]+)?', reported)
         if match:
             version = match[1]
-    return card['id'], context, version
+    metadata = card.get('flare') if sum(c['id'] == card['id'] for c in valid_cards) == 1 else None
+    return card['id'], context, version, metadata
 
 
 def stream_lines(reads):
@@ -389,7 +390,7 @@ def main(argv=None):
                 tasks = tasks[:1]
             traces = [(task, load_trace(directory, task)) for task in tasks]
             url = f'http://127.0.0.1:{args.port}'
-            model, context, version = endpoint_metadata(url, args.model)
+            model, context, version, metadata = endpoint_metadata(url, args.model)
             required_context = max(task.context for task in tasks)
             if not args.smoke and context is not None and context < required_context:
                 raise BenchError(f'advertised context is below the selected workload requirement ({required_context} tokens)')
@@ -399,6 +400,7 @@ def main(argv=None):
             receipt.update(kind='flare-agentperf-replay', canonical_score=False, engine_version=version,
                            context_tokens=context, required_context_tokens=required_context, smoke=args.smoke,
                            output_token_policy=policy, sampling=dict(SAMPLING, seed=args.seed), tool_mode='none',
+                           sampling_summary=client.sampling_summary(dict(SAMPLING, seed=args.seed), metadata=metadata),
                            tool_execution=False, namespace=('explicit_prefix' if args.cache_namespace else 'fresh_prefix'))
             total, per_task = [], []
             started = time.perf_counter()

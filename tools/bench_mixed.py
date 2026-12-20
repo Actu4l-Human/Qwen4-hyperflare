@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import random
+import secrets
 import statistics
 import threading
 import time
@@ -39,6 +40,7 @@ PANELS = {
     'screen': (4, (8,), ('media', 'mixed', 'text', 'stills')),
 }
 KINDS = {'stills': 'image', 'clips': 'video', 'scans': 'pdf'}
+SAMPLING = dict(temperature=0.7, top_p=0.95, top_k=20)
 
 
 def schedule(panel, seed):
@@ -83,12 +85,13 @@ def inputs(rep, mode, index, n, media, seed):
             yield [text(tag), *parts, text('\n' + case.question)], case, sha, sample
 
 
-def ask(messages, limit, seed, timeout=300):
+def ask(messages, limit, seed, timeout=300, *, salt=None):
+    scope = {} if salt is None else {'cache_salt': salt}
     return bench_prefill.server_call(client.chat, messages, max_tokens=limit, seed=seed, timeout=timeout,
-                                     stream=True, temperature=0.7, top_p=0.95, top_k=20)
+                                     stream=True, **SAMPLING, **scope)
 
 
-def burst(pool, group, rep, mode, n):
+def burst(pool, group, rep, mode, n, *, salt=None):
     started = None
 
     def release():
@@ -103,7 +106,7 @@ def burst(pool, group, rep, mode, n):
         messages = [dict(role='user', content=body)]
         gate.wait()
         submitted = time.perf_counter()
-        reply = ask(messages, 96 if case else 192, sample)
+        reply = ask(messages, 96 if case else 192, sample, salt=salt)
         finished = time.perf_counter()
         row = bench_media.measurements(reply, 0, images)
         if (type(row['output_tokens']) is not int or row['output_tokens'] <= 0 or bool(case) != bool(images)
@@ -184,18 +187,23 @@ def main():
     parser.add_argument('--panel', choices=(*PANELS, 'context'), required=True)
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--seed', type=int)
+    parser.add_argument('--shared-namespace', action='store_true',
+                        help='one fresh, explicit cache salt across this trusted synthetic full/screen panel')
     args = parser.parse_args()
     if not client._is_loopback(urlsplit(client.endpoint()).hostname):
         parser.error('use a dedicated loopback Flare server')
     if args.receipt.exists() or args.receipt.is_symlink():
         parser.error('choose a new receipt path')
     context = args.panel == 'context'
+    if context and args.shared_namespace:
+        parser.error('--shared-namespace applies to full and screen only')
     seed = args.seed if args.seed is not None else (72295 if context else 9308)
     if not 0 <= seed < 2**31 - 1000:
         parser.error('seed must be a nonnegative 31-bit number with room for offsets')
     model, lanes = bench_prefill.preflight(1 if context else 8)
     rows = []
     receipt = dict(schema='flare-mixed-v1', panel=args.panel, seed=seed, model=model, lanes=lanes,
+                   sampling_summary=client.sampling_summary(SAMPLING, metadata=client.model_sampling(model, lookup=True)),
                    complete=False, rows=rows)
     write_receipt(args.receipt, receipt)
     if context:
@@ -209,10 +217,15 @@ def main():
     else:
         prepared = [fixtures(seed + i) for i in range(PANELS[args.panel][0])]
         ask([dict(role='user', content='Give three properties of copper.')], 96, 1)
+        salt = secrets.token_hex(16) if args.shared_namespace else None
+        receipt['shared_namespace'] = args.shared_namespace
+        before = bench_prefill.require_idle(previous_burst=True)
         with ThreadPoolExecutor(max_workers=8) as pool:
             for rep, mode, index, n in schedule(args.panel, seed):
                 group = list(inputs(rep, mode, index, n, prepared[rep], seed))
-                rows.append(burst(pool, group, rep, mode, n))
+                rows.append(burst(pool, group, rep, mode, n, salt=salt))
+        after = bench_prefill.require_idle(previous_burst=True)
+        receipt['server_counter_deltas'] = bench_prefill.metric_deltas(before, after)
         receipt.update(summary=list(aggregate(rows)), total_burst_s=sum(b['wall_s'] for b in rows))
         print(json.dumps(receipt['summary'], indent=2))
         passed = all(b['correct'] == b['graded'] for b in rows)

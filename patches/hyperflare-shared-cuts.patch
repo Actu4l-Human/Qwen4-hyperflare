@@ -1307,6 +1307,19 @@
              });
          }
          accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
+@@ -1640,7 +1713,11 @@
+ 
+     pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
+-        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
++        // A speculative split can select a smaller graph before the final
++        // storage check. Do not pay for that split if the fork cannot fit.
++        let quote_storage = request.checkpoints.shared_cut
++            .is_some_and(|cut| cut > Self::prefill_cursor(request));
++        let (accounting, _, _) = self.checkpoint_selection_cached(request, quote_storage);
+         self.next_checkpoint_cut(request, &accounting)
+     }
+ 
+     pub(super) fn checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
 @@ -1670,7 +1743,7 @@
              if !kind.is_prefill() {
                  continue;
@@ -1548,7 +1561,7 @@
 +        execute(&mut s, h, GraphKind::Init, 0);
 +        s.request_mut(h).unwrap().checkpoints.set_shared_cut(Some(256));
 +        let request = s.request(h).unwrap();
-+        assert_eq!(s.estimated_checkpoint_cut(request), Some(256));
++        assert_eq!(s.estimated_checkpoint_cut(request), Some(512));
 +        assert_eq!(s.checkpoint_cut(request), Some(512));
 +        assert_eq!(s.stats().checkpoint_shared_prefix_skip_storage, 0);
 +        let plan = s.plan().unwrap();

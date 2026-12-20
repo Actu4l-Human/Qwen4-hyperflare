@@ -27,6 +27,8 @@ RUNTIMES = {'runtime': ('flare', '0.7.5'), 'runtime-0.7.7': ('flare-0.7.7', '0.7
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
 KERNELS = {
+    'exporter-gb10-dec19': ('b0e67f2f8c58be337a13abf65f81694fd95370a9',
+                            '5e16cc7c712fd90789a121763959b9072693335f131aa4269feedcd9f342918e'),
     'exporter-qsa': ('6ef5eec05c32efae57d29138401d9c89e6d78ccb',
                      '6ae4bc1617b24e933c39c83417fc18156eec34aef181d61eaf3e4e99584e329d'),
     'exporter-gb10': (GB10, '7435a70b45192b94b08cb7a6ef6b112504f08ac926df6f964727794a4c57391b'),
@@ -41,10 +43,13 @@ EXPORTERS = {
     'exporter-packed': ('packed', 'drafters'),
     'exporter-nvfp4-kv': ('nvfp4-kv',),
     'exporter-next': NEXT,
+    **{f'exporter-next-{name}': (*NEXT, name) for name in
+       ('agent-merge', 'hybrid-experts', 'replay', 'hybrid-draft', 'vision-embeddings', 'layer-pacing')},
     'exporter-next-hc': NEXT,
     'exporter-next-accurate': (*NEXT, 'accuracy'),
     'exporter-next-accurate-hc': (*NEXT, 'accuracy'),
-    **{component: ('drafters',) for component in KERNELS},
+    **{component: ('packed', 'drafters') if component == 'exporter-gb10-dec19' else ('drafters',)
+       for component in KERNELS},
 }
 COMPONENTS = (*RUNTIMES, *EXPORTERS)
 INPUTS = {
@@ -54,6 +59,12 @@ INPUTS = {
     'patches/hyperflare-qwen4-drafters.patch': '0061a3eab543997b1c7e542c308e97fe84f3b2d2a49a550a0fba3b6d10874eb7',
     'patches/hyperflare-qwen4-packed.patch': 'a785efacf09b220dbe32bf81189908fd7db951c5229333646541db6136f32232',
     'patches/hyperflare-qwen4-next.patch': 'ce262326ad3f2591091da58ab1f99c3847111cf8465a3e49ec8b70fd2e18605b',
+    'patches/hyperflare-qwen4-agent-merge.patch': '7e45a9512005e0e28643aeb5d12423256011417374d596a6b73a2b66c967ac1c',
+    'patches/hyperflare-qwen4-hybrid-experts.patch': '5e6b20ff21eb5f4ce1e2b04815af9e550c6465aca4cbb166e2105a4ae18014f9',
+    'patches/hyperflare-qwen4-replay.patch': 'fc135ce5369a53a78f1fd3e8341bf6e248c689db488d668bfc90d6eb752471dc',
+    'patches/hyperflare-qwen4-hybrid-draft.patch': '936c7dbbea51aa51ef9a4d3c8a4b162285492b9f74a6e6f3058ccc4033571a93',
+    'patches/hyperflare-qwen4-vision-embeddings.patch': '83a8a39ea6a68f2ae35ace2235dcd87680ccb9095649785e68d234e63a342403',
+    'patches/hyperflare-qwen4-layer-pacing.patch': '5abba04b55af324d022c00360179df665e80a5d5e0e34e55ee142afe2c3db212',
     'patches/hyperflare-qwen4-native.patch': 'edd16443569dc9863d448a38e7feb69ba86372ca9a52299dfc304fd003d8c037',
     'patches/hyperflare-qwen4-accuracy.patch': 'da3bcd82630782ce0efa390d9422b8e8d29fdad3173acb48da07906fe32ff549',
     'patches/flashinfer-qwen4-four-warps.patch': '6acd2f387e858c260e183544739c5d27c89ae5cb84049cb9a0c087232c208e47',

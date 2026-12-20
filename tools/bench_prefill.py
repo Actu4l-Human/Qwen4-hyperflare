@@ -48,6 +48,11 @@ PROMETHEUS_COUNTERS = {
         "message_checkpoints", "prompt_checkpoints", "snapshot_evictions", "checkpoint_extra_work_nanoseconds",
         "host_cache_lookups", "host_cache_hits", "host_cache_stored", "host_cache_fetched",
         "host_cache_fetch_failed", "device_kv_pages_demoted", "device_kv_pages_promoted",
+        "host_cache_store_failed", "host_cache_bytes_in", "host_cache_bytes_out",
+        "vision_embedding_cache_hits", "vision_embedding_cache_misses", "vision_embedding_cache_evictions",
+        "checkpoint_shared_prefix_candidates", "checkpoint_shared_prefix_captures",
+        "checkpoint_shared_prefix_restores", "checkpoint_shared_prefix_promotions",
+        "checkpoint_shared_prefix_skip_storage",
     )},
     **{f'checkpoint_captures_total{{role="{role}"}}': f"checkpoint_captures_{role}"
        for role in ("anchor", "message", "endpoint")},
@@ -702,6 +707,8 @@ def main():
     try:
         model, lanes = preflight(args.clients, allow_queue=args.allow_queue)
         receipt["server"] = {"model": client._one_line(model), "advertised_max_concurrency": lanes}
+        receipt["sampling_summary"] = client.sampling_summary(receipt["settings"],
+                                                               metadata=client.model_sampling(model, lookup=True))
         if args.clients > lanes:
             print(f"Queued burst: {args.clients} clients, {lanes} advertised lanes")
         if args.calibrate:

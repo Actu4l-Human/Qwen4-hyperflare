@@ -195,6 +195,9 @@ def counter_delta(before, after):
     return out
 
 
+SAMPLING = dict(temperature=0.7, top_p=0.95, top_k=20)
+
+
 def run_cases(args, rows):
     client.model_id()  # Preflight discovery is outside timed chat requests.
     rng = random.Random(args.seed)
@@ -204,14 +207,14 @@ def run_cases(args, rows):
             ('tools', messages, 256, 'required', grade_tools, calls),
             ('edit_replay', messages + replay, 384, 'none', grade_edit, edit),
         ):
-            request = dict(messages=history, max_tokens=budget, temperature=0.7, top_p=0.95, top_k=20,
+            request = dict(messages=history, max_tokens=budget, **SAMPLING,
                            seed=rng.getrandbits(32), thinking=False, stream=True, tools=TOOLS,
                            tool_choice=choice, parallel_tool_calls=len(calls) > 1)
             # Fixture generation and both seeds still advance. Never replace
             # a failed sample or condition a replay on the generated answer.
             if 2 * i + int(phase == 'edit_replay') < args.skip_turns:
                 continue
-            row = dict(case=i + 1, kind=kind, phase=phase,
+            row = dict(case=i + 1, kind=kind, phase=phase, seed=request['seed'],
                        request_sha256=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest())
             rows.append(row)
             before = counters() if args.metrics else None
@@ -275,6 +278,7 @@ def main(argv=None):
                            valid_turns=sum(bool(r.get('valid')) for r in rows), exact_turns=sum(bool(r.get('exact')) for r in rows))
             json.dump(dict(version=VERSION, workload='synthetic-agent-replay', seed=args.seed, cases=args.cases,
                            skipped_turns=args.skip_turns, failed_requests=errors,
+                           sampling_summary=client.sampling_summary(SAMPLING, metadata=client.model_sampling()),
                            complete=not failed, error='request-failed' if failed else None, metrics_enabled=args.metrics,
                            summary=summary, rows=rows), file, indent=2, allow_nan=False)
             file.write('\n')

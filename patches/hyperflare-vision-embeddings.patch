@@ -598,7 +598,7 @@
 +            if used.replay && success {
 +                self.metrics.vision_embedding_hits.fetch_add(1, Ordering::Relaxed);
 +            }
-+            self.vision_embedding_cache.as_mut().unwrap().1.finish(used.row, success);
++            self.vision_embedding_cache.as_mut().unwrap().1.finish(used.row, used.replay, success);
 +            self.vision_embedding_in_flight = None;
 +        }
          if let Some(audio_variant) = audio_variant
@@ -860,10 +860,10 @@
 +        Some((row, empty.is_none()))
 +    }
 +
-+    pub(super) fn finish(&mut self, row: usize, success: bool) {
++    pub(super) fn finish(&mut self, row: usize, replay: bool, success: bool) {
 +        debug_assert!(self.busy[row]);
 +        self.busy[row] = false;
-+        if !success {
++        if !replay && !success {
 +            self.rows[row] = None;
 +        }
 +        if self.rows[row].is_some() {
@@ -921,14 +921,14 @@
 +        let target = key(1, 2, 256);
 +        assert_eq!(cache.reserve(target), Some((0, false)));
 +        assert_eq!(cache.lookup(target), None, "uncompleted outputs cannot be reused");
-+        cache.finish(0, true);
++        cache.finish(0, false, true);
 +        for other in [key(2, 2, 256), key(1, 3, 256), key(1, 2, 1024)] {
 +            assert_eq!(cache.lookup(other), None);
 +        }
 +        assert_eq!(cache.lookup(target), Some(0));
 +        assert_eq!(cache.lookup(target), None, "active cache rows cannot be leased twice");
-+        cache.finish(0, true);
-+        assert_eq!(cache.lookup(target), Some(0));
++        cache.finish(0, true, false);
++        assert_eq!(cache.lookup(target), Some(0), "a stale reader cannot corrupt a published embedding");
 +    }
 +
 +    #[test]
@@ -938,10 +938,10 @@
 +        assert_eq!(cache.reserve(a), Some((0, false)));
 +        assert_eq!(cache.reserve(b), Some((1, false)));
 +        assert_eq!(cache.reserve(c), None);
-+        cache.finish(0, true);
++        cache.finish(0, false, true);
 +        assert_eq!(cache.reserve(c), Some((0, true)));
-+        cache.finish(0, false);
-+        cache.finish(1, true);
++        cache.finish(0, false, false);
++        cache.finish(1, false, true);
 +        assert_eq!(cache.lookup(a), None);
 +        assert_eq!(cache.lookup(c), None);
 +        assert_eq!(cache.lookup(b), Some(1));
@@ -954,7 +954,7 @@
 +        assert_eq!(cache.reserve(a), Some((0, false)));
 +        cache.clear();
 +        assert_eq!(cache.reserve(a), None);
-+        cache.finish(0, true);
++        cache.finish(0, false, true);
 +        assert_eq!(cache.lookup(a), None);
 +        assert_eq!(cache.reserve(a), Some((0, false)));
 +    }

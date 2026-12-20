@@ -16,6 +16,7 @@ import hashlib
 from inspect import signature
 import json
 import mmap
+import os
 from pathlib import Path
 from random import Random
 from statistics import median
@@ -328,8 +329,7 @@ def prepared_roles(torch, args):
         with phase(progress, 'Prepare kernels') as stage:
             session.tune(show_progress=True, console=stage.console)
         workspace.release_preparation()
-        session.freeze()
-        yield arrival, background, g
+        yield arrival, background, g, session
 
 
 def statistics_ms(values):
@@ -426,9 +426,13 @@ def main(argv=None):
     if not 1 <= args.arrival_decode_steps <= 16 or not 1 <= args.rounds <= 10:
         parser.error('arrival-decode-steps must be in [1,16] and rounds in [1,10]')
 
+    # Dynamic atomic MoE reductions can change even unsliced argmax paths.
+    # Fix the reduction policy before importing the kernel registry, in this
+    # standalone process only. This is not a release-core performance claim.
+    os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] = '1'
     import torch
 
-    with prepared_roles(torch, args) as (arrival, background, g):
+    with prepared_roles(torch, args) as (arrival, background, g, session):
         trials = {'whole': []}
         whole = LayerPacing(g.num_hidden_layers, 0)
         sliced = LayerPacing(g.num_hidden_layers, args.layers_per_slice)
@@ -441,8 +445,13 @@ def main(argv=None):
         background_prompts = [tuple(rng.randrange(256, 12000) for _ in range(args.decode_prompt_tokens))
                               for _ in range(args.decode_streams)]
         # Warm every actual prompt/decode shape once, outside measurement.
+        reference = {}
         for name in trials:
-            trial(torch, arrival, background, args, schedulers[name], long_prompt, background_prompts)
+            _, arrived, decoded = trial(torch, arrival, background, args, schedulers[name], long_prompt, background_prompts)
+            reference[name] = (arrived, decoded)
+        # SM121 PDL combines specialize on the first real decode. Freeze
+        # only after warmup so timed trials cannot compile another kernel.
+        session.freeze()
         for round_index in range(args.rounds):
             pair = {}
             for name in (trials if round_index % 2 == 0 else reversed(trials)):
@@ -450,6 +459,8 @@ def main(argv=None):
                     torch, arrival, background, args, schedulers[name], long_prompt, background_prompts)
                 trials[name].append(measured)
                 pair[name] = (arrival_tokens, background_tokens)
+                if pair[name] != reference[name]:
+                    raise RuntimeError(f'{name} run is not repeatable; cannot attribute differences to layer slicing')
             if args.layers_per_slice:
                 if trials['sliced'][-1]['interleaved_decode_rounds'] != interleaved:
                     raise RuntimeError('scheduled decode did not interleave at every requested layer boundary')
@@ -461,7 +472,7 @@ def main(argv=None):
     payload = {'engine': 'standalone_qwen4_prepared_eager', 'target': 'Unbound',
                'target_mxfp8': args.target_mxfp8, 'kv': 'fp8', 'sampling': 'greedy_no_eos',
                'speculation': False, 'vision': False, 'gpu_concurrency': 'one_ordered_stream',
-               'autotune': args.autotune,
+               'autotune': args.autotune, 'deterministic_dynamic_moe': True,
                'prefill_tokens': args.prefill_tokens, 'decode_streams': args.decode_streams,
                'decode_prompt_tokens': args.decode_prompt_tokens, 'decode_steps': args.decode_steps,
                'arrival_decode_steps': args.arrival_decode_steps, 'layers_per_slice': args.layers_per_slice,

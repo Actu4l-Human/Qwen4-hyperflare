@@ -67,6 +67,8 @@ class AgentPerfTest(unittest.TestCase):
             def do_GET(self):
                 if self.path == '/v1/models':
                     self.send(json.dumps({'data': [{'id': 'fixture-private-model',
+                                                    'flare': {'sampling_defaults': {'top_p': .95},
+                                                              'sampling_ranges': {'top_p': None}},
                                                     'max_model_len': context}]}).encode())
                 elif self.path == '/api/version':
                     self.send(json.dumps({'version': version}).encode())
@@ -123,6 +125,9 @@ class AgentPerfTest(unittest.TestCase):
                          [('/v1/chat/completions', 'Bearer fixture-secret-key', n) for n in (4, 5, 4)])
         first, follow, last = [request[2] for request in requests]
         self.assertEqual((first['temperature'], first['top_p'], first['top_k'], first['min_p']), (0.7, 0.8, 20, 0.0))
+        top_p = receipt['sampling_summary']['top_p']
+        self.assertEqual((top_p['requested'], top_p['status'], top_p['implied']), (.8, 'clamped', .95))
+        self.assertIsNone(receipt['sampling_summary']['temperature']['implied'])
         self.assertIs(first['ignore_eos'], True)
         self.assertIs(first['stream_options']['include_usage'], True)
         self.assertEqual(first['messages'][0], follow['messages'][0])

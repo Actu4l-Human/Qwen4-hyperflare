@@ -16,7 +16,8 @@ class AlternateTargetTest(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_download_list_pins_all_indexed_shards_and_no_checkpoint_code(self):
-        for name, shards in [('chiseled', 4), ('swift', 34)]:
+        for name, shards in [('chiseled', 4), ('swift', 34), ('mako-pro', 34), ('mako-speed', 34),
+                             ('qwen', 33), ('omp', 33)]:
             result = self.view(name, '--list-files')
             self.assertEqual(result.returncode, 0, result.stderr)
             files = result.stdout.splitlines()
@@ -25,7 +26,22 @@ class AlternateTargetTest(unittest.TestCase):
             self.assertIn('model.safetensors.index.json', files)
             self.assertFalse(any(f.endswith('.py') or '..' in Path(f).parts for f in files))
             self.assertEqual('hf_quant_config.json' in files, name == 'chiseled')
-            self.assertEqual('model-00011-weights.safetensors' in files, name == 'swift')
+            self.assertEqual('model-00011-weights.safetensors' in files, name in ('swift', 'mako-pro', 'mako-speed'))
+
+    def test_omp_adapter_checks_its_own_pinned_inputs_before_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = Path(tmp) / 'adapter'
+            adapter.mkdir()
+            (adapter / 'adapter_config.json').write_text('{}')
+            result = self.view('omp', '--adapter', adapter, Path(tmp) / 'missing', Path(tmp) / 'out')
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn('adapter_config.json', result.stderr)
+            self.assertFalse((Path(tmp) / 'out').exists())
+            (Path(tmp) / 'out').mkdir()
+            again = self.view('omp', '--adapter', adapter, Path(tmp) / 'missing', Path(tmp) / 'out')
+            self.assertEqual(again.returncode, 3, again.stderr)
+            self.assertIn('adapter_config.json', again.stderr)
+            self.assertEqual(self.view('qwen', '--adapter', adapter, '--list-files').returncode, 2)
 
     def test_never_replace_incomplete_snapshot_containing_wrong_assets(self):
         with tempfile.TemporaryDirectory() as tmp:

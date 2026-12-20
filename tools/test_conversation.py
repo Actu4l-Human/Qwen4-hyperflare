@@ -61,6 +61,26 @@ class ConversationTest(unittest.TestCase):
         self.assertNotEqual(a['cache_salt'], c['cache_salt'])
         self.assertNotIn('first result', json.dumps(c))
 
+    def test_explicit_session_keeps_only_the_cache_identity_and_refuses_a_model_change(self):
+        self.replies.extend([answer('private reply'), answer(), answer()])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'session'
+            first = self.session.conversation(cache_session=path)
+            first.ask('private request')
+            restored = self.session.conversation(cache_session=path)
+            self.assertEqual(restored.messages, [])
+            restored.ask('new request')
+            different = self.session.conversation(cache_session=path)
+            with patch.dict(os.environ, MODEL='other-model'):
+                with self.assertRaisesRegex(client.ApiError, 'model changed'):
+                    different.ask('wrong model')
+                self.session.conversation(cache_session=path).ask('other')
+            a, b, c = self.requests
+            self.assertEqual(a['cache_salt'], b['cache_salt'])
+            self.assertNotEqual(a['cache_salt'], c['cache_salt'])
+            self.assertNotIn('private', json.dumps(b))
+            self.assertNotIn(b'private', path.read_bytes())
+
     def test_partial_rejected_empty_and_failed_turns_do_not_poison_the_next_call(self):
         self.replies.extend([answer('accepted'), answer('half', finish='length'), answer('  '),
                              client.ApiError('lost connection'), answer('declined'), answer('declined again'), answer()])

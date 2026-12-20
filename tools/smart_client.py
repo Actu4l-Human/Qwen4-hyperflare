@@ -9,6 +9,7 @@
 Use Session.ask from Python for repeated calls and an optional domain validator. The application explicitly
 marks deferrable work; priority is never inferred from untrusted prompt text. No assistant tools execute here.
 """
+import os
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -77,10 +78,10 @@ class Session:
         self.warn_sampling, self.strict_sampling = warn_sampling, strict_sampling
         self._planner = self._documents = None
 
-    def conversation(self, *, system=None, tools=None):
-        """Start a new, isolated conversation. No history is written to disk."""
+    def conversation(self, *, system=None, tools=None, cache_session=None):
+        """Start with empty history. An optional private file preserves only the cache namespace."""
         from conversation import Conversation
-        return Conversation(self, system=system, tools=tools)
+        return Conversation(self, system=system, tools=tools, cache_session=cache_session)
 
     def append_pdf(self, messages, data, question, *, pages=None, mode='auto'):
         if self._documents is None:
@@ -117,7 +118,7 @@ class Session:
         return {'model': model}
 
     def solve(self, messages, *, max_tokens=512, candidates=1, corrections=0, seed=None, schema=None,
-              validate=None, verify=None, vote=None, tools=None, deferrable=False):
+              validate=None, verify=None, vote=None, tools=None, deferrable=False, cache_salt=None):
         """Opt-in independently checked proposals. Tool responses are returned to the caller, never executed."""
         import verified
         import structured
@@ -147,10 +148,16 @@ class Session:
         if self.reserve and self.reserve <= PROFILES[ceiling][1]:
             raise client.ApiError('reasoning reserve too small for the requested escalation')
         pending, attempts = {}, []
-        target = self._check_proposals(candidates, seed)
+        # No parallel proposals can escape a single-candidate check. Apply
+        # its warning at the normal chat boundary, with the discovered card.
+        deferred_warning = candidates == 1 and self.warn_sampling and not self.strict_sampling
+        target = {} if deferred_warning else self._check_proposals(candidates, seed)
+        policy = {'warn_sampling': True} if deferred_warning else {}
+        if cache_salt is not None:
+            target['cache_salt'] = cache_salt
 
         def send(history, effort, sample):
-            reply = self._ask(history, {}, max_tokens=max_tokens, profile=effort, deferrable=deferrable, escalate=0,
+            reply = self._ask(history, policy, max_tokens=max_tokens, profile=effort, deferrable=deferrable, escalate=0,
                               **target, **self._proposal_sampling(sample), **fields)
             pending[sample] = reply.attempts
             return reply
@@ -290,6 +297,7 @@ def main(argv=None):
     p.add_argument('--drafts', choices=('server', 'auto', 'on', 'off'), default='server')
     p.add_argument('--answer-tokens', type=int, default=512)
     client.add_sampling_arguments(p)
+    p.add_argument('--cache-session', type=Path, metavar='FILE', help='reuse a private prefix namespace, not a transcript')
     p.add_argument('--reserve', type=int, default=0, help='legacy servers with an independent answer cap only; 0 on Helios')
     p.add_argument('--background', action='store_true', help='let queued interactive work go first')
     p.add_argument('--schema', type=Path, help='local JSON schema, validated before and after generation')
@@ -354,8 +362,12 @@ def main(argv=None):
         p.error('choose checks, a schema or a multi-answer vote; use --corrections rather than --retry')
     session = Session(profile=args.profile or 'auto', drafts=args.drafts, reserve=args.reserve, effort=args.effort,
                       thinking_budget=args.thinking_budget, escalate=args.escalate, stream=args.stream,
-                      warn_sampling=bool(sampling) or args.seed is not None or args.candidates != 1,
+                      warn_sampling=bool(sampling) or bool(checked) or not os.environ.get('MODEL'),
                       strict_sampling=args.strict_sampling)
+    cache = {}
+    if args.cache_session is not None and not args.follow_up:
+        from cache_scope import namespace
+        cache['cache_salt'] = namespace(args.cache_session)
     verify = validate = vote = None
     try:
         if args.checks:
@@ -405,7 +417,7 @@ def main(argv=None):
             if checked and args.strict_sampling:
                 session._check_proposals(args.candidates, args.seed)
             ask = partial(session.ask, schema={'type':'array','items':{'type':'string'}}, deferrable=args.background,
-                          **sampling)
+                          **sampling, **cache)
             reading = read(png, args.ocr, ask)
             if reading.uncertain:
                 raise client.ApiError('unresolved OCR disagreement; inspect the source before using these identifiers')
@@ -437,10 +449,10 @@ def main(argv=None):
         if checked:
             result = session.solve(messages, max_tokens=args.answer_tokens, deferrable=args.background,
                                    schema=schema, validate=validate, verify=verify, vote=vote,
-                                   candidates=args.candidates, corrections=args.corrections, seed=args.seed)
+                                   candidates=args.candidates, corrections=args.corrections, seed=args.seed, **cache)
             reply = result.reply
         elif args.follow_up:
-            chat = session.conversation(system=system)
+            chat = session.conversation(system=system, cache_session=args.cache_session)
             settings = dict(max_tokens=args.answer_tokens, deferrable=args.background, schema=schema, retry=args.retry,
                             **sampling)
             reply = chat.ask(messages[-1]['content'], **settings)
@@ -457,7 +469,7 @@ def main(argv=None):
                     reply = chat.ask(question, **settings)
         else:
             reply = session.ask(messages, max_tokens=args.answer_tokens, deferrable=args.background, schema=schema,
-                                retry=args.retry, **sampling)
+                                retry=args.retry, **sampling, **cache)
     except (InvalidOutput, verified.Rejected) as exc:
         print(f'smart_client: {client._one_line(exc, None)}', file=sys.stderr)
         return client.FAIL

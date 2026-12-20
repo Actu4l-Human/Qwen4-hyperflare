@@ -1,0 +1,76 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import unittest
+from unittest.mock import patch
+
+import bench_draft_mix as mix
+import client
+
+
+class MixTest(unittest.TestCase):
+    def test_calibration_cannot_accidentally_replay_an_evaluation_prompt(self):
+        seen = set()
+        for split in mix.SPLITS:
+            for n, task, jobs in mix.schedule(split):
+                self.assertEqual(len(jobs), n)
+                for job in jobs:
+                    prompt = json.dumps(job.messages, sort_keys=True)
+                    self.assertNotIn(prompt, seen)
+                    seen.add(prompt)
+                    if task in ('python', 'config'):
+                        self.assertNotIn(job.want, job.messages[0]['content'])
+
+    def test_timing_never_opts_into_confidence_collection(self):
+        salts = [mix.cache_scope(split) for split in mix.SPLITS]
+        for split, salt in zip(mix.SPLITS, salts, strict=True):
+            self.assertEqual(salt.startswith('qwen4-draft-v1:'), split != 'benchmark')
+            self.assertNotEqual(salt, mix.cache_scope(split))
+        with self.assertRaises(ValueError):
+            mix.cache_scope('unrecognized')
+
+    def test_edit_grader_rejects_truncation_or_deleted_lines_even_with_the_new_value(self):
+        job = mix.fixture('config', 1001)
+        reply = client.Reply()
+        reply.content, reply.finish_reason = job.want + '\n', 'stop'
+        self.assertTrue(job.grade(reply))
+        reply.finish_reason = 'length'
+        self.assertFalse(job.grade(reply))
+        reply.content, reply.finish_reason = '\n'.join(job.want.splitlines()[:-1]), 'stop'
+        self.assertFalse(job.grade(reply))
+
+    def test_failed_required_tool_keeps_its_place_without_inventing_usage(self):
+        job = mix.fixture('tools', 63897)
+        with (ThreadPoolExecutor(max_workers=1) as pool, patch.object(mix, 'counts', return_value={}),
+              patch.object(mix.bp, 'require_idle'), patch.object(client, 'chat',
+              side_effect=client.ApiError('sensitive stream diagnostic'))):
+            wave = mix.wave(pool, 'tools', [job], 'benchmark')
+            with self.assertRaises(client.ApiError):
+                mix.wave(pool, 'tools', [job], 'train')
+        self.assertNotIn('sensitive', json.dumps(wave))
+        self.assertEqual(wave['rows'][0]['request_sha256'], job.digest)
+        success = dict(wall_s=1., rows=[dict(valid=True, correct=True, completion_tokens=24)])
+        summary = mix.summarize([wave, success])
+        self.assertEqual((summary['requests'], summary['graded'], summary['correct']), (2, 2, 1))
+        self.assertEqual(summary['failed_requests'], 1)
+        self.assertEqual(summary['wall_s'], wave['wall_s'] + 1.)
+        self.assertIsNone(summary['completion_tokens'])
+        self.assertIsNone(summary['tokens_per_s'])
+
+    def test_ungraded_request_failure_is_not_an_incorrect_exact_grade(self):
+        job = mix.fixture('prose', 63867)
+        with (ThreadPoolExecutor(max_workers=1) as pool, patch.object(mix, 'counts', return_value={}),
+              patch.object(mix.bp, 'require_idle'), patch.object(client, 'chat', side_effect=client.ApiError('failed'))):
+            wave = mix.wave(pool, 'prose', [job], 'benchmark')
+        summary = mix.summarize([wave])
+        self.assertEqual((summary['failed_requests'], summary['graded']), (1, 0))
+
+    def test_counters_keep_copy_distinct_from_neural_and_missing_from_zero(self):
+        raw = ('flare_speculative_drafts_total{depth="2",source="copy",outcome="accepted"} 2\n'
+               'flare_speculative_drafts_total{depth="1",source="copy",outcome="accepted"} 12\n'
+               'flare_speculative_drafts_total{depth="1",source="mtp",outcome="accepted"} 17\n'
+               'flare_speculative_drafts_total{depth="1",source="copy",outcome="offered"} 0\n')
+        totals = mix.source_counts(raw)
+        self.assertEqual(totals['copy_accepted'], 14)
+        self.assertEqual(totals['mtp_accepted'], 17)
+        self.assertEqual(totals['copy_offered'], 0)
+        self.assertNotIn('mtp_offered', totals)

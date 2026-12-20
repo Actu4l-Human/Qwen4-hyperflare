@@ -234,7 +234,7 @@ class LoopbackTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
             thread.start()
             try:
-                model = bench.discover_model(server.server_address, 3)
+                model, _ = bench.discover_model(server.server_address, 3)
                 case = bench.CASES['digit-lock']
                 with patch.object(bench.client, 'stream_events', stream_events):
                     row = bench.attempt(server.server_address, {'model': model, 'stream': True}, case, 3, None)
@@ -265,6 +265,9 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(bench.main(argv), 0)
             data = json.loads(receipt.read_bytes())
             self.assertEqual([r['correct'] for r in data['rows']], [True, False])
+            self.assertEqual(data['sampling_summary']['temperature']['status'], 'unknown')
+            self.assertNotIn('seed', data['sampling_summary'])
+            self.assertEqual(data['rows'][0]['seed'], data['rows'][1]['seed'])
             self.assertEqual(data['summary']['high']['suites']['gsm8k']['correct'], 0)
             self.assertNotIn('Count these.', receipt.read_text())
 

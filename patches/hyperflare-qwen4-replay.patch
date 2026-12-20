@@ -251,7 +251,7 @@
 +        starts = torch.zeros((self.capacity + 1,), dtype=torch.int32, device=self.state.device)
 +        counts = starts[:-1]
 +        live = starts[:1]
-+        errors = slots
++        errors = counts  # StateTransferMetadata.errors is int32, unlike its int64 slots.
 +        advance = self._advance_operands(slots, starts, counts, live)
 +        materialize = self._materialize_operands(slots, live)
 +        self._launches = tuple(warmup_triton(kernel, args, grid, num_warps=warps, **options)
@@ -383,16 +383,22 @@
          elif mode == "decode":
              caps = gdn_decode.Caps(
                  device=self.device,
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -636,6 +636,11 @@
+ class Qwen4Parameters(Qwen38Parameters):
+     """Tether reads full, unsharded target KV and recurrent state on Qwen4."""
+ 
++    gdn_replay: bool = param(
++        False, flag="--gdn-replay", group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="gdn_replay", help="buffer FP32 GDN corrections for TP1 SM121 Qwen4 DFlash2",
++    )
++
+     dflash2_drafter: str | None = param(
+         None, flag="--dflash2-drafter", choices=tuple(DRAFTERS),
+         group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -8,6 +8,7 @@
- 
- import hashlib
- import json
-+import os
- from dataclasses import dataclass, field, replace
- from pathlib import Path
- from typing import NamedTuple
 @@ -399,7 +400,7 @@
  
  
@@ -415,11 +421,11 @@
      has_mtp = config.mtp and config.speculative_method == "mtp"
      has_tether = config.mtp and config.speculative_method == "tether"
      has_parallel_draft = has_tether or (config.mtp and config.speculative_method == "dflash2")
-+    enable_gdn_replay = os.environ.get("FLARE_QWEN4_GDN_REPLAY", "0") == "1"
++    enable_gdn_replay = getattr(config.parameters, "gdn_replay", False)
 +    if enable_gdn_replay and not (has_parallel_draft and not has_tether and g is QWEN4_35B_GEOMETRY
 +            and shard.world_size == 1 and torch.cuda.get_device_capability(device) == (12, 1)
 +            and max(config.speculative_widths) <= 8 and max(config.speculative_widths) > 1):
-+        raise ValueError("FLARE_QWEN4_GDN_REPLAY=1 requires single-rank Qwen4 DFlash2 on SM121 with verification width 2–8")
++        raise ValueError("--gdn-replay requires single-rank Qwen4 DFlash2 on SM121 with verification width 2–8")
      target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
      mtp_weights = None
      draft_config = draft_weights = draft_head = draft_embedding = None
@@ -767,7 +773,7 @@
 +        self.assertTrue((backing[2, :layer_size] == 2).all())
 +        self.assertTrue((backing[2, layer_size:] == 2.25).all())
 +        # An invalid transfer must not discard accepted records; a valid one must.
-+        errors = torch.ones(2, dtype=torch.int64)
++        errors = torch.ones(2, dtype=torch.int32)
 +        _clear_replay_cursor[(2,)](cursor, slots, live, errors)
 +        self.assertEqual(cursor.tolist(), [3 * 256 + 4, 15 * 256 + 2])
 +        errors.zero_()
@@ -775,7 +781,7 @@
 +        self.assertEqual(cursor.tolist(), [3 * 256 + 4, 0])
 --- /dev/null
 +++ b/tests/components/test_gdn_replay_cuda.py
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,146 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 +# SPDX-License-Identifier: Apache-2.0
 +
@@ -912,11 +918,14 @@
 +        # Restore over a live row with old accepted records; these must not leak on reuse.
 +        destination = torch.tensor([2], device=device)
 +        original_cursor = replay.cursor[1].clone()
-+        replay.clear(destination, one, torch.ones(1, dtype=torch.int64, device=device))
++        replay.clear(destination, one, torch.ones(1, dtype=torch.int32, device=device))
 +        self.assertTrue(torch.equal(replay.cursor[1], original_cursor))
 +        delayed.backing[2].copy_(delayed.backing[-1])
 +        eager.backing[2].copy_(eager.backing[-1])
-+        replay.clear(destination, one, torch.zeros(1, dtype=torch.int64, device=device))
++        # The next transfer row has an error; this valid row must still be cleared.
++        errors = torch.tensor([0, 1], dtype=torch.int32, device=device)
++        replay.clear(destination, one, errors)
++        self.assertEqual(replay.cursor[1].item(), 0)
 +        replay.flush(torch.tensor([2, 3], device=device), torch.tensor([2], dtype=torch.int32, device=device))
 +        self.assertTrue(torch.equal(delayed.backing, eager.backing))
 --- a/tests/recipes/test_qwen38_dflash_state.py

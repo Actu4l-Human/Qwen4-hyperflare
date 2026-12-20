@@ -339,7 +339,7 @@ def discover_model(endpoint, timeout):
         model = object_or_empty(value[0]).get('id')
         if not isinstance(model, str) or not model.strip() or len(model) > 1024:
             raise StreamError('model-discovery-invalid')
-        return model
+        return model, value[0].get('flare')
 
 
 class StreamError(ValueError):
@@ -586,9 +586,10 @@ def main(argv=None):
         p.error('--receipt must be a new, writable file')
     error = None
     wall, rows, summary = None, [], {}
+    metadata = None
     with receipt:
         try:
-            model = args.model or discover_model(endpoint, args.timeout)
+            model, metadata = (args.model, None) if args.model else discover_model(endpoint, args.timeout)
         except StreamError as exc:
             error = str(exc)
         except client._HttpError as exc:
@@ -600,6 +601,7 @@ def main(argv=None):
         workload = 'academic-subsets' if args.public else 'synthetic-graded-tasks'
         result = dict(version=1, workload=workload, seed=args.seed, cases=cases, repetitions=args.reps,
                       max_tokens=args.max_tokens, thinking_token_budgets=budgets, sampling=SAMPLING, timeout_s=args.timeout,
+                      sampling_summary=client.sampling_summary(SAMPLING, metadata=metadata),
                       cache_policy='unique-per-attempt', local_tokenizer=tokenizer is not None, wall_s=wall,
                       complete=error is None and all(row['error'] is None for row in rows), error=error,
                       summary=summary, rows=rows)

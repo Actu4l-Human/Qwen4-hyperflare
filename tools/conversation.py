@@ -15,7 +15,7 @@ class Conversation:
     Start a new conversation to change model, user, system prompt or tools.
     """
 
-    def __init__(self, session, *, system=None, tools=None):
+    def __init__(self, session, *, system=None, tools=None, cache_session=None):
         if system is not None and (not isinstance(system, str) or not system.strip()):
             raise client.ApiError('system must be nonempty text')
         if tools is not None and (not isinstance(tools, list) or not tools):
@@ -31,10 +31,15 @@ class Conversation:
         self._tools = deepcopy(tools)
         self._messages = [] if system is None else [{'role': 'system', 'content': system}]
         self._lock = threading.Lock()
-        self._salt = secrets.token_hex(16)
         self._nonce = secrets.token_bytes(32)
         self._scope = self._identity()
         self._model = None
+        if cache_session is None:
+            self._salt = secrets.token_hex(16)
+        else:
+            from cache_scope import namespace
+            self._model = client.model_id()
+            self._salt = namespace(cache_session)
 
     def _identity(self):
         # Bind the conversation to its caller without keeping a raw credential.

@@ -20,6 +20,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 from threading import Event, Thread
 import time
 import tomllib
@@ -115,6 +116,17 @@ def options():
         args.alpha = default_alpha if args.alpha_override is None else verification_alpha(args.alpha_override)
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])
     args.managed = not env.get('FLARE_BIN')
+    args.shared_cuts = env.get('SHARED_PREFIX_CHECKPOINTS', '0')
+    if args.shared_cuts not in ('0', '1'):
+        raise LaunchError('SHARED_PREFIX_CHECKPOINTS must be 0 or 1')
+    args.vision_rows = env.get('VISION_EMBEDDING_CACHE_ENTRIES', '0')
+    args.trace = env.get('FLARE_QWEN4_DRAFT_TRACE')
+    args.replay = env.get('FLARE_QWEN4_GDN_REPLAY') == '1'
+    for opt, enabled in (('SHARED_PREFIX_CHECKPOINTS', args.shared_cuts == '1'),
+                         ('VISION_EMBEDDING_CACHE_ENTRIES', args.vision_rows != '0'),
+                         ('FLARE_QWEN4_DRAFT_TRACE', args.trace)):
+        if enabled and (args.managed or args.version != _MODERN_FLARE):
+            raise LaunchError(f'{opt} requires a compatible patched FLARE_BIN and FLARE_VERSION=0.7.7')
     args.policy = env.get('FLARE_SCHEDULER_POLICY', 'balanced' if agent else None)
     if args.policy not in (None, 'balanced', 'interactive', 'throughput'):
         raise LaunchError('FLARE_SCHEDULER_POLICY must be balanced, interactive or throughput')
@@ -137,9 +149,17 @@ def options():
     args.inspect_timeout = number(env.get('INSPECT_TIMEOUT', '60'), 'INSPECT_TIMEOUT', 3600)
     args.port = number(env.get('PORT', '8888'), 'PORT', 65535)
     args.host = env.get('HOST', '127.0.0.1')
+    disk = env.get('PREFIX_CACHE_DISK_GIB', '0')
+    args.disk_gib = 0 if disk == '0' else number(disk, 'PREFIX_CACHE_DISK_GIB', 1024)
+    args.cache_age = number(env.get('PREFIX_CACHE_MAX_AGE_SECONDS', '3600'), 'PREFIX_CACHE_MAX_AGE_SECONDS', 604800)
+    if args.disk_gib and args.host != '127.0.0.1':
+        raise LaunchError('PREFIX_CACHE_DISK_GIB is for a single trusted loopback service only')
+    if (args.trace or args.vision_rows != '0') and args.host != '127.0.0.1':
+        raise LaunchError('draft tracing and vision embedding reuse require a trusted loopback service')
     if args.host not in ('127.0.0.1', '0.0.0.0'):
         raise LaunchError('HOST must be 127.0.0.1 or 0.0.0.0')
-    args.model = env.get('SERVED_NAME', env['PINNED_MODEL'].split('/')[-1])
+    default_model = env['OMP_ADAPTER'] if env['QWEN4_TARGET'] == 'omp' else env['PINNED_MODEL']
+    args.model = env.get('SERVED_NAME', default_model.split('/')[-1])
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,199}', args.model):
         raise LaunchError('invalid SERVED_NAME')
     args.key_file = env.get('FLARE_API_KEY_FILE')
@@ -219,6 +239,13 @@ def check_runtime(args, env):
         return
 
     required = {}
+    if args.shared_cuts == '1':
+        required['--shared-prefix-checkpoints'] = 'SHARED_PREFIX_CHECKPOINTS'
+    if args.vision_rows != '0':
+        required['--vision-embedding-cache-entries'] = 'VISION_EMBEDDING_CACHE_ENTRIES'
+    if args.disk_gib:
+        for suffix in ('disk', 'disk-limit', 'memory', 'max-age'):
+            required['--prefix-cache-' + suffix] = 'PREFIX_CACHE_DISK_GIB'
     if args.parallel_draft and args.version != _MODERN_FLARE:
         required[_ALPHA_FLAG] = 'DFLASH_ALPHA' if args.alpha_override is not None else 'DFlash2 verification'
         if args.parallel == 1:
@@ -228,10 +255,12 @@ def check_runtime(args, env):
     if args.coalesce != '0':
         required[_COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
     flags = set()
-    if required or args.no_cost_cache or modern_source:
+    if required or args.no_cost_cache or modern_source or args.trace:
         help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
                                             stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
         flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
+        if args.trace and b'qwen4-draft-v1:' not in help_text:
+            raise LaunchError('FLARE_BIN does not support FLARE_QWEN4_DRAFT_TRACE; build the hybrid-draft patch')
     if modern_source and (_POLICY_FLAG.encode() not in flags or _ALPHA_FLAG.encode() in flags
                           or _MAX_VERIFICATION_FLAG.encode() in flags):
         raise LaunchError('custom source build does not support the selected FLARE_VERSION=0.7.7 scheduler')
@@ -246,6 +275,36 @@ def check_runtime(args, env):
                                stderr=subprocess.DEVNULL, timeout=args.inspect_timeout)
         if probe.returncode != 0:
             raise LaunchError(f'FLARE_BIN does not support SCHEDULER_COST_CACHE=0 ({_COST_CACHE_FLAG})')
+
+
+def cache_path(args):
+    # Runtime versions can discard unknown record formats during recovery.
+    return Path(os.environ['STATE_DIR']) / f'prefix-cache-{args.version}'
+
+
+def ensure_cache_directory(path):
+    """Only hand Flare a private directory created for its own eviction policy."""
+    marker = path / '.qwen4-prefix-store'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        # The launcher holds prepare.lock. Publish the marker and its directory
+        # together so an interrupted first start cannot strand an unmarked store.
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            store = Path(tmp) / 'store'
+            store.mkdir(mode=0o700)
+            (store / marker.name).touch(mode=0o600, exist_ok=False)
+            store.rename(path)
+        return
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise LaunchError(f'prefix cache must be a private directory you own: {path}')
+    try:
+        tag = marker.lstat()
+    except FileNotFoundError:
+        raise LaunchError(f'not a managed prefix cache: {path}') from None
+    if (not stat.S_ISREG(tag.st_mode) or tag.st_mode & 0o077 or tag.st_uid != os.getuid()
+            or tag.st_size or tag.st_nlink != 1):
+        raise LaunchError(f'invalid prefix cache marker: {marker}')
 
 
 def commands(args, core):
@@ -270,6 +329,10 @@ def commands(args, core):
             if args.parallel == 1:
                 run.extend([_MAX_VERIFICATION_FLAG, '7'])
             run.extend([_ALPHA_FLAG, args.alpha])
+    if args.disk_gib:
+        run.extend(['--prefix-cache-memory', '0', '--prefix-cache-disk', str(cache_path(args)),
+                    '--prefix-cache-disk-limit', f'{args.disk_gib}G', '--prefix-cache-max-age', f'{args.cache_age}s'])
+    elif args.parallel_draft:
         run.extend(['--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
     if args.policy is not None:
         run.extend([_POLICY_FLAG, args.policy])
@@ -277,6 +340,10 @@ def commands(args, core):
         run.append(_COST_CACHE_FLAG)
     if args.coalesce != '0':
         run.extend([_COALESCE_FLAG, args.coalesce])
+    if args.shared_cuts == '1':
+        run.append('--shared-prefix-checkpoints')
+    if args.vision_rows != '0':
+        run.extend(['--vision-embedding-cache-entries', args.vision_rows])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -543,6 +610,8 @@ def start(args, state, record, active, lock_fd):
         env.pop(name, None)
     check_runtime(args, env)
     if reuse:
+        if args.trace:
+            raise LaunchError('start a fresh process for each trace run; use ./start.sh restart')
         _, run = commands(args, core)
         if run != active.command:
             raise LaunchError('different serving settings; use ./start.sh restart')
@@ -569,10 +638,28 @@ def start(args, state, record, active, lock_fd):
     # under a new target's name, even when SERVED_NAME is a custom alias.
     if env['QWEN4_TARGET'] != 'unbound':
         target = env['PINNED_MODEL'].replace('/', '-')
-        expected = f"{target}-{env['PINNED_REVISION']}-ple-{env['PLE_DTYPE']}"
+        suffix = f"-omp-{env['OMP_REVISION']}" if env['QWEN4_TARGET'] == 'omp' else ''
+        expected = f"{target}-{env['PINNED_REVISION']}{suffix}-ple-{env['PLE_DTYPE']}"
         if model.get('model_id') != expected:
             raise LaunchError('core does not match QWEN4_TARGET and PLE_DTYPE; '
                               'unset FLARE_CORE or select the matching export')
+    preparation = report.get('preparation')
+    flags = preparation.get('reproduction_args') if isinstance(preparation, dict) else None
+    if not args.trace and isinstance(flags, list) and '--dflash2-draft-trace' in flags:
+        raise LaunchError('trace-only core; set FLARE_QWEN4_DRAFT_TRACE with its patched runtime or use a normal core')
+    if args.vision_rows != '0' or args.trace or args.replay or env.get('DFLASH_HYBRID', 'off') != 'off':
+        if not isinstance(flags, list):
+            raise LaunchError('missing core preparation metadata for experimental options')
+        for flag, value in (('--vision-embedding-cache-entries', args.vision_rows),
+                            ('--dflash2-hybrid-draft', env.get('DFLASH_HYBRID', 'off')),
+                            ('--dflash2-cutoff-model', env.get('DFLASH_CUTOFF_MODEL'))):
+            if value not in (None, '', '0', 'off'):
+                if flag not in flags or flags[flags.index(flag) + 1:flags.index(flag) + 2] != [value]:
+                    raise LaunchError(f'core does not match {flag}; select the matching export')
+        if args.trace and '--dflash2-draft-trace' not in flags:
+            raise LaunchError('core does not contain the draft trace instrumentation')
+        if args.replay and '--gdn-replay' not in flags:
+            raise LaunchError('core does not contain GDN replay; select the matching export')
     metadata = report.get('core')
     publisher = metadata.get('publisher') if isinstance(metadata, dict) else None
     # Native Linux Flare resolves its default from the account, not an overridden HOME.
@@ -586,6 +673,8 @@ def start(args, state, record, active, lock_fd):
               file=sys.stderr, flush=True)
         args.foreground = True
     precheck_port(args, active)
+    if args.disk_gib:
+        ensure_cache_directory(cache_path(args))
     if active:
         stop(active, record, args.stop_timeout)
     nonce = secrets.token_hex(24)

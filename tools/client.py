@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal
 import argparse
+import hashlib
 import html
 import http.client
 import io
@@ -450,9 +451,14 @@ def delete_response(response_id: str, timeout: float = 30) -> dict:
 
 _MODEL = None       # the last model discovered
 _MODEL_URL = None   # the server that listed it: a discovery is never reused for another endpoint
-_MODEL_CARDS = None  # one (endpoint, credential, first id, exact-id metadata) snapshot
+_MODEL_CARDS = None  # one (endpoint, credential fingerprint, first id, exact-id metadata) snapshot
+_MODEL_SCOPE = os.urandom(32)
 _SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty")
 _FP32 = struct.Struct("!f")
+
+
+def _credential_id():
+    return hashlib.blake2b(current_key().encode(), key=_MODEL_SCOPE, digest_size=16).digest()
 
 
 def _model_cards(url, key, *, lookup, refresh=False):
@@ -487,12 +493,13 @@ def model_id() -> str:
     override = os.environ.get("MODEL")
     if override:
         return override
-    if _MODEL is None or (_MODEL_URL is not None and _MODEL_URL != url):
-        name, _ = _model_cards(url, current_key(), lookup=True, refresh=_MODEL_URL == url)
-        if name is None:
-            raise ApiError("/v1/models lists no usable model")
-        _MODEL, _MODEL_URL = name, url
-    return _MODEL
+    if _MODEL is not None and _MODEL_URL is None:
+        return _MODEL
+    name, _ = _model_cards(url, _credential_id(), lookup=True, refresh=_MODEL is None)
+    if name is None:
+        raise ApiError("/v1/models lists no usable model")
+    _MODEL, _MODEL_URL = name, url
+    return name
 
 
 def model_sampling(model: str | None = None, *, lookup=False) -> dict:
@@ -507,7 +514,7 @@ def model_sampling(model: str | None = None, *, lookup=False) -> dict:
     if not isinstance(model, str) or not model:
         return {}
     try:
-        _, cards = _model_cards(url, current_key(), lookup=lookup)
+        _, cards = _model_cards(url, _credential_id(), lookup=lookup)
     except ApiError:
         return {}
     return cards.get(model, {}).copy()
@@ -550,14 +557,16 @@ def sampling_summary(request: dict, *, metadata: dict | None = None) -> dict:
 
     Pass the exact model's model_sampling() metadata (or None if unavailable). The result is JSON-safe and contains
     only known sampling fields. Each has requested, implied, status, default and bounds (inclusive [min, max] or
-    None). None for requested represents omission, null or an invalid value (status='invalid'). No I/O.
+    None). None for requested represents omission, null or an invalid value (status='invalid').
+    Only report a seed when supplied; workloads often vary it per request. No I/O.
     """
     metadata = metadata if isinstance(metadata, dict) else {}
     defaults, ranges = metadata.get("sampling_defaults"), metadata.get("sampling_ranges")
     defaults = defaults if isinstance(defaults, dict) else {}
     ranges = ranges if isinstance(ranges, dict) else {}
     rows = {}
-    for field in (*_SAMPLING_FIELDS, "seed"):
+    fields = (*_SAMPLING_FIELDS, "seed") if "seed" in request else _SAMPLING_FIELDS
+    for field in fields:
         value = request.get(field)
         requested = _sampling_number(field, value)
         default = _sampling_bound(field, defaults.get(field))
@@ -805,7 +814,11 @@ def chat(messages, max_tokens=256, thinking=False, temperature=0.0, stream=False
     """POST /v1/chat/completions. Optional sampling preflight checks the final body, before timing the generation."""
     body = chat_body(messages, max_tokens, thinking, temperature, stream, **extra)
     if warn_sampling or strict_sampling:
-        check_sampling(body, strict=strict_sampling)
+        # Default-model discovery already supplied the card, even if it
+        # contained no ranges. A named override may still need a lookup.
+        lookup = strict_sampling or "model" in extra or bool(os.environ.get("MODEL"))
+        metadata = None if lookup else model_sampling(body["model"])
+        check_sampling(body, strict=strict_sampling, metadata=metadata)
     t0 = time.monotonic()
     if not stream:
         r = _parse_whole(post_json("/v1/chat/completions", body, timeout))
@@ -1126,6 +1139,7 @@ def _cli() -> int:
                         "below, --max-tokens, which counts reasoning and answer together")
     p.add_argument("--max-tokens", type=int, default=512, help="total generation limit, including all reasoning and controls")
     add_sampling_arguments(p)
+    p.add_argument("--cache-session", metavar="FILE", help="reuse a private prefix namespace, not a transcript")
     media_input.add_arguments(p)
     a = p.parse_args()
     media_input.validate_arguments(p, a)
@@ -1148,9 +1162,13 @@ def _cli() -> int:
     content = media_input.local_content(a, a.message)
     messages = [{"role": "user", "content": content}]
     sampling = sampling_arguments(a)
+    warn = bool(sampling) or not os.environ.get("MODEL")
+    if a.cache_session is not None:
+        from cache_scope import namespace
+        reasoning["cache_salt"] = namespace(a.cache_session)
     if a.choices > 1:
         body = chat_body(messages, a.max_tokens, thinking, n=a.choices, **sampling, **reasoning)
-        if sampling or a.strict_sampling:
+        if warn or a.strict_sampling:
             check_sampling(body, strict=a.strict_sampling)
         start = time.monotonic()
         raw = post_json("/v1/chat/completions", body)
@@ -1164,7 +1182,7 @@ def _cli() -> int:
                         f"{aggregate.completion_tokens} total reply tokens, {elapsed:.2f} s"
                         + _usage_split(aggregate)), file=sys.stderr)
         return PASS
-    r = chat(messages, a.max_tokens, thinking, stream=a.stream, warn_sampling=bool(sampling),
+    r = chat(messages, a.max_tokens, thinking, stream=a.stream, warn_sampling=warn,
              strict_sampling=a.strict_sampling, **sampling, **reasoning)
     _print_message(r)
     rate = r.timings.get('predicted_per_second', r.tensorfold.get('tokens_per_second'))

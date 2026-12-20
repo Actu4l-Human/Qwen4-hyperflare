@@ -109,6 +109,24 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "layer_types"):
             qwen4_convert.normalize_layer_types(cfg)
 
+    @unittest.skipUnless(all(importlib.util.find_spec(p) for p in ("torch", "numpy")), "requires Ignition's venv")
+    def test_omp_projection_scales_b_times_a_once_and_keeps_base_immutable(self):
+        from qwen4_bf16 import merged_projection
+        path = self.input / CORE
+        write_fixture(path, {
+            "w": ("BF16", [2, 3], bytes.fromhex("803f 0040 4040 8040 a040 c040")),
+            "a": ("F32", [1, 3], struct.pack("<3f", 2., 0., -1.)),
+            "b": ("F32", [2, 1], struct.pack("<2f", 1., -0.5)),
+        })
+        before = get_pin(path)
+        weights = qwen4_convert.read_header(path)
+        merged = merged_projection(weights["w"], weights["a"], weights["b"], scale=2)
+        # [[1,2,3],[4,5,6]] + 2 * [[2,0,-1],[-1,0,0.5]]
+        self.assertEqual(b"".join(merged.chunks()), bytes.fromhex("a040 0040 803f 0040 a040 e040"))
+        self.assertEqual(before, get_pin(path))
+        with self.assertRaises(ValueError):
+            merged_projection(weights["w"], weights["b"], weights["a"], scale=2)
+
     def test_bf16_planes_preserve_rows_and_non_ple_semantic_bytes(self):
         source = self.make_source()
         self.convert(source)

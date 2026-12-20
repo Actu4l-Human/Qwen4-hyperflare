@@ -303,6 +303,99 @@ printf 'Hugging Face target: nvidia/test-core\\n'
             self.assertNotEqual(trial.returncode, 0)
         self.assertFalse(self.state.exists())
 
+    def test_agent_merge_rejects_a_wrong_local_source_instead_of_exporting_or_downloading(self):
+        shutil.copy2(ROOT / 'scripts/qwen4_merge.py', self.checkout / 'scripts')
+        opts = dict(FLARE_PROFILE='dflash2-mxfp8', DFLASH_DRAFTER='agent-merge')
+        dry = self.prepare(**opts, DRY_RUN='1', IGNITION_BIN='')
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn('/exporter-next-agent-merge/venv/bin/ignition', dry.stdout)
+        self.assertIn('core-dflash2-mxfp8-agent-merge-batch-packed-images2.path', dry.stdout)
+        self.assertIn('--dflash2-drafter agent-merge', dry.stdout)
+        self.assertNotEqual(self.prepare(**opts, DRY_RUN='1', PREFILL_KERNELS='hc').returncode, 0)
+        repo = 'ARRANCORE--DFlash2-Qwen4-35B-A3B-Agent-Merge'
+        revision = '12bf66bee23b4d766aff8561c7956492831a5c85'
+        source = self.cache / 'hub' / ('models--' + repo) / 'snapshots' / revision
+        source.mkdir(parents=True)
+        gguf = source / 'DFlash2-Qwen4-35B-A3B-Agent-Merge-bf16.gguf'
+        gguf.write_bytes(b'unverified')
+        result = self.prepare(**opts)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('pinned published BF16 GGUF', result.stderr)
+        self.assertEqual(gguf.read_bytes(), b'unverified')
+        self.assertFalse(self.activity.exists())
+        self.assertFalse((self.cache / 'hyperflare-qwen4' / ('agent-merge-' + revision)).exists())
+
+    def test_new_kernels_keep_eight_lane_packing_without_sharing_the_pinned_core(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', B12X_PROFILE='gb10-dec19')
+        result = self.prepare(**opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('core-dflash2-mxfp8-dari-b12x-gb10-dec19-batch-packed-images2.path', result.stdout)
+        self.assertIn('/exporter-gb10-dec19/venv/bin/ignition', result.stdout)
+        self.assertIn('--packed-prefill', result.stdout)
+        incompatible = self.prepare(**opts, PREFILL_KERNELS='hc')
+        self.assertNotEqual(incompatible.returncode, 0)
+
+    def test_adapter_and_original_use_different_verified_views_and_core_names(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', PLE_DTYPE='fp8')
+        for target in ('qwen', 'omp', 'mako-pro', 'mako-speed'):
+            with self.subTest(target=target):
+                trial = self.prepare(**opts, QWEN4_TARGET=target)
+                self.assertEqual(trial.returncode, 0, trial.stderr)
+                self.assertIn(f'core-{target}-fp8-dflash2-mxfp8-dari-batch-packed-images2.path', trial.stdout)
+                self.assertIn('/exporter-next/venv/bin/ignition', trial.stdout)
+                if target in ('qwen', 'omp'):
+                    self.assertIn('Qwen/Qwen4-35B-A3B@', trial.stdout)
+                    self.assertEqual('-omp-' in trial.stdout.split('Would run:')[1].splitlines()[0], target == 'omp')
+                else:
+                    self.assertIn('SharkQuant/Mako-', trial.stdout)
+        self.assertFalse(self.state.exists())
+
+    def test_hybrid_storage_uses_the_checkpoint_precision_and_separate_loader(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', QWEN4_TARGET='eidonix')
+        trial = self.prepare(**opts)
+        self.assertEqual(trial.returncode, 0, trial.stderr)
+        self.assertIn('/exporter-next-hybrid-experts/venv/bin/ignition', trial.stdout)
+        self.assertIn('eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid@', trial.stdout)
+        self.assertIn('core-eidonix-nvfp4-dflash2-mxfp8-dari-batch-packed-images2.path', trial.stdout)
+        self.assertIn('--force-moe-decode-a16', trial.stdout)
+        for bad in (dict(PLE_DTYPE='bf16'), dict(PLE_DTYPE='fp8'), dict(DFLASH_DRAFTER='agent-merge')):
+            self.assertNotEqual(self.prepare(**opts, **bad).returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_independent_experimental_core_contracts_and_invalid_combinations(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
+        model = 'v1:-2.5,1.5,-3,0.05,0.1'
+        modes = [
+            ('hybrid-draft', dict(DFLASH_HYBRID='copy'), '--dflash2-hybrid-draft copy'),
+            ('hybrid-draft', dict(DFLASH_HYBRID='learned', DFLASH_CUTOFF_MODEL=model), '--dflash2-cutoff-model'),
+            ('hybrid-draft', dict(DFLASH_HYBRID='both', DFLASH_CUTOFF_MODEL=model), '--dflash2-hybrid-draft both'),
+            ('hybrid-draft', dict(DFLASH_HYBRID='both', DFLASH_CUTOFF_MODEL=model + '1'), '--dflash2-cutoff-model'),
+            ('hybrid-draft', dict(FLARE_QWEN4_DRAFT_TRACE='train-01'), '--dflash2-draft-trace'),
+            ('replay', dict(FLARE_QWEN4_GDN_REPLAY='1'), '--gdn-replay'),
+            ('vision-embeddings', dict(VISION_EMBEDDING_CACHE_ENTRIES='4'), '--vision-embedding-cache-entries 4'),
+            ('vision-embeddings', dict(VISION_EMBEDDING_CACHE_ENTRIES='32'), '--vision-embedding-cache-entries 32'),
+        ]
+        markers = set()
+        for component, settings, flag in modes:
+            with self.subTest(settings=settings):
+                trial = self.prepare(**opts, **settings)
+                self.assertEqual(trial.returncode, 0, trial.stderr)
+                self.assertIn(f'/exporter-next-{component}/venv/bin/ignition', trial.stdout)
+                self.assertIn(flag, trial.stdout)
+                marker = trial.stdout.splitlines()[-1]
+                self.assertNotIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', marker)
+                self.assertNotIn(marker, markers)
+                markers.add(marker)
+        for bad in (dict(DFLASH_HYBRID='learned'), dict(DFLASH_HYBRID='both', DFLASH_CUTOFF_MODEL='v1:1,2,3,4,0'),
+                    dict(DFLASH_HYBRID='learned', DFLASH_CUTOFF_MODEL='v1:nan,0,1,2,.1'),
+                    dict(DFLASH_HYBRID='copy', DFLASH_CUTOFF_MODEL=model), dict(FLARE_QWEN4_DRAFT_TRACE='a b'),
+                    dict(FLARE_QWEN4_DRAFT_TRACE='test', DFLASH_HYBRID='copy'),
+                    dict(VISION_EMBEDDING_CACHE_ENTRIES='33'), dict(VISION_EMBEDDING_CACHE_ENTRIES='-1'),
+                    dict(FLARE_QWEN4_GDN_REPLAY='1', B12X_PROFILE='gb10-dec19'),
+                    dict(VISION_EMBEDDING_CACHE_ENTRIES='1', FLARE_QWEN4_GDN_REPLAY='1')):
+            self.assertNotEqual(self.prepare(**opts, **bad).returncode, 0, bad)
+        self.assertFalse(self.state.exists())
+
     def test_model_and_embedding_variants_cannot_share_metadata_or_cores(self):
         opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
         for target, repo, rev in (
