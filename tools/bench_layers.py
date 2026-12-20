@@ -4,7 +4,9 @@
 This standalone eager experiment does not load, modify, or serve a Flare core.
 Use the verified export-ready checkpoint view and managed Ignition 0.7.5 Python
 with hyperflare-qwen4-layer-pacing.patch applied to a private recipe checkout.
-Both schedules use the same full target and eager operators, without speculation.
+All schedules use the same full target and eager operators, without speculation.
+With --event-gap-ms, compare whole, fixed and deadline-driven execution under
+the same additional short request released during the long prompt.
 Decode gaps and TTFT are host-observed after device completion; elapsed stream
 slices also include CPU submission and local PLE delivery stalls.
 """
@@ -21,7 +23,7 @@ from pathlib import Path
 from random import Random
 from statistics import median
 import sys
-from time import perf_counter
+from time import perf_counter, sleep
 
 
 QWEN4_LAYERS = 40
@@ -46,8 +48,9 @@ class LayerPacing:
         if type(self.layers_per_slice) is not int or not 0 <= self.layers_per_slice < self.layers:
             raise ValueError('slice size must be zero (off) or smaller than the layer stack')
 
-    def prefill(self, forward, *, ready, decode, boundary=None):
-        if not self.layers_per_slice or not ready():
+    def prefill(self, forward, *, ready, decode, boundary=None, deadline=None,
+                request_ready=None, request=None):
+        if not self.layers_per_slice:
             return forward(None), ((0, self.layers),)
         ranges = []
         previous = layer = 0
@@ -57,20 +60,35 @@ class LayerPacing:
             if completed != layer + 1 or completed > self.layers:
                 raise RuntimeError('prefill did not execute layers in order')
             layer = completed
-            if layer < self.layers and layer - previous >= self.layers_per_slice and ready():
-                ranges.append((previous, layer))
-                if boundary is not None:
-                    boundary()
+            if layer == self.layers or layer - previous < self.layers_per_slice:
+                return
+            # The event clock observes GPU progress, including when only the
+            # short request is pending. Never split simply to poll.
+            due = deadline is None or deadline()
+            run_decode = due and ready()
+            if not run_decode and not (request_ready and request_ready()):
+                return
+            ranges.append((previous, layer))
+            if boundary is not None:
+                boundary()
+            if run_decode:
                 decode()
-                if boundary is not None:
-                    boundary()
-                previous = layer
+            if request_ready and request_ready():  # May have arrived during decode.
+                request()
+            if boundary is not None:
+                boundary()
+            previous = layer
 
         result = forward(after_layer)
         if layer != self.layers:
             raise RuntimeError('prefill did not execute the full layer stack')
         ranges.append((previous, self.layers))
         return result, tuple(ranges)
+
+
+def decode_due(gap_ms, *, elapsed_ms, decode_ms, layer_ms, request_ms=0):
+    """Would serving pending work and another layer risk a late next token?"""
+    return elapsed_ms + request_ms + decode_ms + layer_ms >= gap_ms
 
 
 def overlap_gaps(emissions, arrival, finished):
@@ -325,11 +343,13 @@ def prepared_roles(torch, args):
 
             arrival = role('arrival', arrival_context, args.prefill_tokens, 1)
             background = role('background', decode_context, args.decode_prompt_tokens, role_rows)
+            request = (role('request', decode_context, args.decode_prompt_tokens, 1)
+                       if args.event_gap_ms else None)
             session.register_scratch(workspace)
         with phase(progress, 'Prepare kernels') as stage:
             session.tune(show_progress=True, console=stage.console)
         workspace.release_preparation()
-        yield arrival, background, g, session
+        yield arrival, background, request, g, session
 
 
 def statistics_ms(values):
@@ -341,27 +361,51 @@ def statistics_ms(values):
             'p99': ordered[(99 * len(values) + 99) // 100 - 1], 'max': ordered[-1]}
 
 
-def trial(torch, arrival, background, args, scheduler, long_prompt, background_prompts):
-    """Replay identical requests through off/on schedules; keep all tokens private."""
+def compare_trials(event, control):
+    """Descriptive Pareto grade on median paired latency/cost deltas, not significance."""
+    metrics = {'worst_gap': lambda t: t['all_decode_gap_ms']['max'],
+               'arrival_ttft': lambda t: t['arrival_ttft_ms'],
+               'request_ttft': lambda t: t['request_ttft_ms'],
+               'workload': lambda t: t['workload_ms']}
+    delta = {key: median(get(a) - get(b) for a, b in zip(event, control, strict=True))
+             for key, get in metrics.items()}
+    wins = any(value < 0 for value in delta.values())
+    losses = any(value > 0 for value in delta.values())
+    grade = ('tradeoff' if losses else 'better') if wins else ('worse' if losses else 'tie')
+    return {'median_paired_delta_ms': delta, 'grade': grade}
+
+
+def trial(torch, arrival, background, args, scheduler, long_prompt, background_prompts,
+          *, request, request_prompt, adaptive):
+    """Replay identical requests under each schedule; keep all tokens private."""
+    if request is not None:
+        request.reset((request_prompt,), decode_steps=0)
     arrival.reset((long_prompt,), decode_steps=args.arrival_decode_steps)
     background.reset(background_prompts, decode_steps=args.decode_steps)
     active = len(background_prompts)
     short_tokens = len(background_prompts[0])
     background_output = []
     for slot, prompt in enumerate(background_prompts):
+        submitted = perf_counter()
         background.prefill(slot, prompt)
         background_output.extend(background.outputs(slice(slot, slot + 1), generated=1, consumed=short_tokens))
+    # The last background prompt has the same prefill length as the short
+    # request. Its first token has already synchronized this stream.
+    short_ms = 1000 * (perf_counter() - submitted)
 
     emissions = []
     decode_steps = 0
+    decode_ms = 0
 
     def decode():
-        nonlocal decode_steps
+        nonlocal decode_steps, decode_ms
+        submitted = perf_counter()
         background.decode()
         decode_steps += 1
         background_output.extend(background.outputs(slice(active), generated=1 + decode_steps,
                                                      consumed=short_tokens + decode_steps))
         emissions.append(perf_counter())
+        decode_ms = 1000 * (emissions[-1] - submitted)
 
     decode()  # Steady decode before submitting the new prompt.
     events = []
@@ -371,18 +415,60 @@ def trial(torch, arrival, background, args, scheduler, long_prompt, background_p
         event.record()
         events.append(event)
 
+    request_output = None
+    request_start = request_finish = None
+    progress = torch.cuda.Event() if adaptive else None
+
+    def request_ready():
+        return request_output is None and perf_counter() >= release
+
+    def serve_request():
+        nonlocal request_output, request_start, request_finish
+        request_start = perf_counter()
+        request.prefill(0, request_prompt)
+        request_output = request.outputs(slice(1), generated=1, consumed=short_tokens)
+        request_finish = perf_counter()
+
+    def deadline():
+        nonlocal last_layer
+        # Host enqueue time can run many layers ahead of the GPU. Charge
+        # synchronization to this arm, and exclude time spent on other roles
+        # from the latest layer estimate.
+        progress.record()
+        progress.synchronize()
+        now = perf_counter()
+        layer_ms = 1000 * (now - max(last_layer, emissions[-1], request_finish or start))
+        last_layer = now
+        return decode_due(args.event_gap_ms, elapsed_ms=1000 * (now - emissions[-1]),
+                          decode_ms=decode_ms, layer_ms=layer_ms,
+                          request_ms=short_ms if request_ready() else 0)
+
     boundary()
-    start = perf_counter()
-    _, slices = scheduler.prefill(lambda after_layer: arrival.prefill(0, long_prompt, after_layer=after_layer),
-                                 ready=lambda: decode_steps < args.decode_steps, decode=decode, boundary=boundary)
+    start = last_layer = perf_counter()
+    release = start + args.request_at_ms / 1000
+    # Reserve a post-prefill emission so a scheduler can't hide the tail gap.
+    _, slices = scheduler.prefill(
+        lambda after_layer: arrival.prefill(0, long_prompt, after_layer=after_layer),
+        ready=lambda: decode_steps < args.decode_steps - 1, decode=decode, boundary=boundary,
+        deadline=deadline if adaptive else None,
+        request_ready=request_ready if request is not None else None, request=serve_request)
     boundary()
     arrival_output = list(arrival.outputs(slice(1), generated=1, consumed=len(long_prompt)))
     finish = perf_counter()
+    interleaved = decode_steps - 1
     for _ in range(decode_steps, args.decode_steps):
         decode()
+        if request is not None and request_ready():
+            serve_request()
     for step in range(1, args.arrival_decode_steps + 1):
+        if request is not None and request_ready():
+            serve_request()
         arrival.decode()
         arrival_output.extend(arrival.outputs(slice(1), generated=1 + step, consumed=len(long_prompt) + step))
+    if request is not None and request_output is None:
+        sleep(max(0, release - perf_counter()))
+        serve_request()
+    end = perf_counter()
 
     gaps = [1000 * gap for gap in overlap_gaps(emissions, start, finish)]
     metrics = {'arrival_ttft_ms': 1000 * (finish - start),
@@ -390,11 +476,19 @@ def trial(torch, arrival, background, args, scheduler, long_prompt, background_p
                'overlap_decode_gaps_ms': gaps,
                'overlap_decode_gap_excess_250ms': sum(max(0, gap - 250) for gap in gaps),
                'background_decode_toks_s': (args.decode_steps - 1) * active / (emissions[-1] - emissions[0]),
-               'interleaved_decode_rounds': len(slices) - 1,
+               'interleaved_decode_rounds': interleaved,
+               'workload_ms': 1000 * (end - start),
+               'all_decode_gap_ms': statistics_ms([1000 * (b - a) for a, b in zip(emissions, emissions[1:])]),
                'prefill_slices': [{'layer_start': lo, 'layer_end_exclusive': hi,
                                    'stream_elapsed_ms': events[2*i].elapsed_time(events[2*i + 1])}
                                   for i, (lo, hi) in enumerate(slices)]}
-    return metrics, arrival_output, background_output
+    if request is not None:
+        metrics.update(request_ttft_ms=1000 * (request_finish - release),
+                       request_queue_ms=1000 * (request_start - release),
+                       request_during_prefill=request_finish < finish,
+                       overlap_deadline_misses=sum(gap > args.event_gap_ms for gap in gaps),
+                       overlap_deadline_excess_ms=sum(max(0, gap - args.event_gap_ms) for gap in gaps))
+    return metrics, (arrival_output, background_output, request_output)
 
 
 def main(argv=None):
@@ -406,6 +500,10 @@ def main(argv=None):
     parser.add_argument('--decode-steps', type=int, default=48, help='background decode rounds per trial')
     parser.add_argument('--arrival-decode-steps', type=int, default=4, help='post-prefill rounds to check continuation parity')
     parser.add_argument('--layers-per-slice', type=int, default=0, help='0 disables slicing; positive values compare against off')
+    parser.add_argument('--event-gap-ms', type=float, default=0,
+                        help='positive decode gap budget adds event pacing and a short prompt to all arms')
+    parser.add_argument('--request-at-ms', type=float, default=320,
+                        help='short prompt release offset from long prompt submission, in event comparison')
     parser.add_argument('--rounds', type=int, default=3, help='number of measured trials per schedule after warmup')
     parser.add_argument('--autotune', choices=('off', 'default'), default='off')
     parser.add_argument('--target-mxfp8', action=argparse.BooleanOptionalAction, default=True,
@@ -417,6 +515,10 @@ def main(argv=None):
             parser.error(f'{name.replace("_", "-")} must be a multiple of 64 in [64,4096]')
     if not 0 <= args.layers_per_slice < QWEN4_LAYERS:
         parser.error(f'layers-per-slice must be in [0,{QWEN4_LAYERS - 1}]')
+    if not 0 <= args.event_gap_ms <= 10000 or not 0 <= args.request_at_ms <= 10000:
+        parser.error('event-gap-ms and request-at-ms must be in [0,10000]')
+    if args.event_gap_ms and not args.layers_per_slice:
+        parser.error('event comparison requires a positive --layers-per-slice for the fixed control')
     # Keep a live decode request at each boundary and at least one emitted token
     # after the full prefill, even with one-layer slices.
     interleaved = (QWEN4_LAYERS - 1) // args.layers_per_slice if args.layers_per_slice else 0
@@ -432,42 +534,43 @@ def main(argv=None):
     os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] = '1'
     import torch
 
-    with prepared_roles(torch, args) as (arrival, background, g, session):
-        trials = {'whole': []}
-        whole = LayerPacing(g.num_hidden_layers, 0)
-        sliced = LayerPacing(g.num_hidden_layers, args.layers_per_slice)
+    with prepared_roles(torch, args) as (arrival, background, request, g, session):
+        schedulers = {'whole': LayerPacing(g.num_hidden_layers, 0)}
         if args.layers_per_slice:
-            trials['sliced'] = []
-        schedulers = {'whole': whole, 'sliced': sliced}
+            schedulers['sliced'] = LayerPacing(g.num_hidden_layers, args.layers_per_slice)
+        if args.event_gap_ms:
+            schedulers['event'] = LayerPacing(g.num_hidden_layers, 1)
+        trials = {name: [] for name in schedulers}
         rng = Random(23504)
         # A shared synthetic fixture gives exact token counts and never emits user data.
         long_prompt = tuple(rng.randrange(256, 12000) for _ in range(args.prefill_tokens))
         background_prompts = [tuple(rng.randrange(256, 12000) for _ in range(args.decode_prompt_tokens))
                               for _ in range(args.decode_streams)]
+        request_prompt = tuple(rng.randrange(256, 12000) for _ in range(args.decode_prompt_tokens)) if request else None
+
+        def run(name):
+            return trial(torch, arrival, background, args, schedulers[name], long_prompt, background_prompts,
+                         request=request, request_prompt=request_prompt, adaptive=name == 'event')
+
         # Warm every actual prompt/decode shape once, outside measurement.
         reference = {}
         for name in trials:
-            _, arrived, decoded = trial(torch, arrival, background, args, schedulers[name], long_prompt, background_prompts)
-            reference[name] = (arrived, decoded)
+            _, reference[name] = run(name)
         # SM121 PDL combines specialize on the first real decode. Freeze
         # only after warmup so timed trials cannot compile another kernel.
         session.freeze()
         for round_index in range(args.rounds):
-            pair = {}
-            for name in (trials if round_index % 2 == 0 else reversed(trials)):
-                measured, arrival_tokens, background_tokens = trial(
-                    torch, arrival, background, args, schedulers[name], long_prompt, background_prompts)
+            order = list(trials)
+            offset = round_index % len(order)
+            for name in order[offset:] + order[:offset]:
+                measured, outputs = run(name)
                 trials[name].append(measured)
-                pair[name] = (arrival_tokens, background_tokens)
-                if pair[name] != reference[name]:
+                if outputs != reference[name]:
                     raise RuntimeError(f'{name} run is not repeatable; cannot attribute differences to layer slicing')
-            if args.layers_per_slice:
-                if trials['sliced'][-1]['interleaved_decode_rounds'] != interleaved:
+                if outputs != reference['whole']:
+                    raise RuntimeError(f'{name} token output differs from whole prefill')
+                if name == 'sliced' and measured['interleaved_decode_rounds'] != interleaved:
                     raise RuntimeError('scheduled decode did not interleave at every requested layer boundary')
-                if pair['sliced'][0] != pair['whole'][0]:
-                    raise RuntimeError('arrival output differs between whole and sliced prefill')
-                if pair['sliced'][1] != pair['whole'][1]:
-                    raise RuntimeError('background output differs between whole and sliced prefill')
 
     payload = {'engine': 'standalone_qwen4_prepared_eager', 'target': 'Unbound',
                'target_mxfp8': args.target_mxfp8, 'kv': 'fp8', 'sampling': 'greedy_no_eos',
@@ -478,6 +581,12 @@ def main(argv=None):
                'arrival_decode_steps': args.arrival_decode_steps, 'layers_per_slice': args.layers_per_slice,
                'token_parity': {'arrival': True, 'background': True} if args.layers_per_slice else None,
                'trials': trials}
+    if args.event_gap_ms:
+        payload['token_parity']['request'] = True
+        payload.update(event_gap_ms=args.event_gap_ms, request_at_ms=args.request_at_ms,
+                       request_tokens=args.decode_prompt_tokens, request_generated_tokens=1,
+                       event_vs={name: compare_trials(trials['event'], trials[name])
+                                 for name in ('whole', 'sliced')})
     print(json.dumps(payload, indent=2))
     return 0
 
