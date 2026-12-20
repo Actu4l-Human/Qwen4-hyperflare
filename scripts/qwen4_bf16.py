@@ -1,11 +1,14 @@
-"""Pinned BF16 Qwen4 and Mako sources and the OMP xhigh preview LoRA.
+"""Pinned BF16 Qwen4 and Mako sources and their supported LoRA projections.
 
 Use qwen4_view.py. Never import Hub Python or load a pickle. Each model
 uses Swift's fused-expert conversion; only differing file pins are listed.
 """
-from qwen4_convert import Generated, read_chunks, read_header
+import json
+from typing import NamedTuple
+
+from qwen4_convert import Generated, read_chunks, read_header, read_pinned
 from qwen4_swift import SWIFT
-from qwen4_view import INDEX, Pins
+from qwen4_view import GEOMETRY, INDEX, Pins
 
 
 def _shards(changes):
@@ -65,12 +68,33 @@ QWEN = SWIFT._replace(
 )
 del QWEN.shards["model-00011-weights.safetensors"]
 
-OMP_REPO = "harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview"
-OMP_REVISION = "ecaef21bad89d58f2bd0f063fbf004355f2c9336"
-OMP_PINS = Pins(
-    {"adapter_model.safetensors": ("28fadd7f40b6124c418b4555679c7167cf7c07521f4f6b9bb7c33ab5b22428f7", 27537056)},
-    {"adapter_config.json": ("358862b933b65eff968501beeb2a38cc9f471dff0e85ec67c8c86229d3420789", 1149)},
-)
+
+class Adapter(NamedTuple):
+    repo: str
+    revision: str
+    pins: Pins
+
+
+# Pins are relative to --adapter, the directory containing both files.
+ADAPTERS = {
+    "omp": Adapter(
+        "harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview", "ecaef21bad89d58f2bd0f063fbf004355f2c9336",
+        Pins({"adapter_model.safetensors": ("28fadd7f40b6124c418b4555679c7167cf7c07521f4f6b9bb7c33ab5b22428f7", 27537056)},
+             {"adapter_config.json": ("358862b933b65eff968501beeb2a38cc9f471dff0e85ec67c8c86229d3420789", 1149)})),
+    "pi": Adapter(
+        "harness-hub/Qwen4-35B-A3B-pi-adapted", "a611deb0aa902252cea5898bdbef556713887fed",
+        Pins({"adapter_model.safetensors": ("5f061474dc444496764d8f69412aba779024b3918b0a2ac1412547e28c6cf482", 27537056)},
+             {"adapter_config.json": ("6a61af19e908ab2faf632ae651ecddf21c7ce5fee0f8f231e322a5b971c7a5ab", 1148)})),
+    "kaio": Adapter(
+        "kaio-compute/qwen4-35b-a3b-tool-calling-lora", "a7cf93894780b83e713c91f6a32a31c3c932c741",
+        Pins({"adapter_model.safetensors": ("2e604a41e6773e2fc34dfb389dd69d157bda9f13c1555c04ad831d35a4cb2c49", 57052240)},
+             {"adapter_config.json": ("49cba88b13eab3d90abec01588f10e49c32ade610998a3dee8359c89d0e93fce", 1607)})),
+    "super": Adapter(  # r32/ only
+        "pragmaticcs/Qwen4-35B-A3B-Pi-Hermes-OpenCode-Codex-OMP-Merged-SuperAdapter",
+        "9b8d0ebd9ac8a0f5a5413aa30c43f5f97df1ac26",
+        Pins({"adapter_model.safetensors": ("86d7d1c51b5df501cb68fa71149096864f17b2dffa0807df970eff047dbe7459", 27537024)},
+             {"adapter_config.json": ("8c9f5e9f3f62beab661a464a7fb658366948ad361d87ed79d4326f5025d1eec6", 1149)})),
+}
 
 
 def merged_projection(weight, a, b, *, scale):
@@ -95,28 +119,62 @@ def merged_projection(weight, a, b, *, scale):
                 delta.add_(rows[:, j:j + 1] * right[j])
             output = delta.mul_(scale).add_(base).to(torch.bfloat16)
             if not torch.isfinite(output).all():
-                raise ValueError("non-finite merged OMP projection")
+                raise ValueError("non-finite merged LoRA projection")
             yield memoryview(output.view(torch.uint8).numpy()).cast("B")
 
     return Generated("BF16", weight.shape, chunks)
 
 
-def omp_source(adapter):
-    """Only the pinned r=32, alpha=64, attention-only adapter is supported."""
+def merged_projections(target, config, factors, tensors):
+    """Consume every pinned PEFT pair exactly once, without executing its module selectors."""
+    # Kaio saved the text-only CausalLM namespace, not ConditionalGeneration's
+    # language_model wrapper. Its F32 LoRAs are ordinary PEFT matrices, not GGUF
+    # blocks. Transfer to the official BF16 base is not a reproduction of Q4.
+    kaio = target == "kaio"
+    base = "unsloth/Qwen4-35B-A3B-GGUF" if kaio else QWEN.repo
+    if (config["base_model_name_or_path"] != base or config["peft_type"] != "LORA"
+            or config["bias"] != "none" or any(config.get(key) for key in (
+                "rank_pattern", "alpha_pattern", "fan_in_fan_out", "use_rslora", "use_dora", "lora_bias"))):
+        raise ValueError(f"{target}: unsupported adapter configuration")
+    # All four configs use a single rank and alpha, with no per-module overrides.
+    # Pi/OMP: 64/32; Super r32: 32/32; Kaio (including GDN): 16/16.
+    rank = config["r"]
+    scale = config["lora_alpha"] / rank
+    prefix = "base_model.model.model." if kaio else "base_model.model.model.language_model."
+    merged = {}
+    for layer in range(GEOMETRY["num_hidden_layers"]):
+        if layer % 4 == 3:
+            block, projections = "self_attn", ("q_proj", "k_proj", "v_proj", "o_proj")
+        elif kaio:
+            block, projections = "linear_attn", ("in_proj_qkv", "in_proj_z", "out_proj")
+        else:
+            continue
+        for proj in projections:
+            stem = f"layers.{layer}.{block}.{proj}"
+            name = f"model.language_model.{stem}.weight"
+            w = tensors.get(name)
+            a, b = (factors.pop(f"{prefix}{stem}.lora_{part}.weight", None) for part in "AB")
+            if w is None or a is None or b is None or a.shape[:1] != (rank,):
+                raise ValueError(f"{target}: missing projection, incomplete pair or wrong adapter rank: {name}")
+            try:
+                merged[name] = merged_projection(w, a, b, scale=scale)
+            except ValueError as exc:
+                raise ValueError(f"{target}: {name}: {exc}") from exc
+    if factors:
+        raise ValueError(f"{target}: unsupported additional adapter weight: {next(iter(factors))}")
+    return merged
+
+
+def adapter_source(target, adapter):
+    spec = ADAPTERS[target]
+
     def convert(stage, config, export, tensors):
         shards, layers, planes = QWEN.convert(stage, config, export, tensors)
+        settings = json.loads(read_pinned(adapter / "adapter_config.json", spec.pins.assets["adapter_config.json"]))
         factors = read_header(adapter / "adapter_model.safetensors")
-        for layer in range(3, 40, 4):
-            for proj in ("q", "k", "v", "o"):
-                stem = f"model.language_model.layers.{layer}.self_attn.{proj}_proj"
-                name = stem + ".weight"
-                w = tensors.get(name)
-                a, b = (factors.pop(f"base_model.model.{stem}.lora_{part}.weight", None) for part in "AB")
-                if w is None or a is None or b is None or a.shape[0] != 32:
-                    raise ValueError(f"unexpected OMP adapter layout: {name}")
-                shards[w.path.name][name] = merged_projection(w, a, b, scale=64 / 32)
-        if factors:
-            raise ValueError("unexpected additional OMP adapter weights")
+        for name, projection in merged_projections(target, settings, factors, tensors).items():
+            shards[tensors[name].path.name][name] = projection
         return shards, layers, planes
 
-    return QWEN._replace(repo=OMP_REPO, revision=OMP_REVISION, convert=convert)
+    converter_id = "omp_source.<locals>.convert" if target == "omp" else "qwen4-bf16-lora/1"
+    return QWEN._replace(repo=spec.repo, revision=spec.revision, convert=convert, converter_id=converter_id)

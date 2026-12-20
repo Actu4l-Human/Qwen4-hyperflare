@@ -19,7 +19,7 @@ tensors maps every source tensor name to a Tensor; the returned shards map outpu
 {tensor name: Tensor | Generated} and ple_planes are the PLE_PLANES BF16 Tensors in plane order. A returned shard whose
 names and Tensors equal a pinned source shard of the same name is copied unchanged and keeps the pinned digest.
 
-FP8 conversion needs torch and numpy (Ignition's Python). Everything else is standard library.
+FP8 conversion and LoRA merges need torch and numpy (Ignition's Python). Everything else is standard library.
 """
 import contextlib
 import ctypes
@@ -94,6 +94,9 @@ class Source(NamedTuple):
     shards: dict
     assets: dict
     convert: Callable
+    # Existing plans use Python's qualified name. Shared converters can retain
+    # a published plan identifier even if their implementation is renamed.
+    converter_id: str | None = None
 
 
 def _read_exact(file, buffer):
@@ -360,7 +363,8 @@ CHISELED_ASSETS = CHISELED.assets
 
 def plan_digest(source, ple_dtype):
     body = {
-        "schema": SCHEMA, "repo": source.repo, "revision": source.revision, "convert": source.convert.__qualname__,
+        "schema": SCHEMA, "repo": source.repo, "revision": source.revision,
+        "convert": source.converter_id or source.convert.__qualname__,
         "shards": sorted(source.shards.items()), "assets": sorted(source.assets.items()), "ple_dtype": ple_dtype,
         "geometry": CHISELED_GEOMETRY, "ple": [PLE_PLANES, PLE_ROWS, PLE_WIDTH],
     }

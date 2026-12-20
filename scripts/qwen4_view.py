@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Validate a Qwen4 A3B ModelOpt snapshot and link a local Hyperflare export view.
 
-Usage: qwen4_view.py [--checkpoint NAME] [--adapter DIR] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+Usage: qwen4_view.py [--target NAME] [--adapter DIR] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+For omp, pi, kaio and super, SNAPSHOT is the official Qwen BF16 snapshot
+and DIR contains the two pinned adapter files (the r32/ directory for super).
 Alternate sources are normalized into separate directories; their n-gram
 table is kept at BF16 unless --ple-dtype fp8 is explicitly selected.
 The caller owns the revision-keyed destination. An existing view is checked,
@@ -111,6 +113,14 @@ NORMALIZED_MANIFESTS = {
     ("qwen", "fp8"): "dc3b96fe2d470eed4473faa2d2e71b5b149581a7ee7cc5868b19334c8a7d6129",
     ("omp", "bf16"): "ee5ed0e303aa0ad9a7bdaaa9dfe856011b7a1901bed94ae0d83387c310b148b1",
     ("omp", "fp8"): "60caaccfda43fe44b5d27249af9392eb9a6d60be233262bcde1036fe29e5dfaf",
+    # The adapter merge changes only projection shards. Other file digests
+    # come from the verified Qwen manifest with the same embedding dtype.
+    ("pi", "bf16"): "422c61886dfd952ba09da763b925f003c74b2620b1f453755e5af4b7adf9b0f9",
+    ("pi", "fp8"): "3922380cf5c5ddb9993aa336c7d1b6cc60bcf844cfadb8b2babe27c632d9433c",
+    ("kaio", "bf16"): "a1df29a9305b59e6f399da71c9d57df07cb189ca904b3c4cfc0673ef52b32cc1",
+    ("kaio", "fp8"): "83ec6605b5d947135fa7f1fc3d8436c32f841960370d73cd533dff07abf1daa8",
+    ("super", "bf16"): "1b7a925bfde278be8277ed7c327a564e1a699b4782660ec4aff2ed77748fefd1",
+    ("super", "fp8"): "1a759427102b78e7eaec46160777ed95cb2c50f912123b2934f06e8065f6fdff",
 }
 SAMPLES = {
     f"{EXPERT.format(0)}.0.gate_proj.weight": ("U8", [512, 1024]),
@@ -365,9 +375,10 @@ def prepare_view(snapshot, view, *, pins, check=False, state=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="qwen4_view.py")
-    parser.add_argument("--checkpoint", choices=(*MANIFESTS, "chiseled", "swift", "qwen", "omp",
-                                                "mako-pro", "mako-speed"), default=DEFAULT_CHECKPOINT)
-    parser.add_argument("--adapter", type=Path, help="verified OMP adapter snapshot (omp only)")
+    parser.add_argument("--checkpoint", "--target", choices=(*MANIFESTS, "chiseled", "swift", "qwen", "omp",
+                                                             "pi", "kaio", "super", "mako-pro", "mako-speed"),
+                        default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--adapter", type=Path, help="pinned adapter directory (use r32/ for super)")
     parser.add_argument("--ple-dtype", choices=("bf16", "fp8"))
     parser.add_argument("--state", type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -378,11 +389,7 @@ def main(argv):
     args = parser.parse_args(argv)
     if len(args.paths) != (0 if args.list_files else 1 if args.snapshot_only else 2):
         parser.error("expected SNAPSHOT VIEW, --snapshot-only SNAPSHOT or --list-files")
-    if args.adapter and args.checkpoint != "omp":
-        parser.error("--adapter is only valid for the omp target")
-    if args.checkpoint == "omp" and not args.list_files and not args.adapter:
-        parser.error("--checkpoint omp requires --adapter")
-    source = None
+    source = adapter_pins = None
     if args.checkpoint in MANIFESTS:
         if args.ple_dtype == "bf16":
             parser.error("this checkpoint already stores FP8 embeddings")
@@ -398,10 +405,17 @@ def main(argv):
         if args.checkpoint in ("chiseled", "swift"):
             source = CHISELED if args.checkpoint == "chiseled" else SWIFT
         else:
-            from qwen4_bf16 import MAKO_PRO, MAKO_SPEED, OMP_PINS, QWEN, omp_source
-            source = {"qwen": QWEN, "omp": omp_source(args.adapter),
-                      "mako-pro": MAKO_PRO, "mako-speed": MAKO_SPEED}[args.checkpoint]
+            from qwen4_bf16 import ADAPTERS, MAKO_PRO, MAKO_SPEED, QWEN, adapter_source
+            if args.checkpoint in ADAPTERS:
+                if not args.list_files and not args.adapter:
+                    parser.error(f"--target {args.checkpoint} requires --adapter")
+                adapter_pins = ADAPTERS[args.checkpoint].pins
+                source = adapter_source(args.checkpoint, args.adapter)
+            else:
+                source = {"qwen": QWEN, "mako-pro": MAKO_PRO, "mako-speed": MAKO_SPEED}[args.checkpoint]
         pins = Pins(source.shards, source.assets)
+    if args.adapter and adapter_pins is None:
+        parser.error("--adapter is only valid for omp, pi, kaio and super")
     # Keep the download list and validated files in the same manifest.
     if args.list_files:
         print(*pins.assets, *pins.shards, sep="\n")
@@ -411,8 +425,13 @@ def main(argv):
         if source is not None:
             snapshot = args.paths[0].absolute()
             if args.adapter:
+                adapter = args.adapter.resolve()
+                if state and state.resolve().is_relative_to(adapter):
+                    raise ValueError("state must be outside the adapter snapshot")
+                if not args.snapshot_only and args.paths[1].resolve().is_relative_to(adapter):
+                    raise ValueError("output view must be outside the adapter snapshot")
                 try:
-                    verify_pins(args.adapter, state, OMP_PINS)
+                    verify_pins(args.adapter, state, adapter_pins)
                 except IncompleteCheckpoint:
                     # A missing adapter must not authorize fetching over a bad base.
                     verify_pins(snapshot, state, pins)
@@ -424,6 +443,9 @@ def main(argv):
             else:
                 dtype = args.ple_dtype or "bf16"
                 view = args.paths[1].absolute()
+                if args.checkpoint == "kaio" and not args.check and not view.exists():
+                    print("Qwen4 kaio: transferring GGUF-trained LoRA to the official BF16 base, "
+                          "not reproducing the original 4-bit model.", file=sys.stderr)
                 try:
                     normalize(snapshot, view, state=state, check=args.check, source=source, ple_dtype=dtype,
                               manifest_sha256=NORMALIZED_MANIFESTS[args.checkpoint, dtype])

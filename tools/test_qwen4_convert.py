@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import qwen4_bf16
 import qwen4_convert
 import qwen4_view
 
@@ -46,6 +47,14 @@ def read_tensor(view, name):
         start, end = tensor["data_offsets"]
         handle.seek(start, 1)
         return tensor["dtype"], tensor["shape"], handle.read(end - start)
+
+
+class PinnedPlanTests(unittest.TestCase):
+    def test_existing_omp_view_plan_is_still_accepted(self):
+        source = qwen4_bf16.adapter_source("omp", Path("adapter"))
+        # The published BF16 OMP view's plan, independent of the Python converter name.
+        self.assertEqual(qwen4_convert.plan_digest(source, "bf16"),
+                         "50427d9d5e7537a7a05e67876283647bb7a563d8f7f97209150fa1f240131cbd")
 
 
 class ConverterTests(unittest.TestCase):
@@ -111,7 +120,6 @@ class ConverterTests(unittest.TestCase):
 
     @unittest.skipUnless(all(importlib.util.find_spec(p) for p in ("torch", "numpy")), "requires Ignition's venv")
     def test_omp_projection_scales_b_times_a_once_and_keeps_base_immutable(self):
-        from qwen4_bf16 import merged_projection
         path = self.input / CORE
         write_fixture(path, {
             "w": ("BF16", [2, 3], bytes.fromhex("803f 0040 4040 8040 a040 c040")),
@@ -120,12 +128,66 @@ class ConverterTests(unittest.TestCase):
         })
         before = get_pin(path)
         weights = qwen4_convert.read_header(path)
-        merged = merged_projection(weights["w"], weights["a"], weights["b"], scale=2)
+        merged = qwen4_bf16.merged_projection(weights["w"], weights["a"], weights["b"], scale=2)
         # [[1,2,3],[4,5,6]] + 2 * [[2,0,-1],[-1,0,0.5]]
         self.assertEqual(b"".join(merged.chunks()), bytes.fromhex("a040 0040 803f 0040 a040 e040"))
         self.assertEqual(before, get_pin(path))
         with self.assertRaises(ValueError):
-            merged_projection(weights["w"], weights["b"], weights["a"], scale=2)
+            qwen4_bf16.merged_projection(weights["w"], weights["b"], weights["a"], scale=2)
+
+    def lora_fixture(self, target):
+        kaio = target == "kaio"
+        prefix = "base_model.model.model." if kaio else "base_model.model.model.language_model."
+        rank = 16 if kaio else 32
+        config = {"r": rank, "lora_alpha": {"pi": 64, "super": 32, "kaio": 16}[target],
+                  "base_model_name_or_path": "unsloth/Qwen4-35B-A3B-GGUF" if kaio else "Qwen/Qwen4-35B-A3B",
+                  "peft_type": "LORA", "bias": "none", "use_rslora": False, "fan_in_fan_out": False,
+                  "rank_pattern": {}, "alpha_pattern": {}, "use_dora": False, "lora_bias": False}
+        base, adapter = {}, {}
+        for i in range(40):
+            if i % 4 == 3:
+                modules = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
+            elif kaio:
+                modules = ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj"]
+            else:
+                continue
+            for index, module in enumerate(modules, 1):
+                key = f"layers.{i}.{module}"
+                base[f"model.language_model.{key}.weight"] = ("BF16", [1, 1], bytes.fromhex("803f"))
+                a = struct.pack("<f", index) + bytes(4 * (rank - 1))
+                b = struct.pack("<f", 3) + bytes(4 * (rank - 1))
+                adapter[f"{prefix}{key}.lora_A.weight"] = ("F32", [rank, 1], a)
+                adapter[f"{prefix}{key}.lora_B.weight"] = ("F32", [1, rank], b)
+        write_fixture(self.input / CORE, base)
+        write_fixture(self.input / "adapter_model.safetensors", adapter)
+        return (config, qwen4_convert.read_header(self.input / "adapter_model.safetensors"),
+                qwen4_convert.read_header(self.input / CORE))
+
+    @unittest.skipUnless(all(importlib.util.find_spec(p) for p in ("torch", "numpy")), "requires Ignition's venv")
+    def test_pinned_lora_scaling_and_kaio_gdn_mapping(self):
+        for target, expected in (("pi", "c841"), ("super", "5041"), ("kaio", "5041")):
+            with self.subTest(target=target):
+                config, factors, weights = self.lora_fixture(target)
+                merged = qwen4_bf16.merged_projections(target, config, factors, weights)
+                self.assertEqual(merged.keys(), weights.keys())
+                # O: 1 + (64/32 or 32/32 or 16/16) * 4 * 3 = 25 or 13.
+                proj = merged["model.language_model.layers.39.self_attn.o_proj.weight"]
+                self.assertEqual(b"".join(proj.chunks()), bytes.fromhex(expected))
+                if target == "kaio":
+                    for name, value in [("in_proj_qkv", "8040"), ("in_proj_z", "e040"), ("out_proj", "2041")]:
+                        proj = merged[f"model.language_model.layers.0.linear_attn.{name}.weight"]
+                        self.assertEqual(b"".join(proj.chunks()), bytes.fromhex(value))
+
+    def test_kaio_rejects_incomplete_gdn_or_extra_factors_instead_of_partial_merge(self):
+        config, factors, weights = self.lora_fixture("kaio")
+        key = "base_model.model.model.layers.0.linear_attn.in_proj_z.lora_B.weight"
+        with self.assertRaisesRegex(ValueError, "in_proj_z"):
+            qwen4_bf16.merged_projections("kaio", config, {k: v for k, v in factors.items() if k != key}, weights)
+        with self.assertRaisesRegex(ValueError, "extra.weight"):
+            qwen4_bf16.merged_projections("kaio", config, {**factors, "extra.weight": factors[key]}, weights)
+        with self.assertRaisesRegex(ValueError, "in_proj_z"):
+            qwen4_bf16.merged_projections("kaio", config, {**factors, key: factors[key]._replace(shape=(1, 32))},
+                                          weights)
 
     def test_bf16_planes_preserve_rows_and_non_ple_semantic_bytes(self):
         source = self.make_source()
