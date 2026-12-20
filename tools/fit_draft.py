@@ -2,6 +2,7 @@
 """Fit a causal Qwen4 DFlash2 verification cutoff from opt-in Helios logs."""
 
 import argparse
+from collections import Counter
 import json
 import math
 import re
@@ -9,29 +10,39 @@ from pathlib import Path
 
 
 PREFIX = "qwen4_draft_v1 "
+PREFIX_V2 = "qwen4_draft_v2 "
+LANES = ("1", "2-4", "5+")
 _RUN = re.compile(r"[A-Za-z0-9._-]{1,64}\Z", re.ASCII)
 _FIELDS = {"run", "request", "peaks", "offered", "scheduled", "accepted", "emitted", "copy"}
+_FIELDS_V2 = _FIELDS | {"active", "scale", "context_log2"}
 
 
 def read_trace(path):
     rows = []
     with path.open(encoding="utf-8", errors="replace") as source:
         for number, line in enumerate(source, 1):
-            if not line.startswith(PREFIX):
+            if not line.startswith((PREFIX, PREFIX_V2)):
                 continue
-            fields = line[len(PREFIX):]
+            v2 = line.startswith(PREFIX_V2)
+            fields = line[len(PREFIX_V2 if v2 else PREFIX):]
             if len(fields) > 512:
                 raise ValueError(f"line {number}: oversized draft trace")
             try:
                 row = json.loads(fields)
             except ValueError as exc:
                 raise ValueError(f"line {number}: malformed draft trace JSON") from exc
-            if not isinstance(row, dict) or row.keys() != _FIELDS or not all(
+            if not isinstance(row, dict) or row.keys() != (_FIELDS_V2 if v2 else _FIELDS) or not all(
                 isinstance(row[k], str) and _RUN.fullmatch(row[k]) for k in ("run", "request")
             ) or type(row["copy"]) is not bool or any(
                 type(row[k]) is not int for k in ("offered", "scheduled", "accepted", "emitted")
             ):
                 raise ValueError(f"line {number}: invalid draft trace schema")
+            if v2 and not (
+                type(row["active"]) is int and 1 <= row["active"] <= 64
+                and type(row["scale"]) is int and row["scale"] in (100, 105, 110, 115, 120)
+                and type(row["context_log2"]) is int and 0 <= row["context_log2"] <= 63
+            ):
+                raise ValueError(f"line {number}: invalid v2 draft trace schema")
             offered, scheduled, accepted, emitted = (row[k] for k in ("offered", "scheduled", "accepted", "emitted"))
             peaks = row["peaks"]
             if not (0 <= accepted <= offered <= scheduled <= 7 and accepted <= emitted <= accepted + 1
@@ -42,7 +53,7 @@ def read_trace(path):
                 raise ValueError(f"line {number}: collect neural training data with the learned cutoff off")
             rows.append(row)
     if not rows:
-        raise ValueError(f"no {PREFIX.strip()} records in {path}")
+        raise ValueError(f"no qwen4_draft_v1 or qwen4_draft_v2 records in {path}")
     return rows
 
 
@@ -132,10 +143,28 @@ def policy_cost(weights, rows, thresholds):
     return totals
 
 
-def fit(train, calibration, test, *, slot_cost=.15):
-    if not math.isfinite(slot_cost) or not 0. < slot_cost < 1.:
+def lane_groups(rows):
+    groups = {name: [] for name in LANES}
+    for row in rows:
+        if not row["copy"]:
+            active = row["active"]
+            groups["1" if active == 1 else "2-4" if active <= 4 else "5+"].append(row)
+    return groups
+
+
+def fit(train, calibration, test, *, slot_cost=.15, by_lanes=False, lane_slot_costs=None):
+    if lane_slot_costs is not None and (not by_lanes or len(lane_slot_costs) != 3):
+        raise ValueError("three lane slot costs require --by-lanes")
+    groups = LANES if by_lanes else ("all",)
+    costs = lane_slot_costs if lane_slot_costs is not None else (slot_cost,) * len(groups)
+    if not all(math.isfinite(c) and 0. < c < 1. for c in costs):
         raise ValueError("slot cost must be strictly between zero and one")
     splits = train, calibration, test
+    scales = {row.get("scale") for rows in splits for row in rows}
+    if by_lanes and None in scales:
+        raise ValueError("--by-lanes requires v2 traces with active lane counts")
+    if len(scales) != 1:
+        raise ValueError("all splits must use the same draft scale and trace version")
     runs = [set(row["run"] for row in rows) for rows in splits]
     if runs[0] & runs[1] or runs[0] & runs[2] or runs[1] & runs[2]:
         raise ValueError("train, calibration and test run IDs must be disjoint")
@@ -156,39 +185,66 @@ def fit(train, calibration, test, *, slot_cost=.15):
     weights = [bias + scale * weights[0], *(scale * w for w in weights[1:])]
     # Zero is the no-cut control. Select only from calibration; test is report-only.
     thresholds = (0., .04, .06, .08, .10, .12, .15, .20, .25, .30, .40, .50)
-    calibration_cost = policy_cost(weights, calibration, thresholds)
-    index = max(range(len(thresholds)), key=lambda i: slot_cost * calibration_cost[i][0] - calibration_cost[i][1])
-    threshold = thresholds[index]
-    model = tuple(round(v, 9) for v in (*weights, threshold))
+    weights = tuple(round(v, 9) for v in weights)
     base = sum(yes for _, _, yes in train_hist) / sum(no + yes for _, no, yes in train_hist)
-    metrics = {name: quality(model[:-1], rows, base) for name, rows in zip(
-        ("train", "calibration", "test"), histograms, strict=True)}
-    for name, rows in (("calibration", calibration), ("test", test)):
-        withdrawn, lost = policy_cost(model[:-1], rows, (threshold,))[0]
-        metrics[name].update(withdrawn=withdrawn, foregone_accepted=lost,
-                             gain_at_slot_cost=slot_cost * withdrawn - lost)
-    return model, metrics
+    names = ("train", "calibration", "test")
+    metrics = {name: quality(weights, rows, base) for name, rows in zip(names, histograms, strict=True)}
+    buckets = {name: lane_groups(rows) if by_lanes else {"all": rows}
+               for name, rows in zip(names, splits, strict=True)}
+    selected = []
+    for group, cost in zip(groups, costs, strict=True):
+        if by_lanes:
+            for name in names:
+                rows = buckets[name][group]
+                hist = histogram(rows)
+                if not all(sum(row[i] for row in hist) >= 20 for i in (1, 2)):
+                    raise ValueError(f"{name} needs 20 reached neural positions in each class at {group} active lanes")
+                summary = quality(weights, hist, base)
+                summary["context_log2"] = dict(Counter(str(row["context_log2"]) for row in rows))
+                metrics[name].setdefault("lanes", {})[group] = summary
+        candidates = policy_cost(weights, buckets["calibration"][group], thresholds)
+        index = max(range(len(thresholds)), key=lambda i: cost * candidates[i][0] - candidates[i][1])
+        selected.append(thresholds[index])
+        for name in ("calibration", "test"):
+            withdrawn, lost = (candidates[index] if name == "calibration" else
+                               policy_cost(weights, buckets[name][group], (thresholds[index],))[0])
+            outcome = dict(withdrawn=withdrawn, foregone_accepted=lost, gain_at_slot_cost=cost * withdrawn - lost)
+            if by_lanes:
+                metrics[name]["lanes"][group].update(outcome, threshold=thresholds[index], slot_cost=cost)
+            for key, value in outcome.items():
+                metrics[name][key] = metrics[name].get(key, 0) + value
+    return (*weights, *selected), metrics
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("train", "calibration", "test", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--slot-cost", type=float, default=.15,
-                        help="minimum accepted draft value per additional verifier slot (default .15)")
+    parser.add_argument("--by-lanes", action="store_true",
+                        help="fit v2 thresholds for 1, 2–4 and 5+ active GPU lanes, respectively")
+    costs = parser.add_mutually_exclusive_group()
+    costs.add_argument("--slot-cost", type=float, default=.15,
+                       help="minimum accepted draft value per additional verifier slot (default .15)")
+    costs.add_argument("--lane-slot-costs", type=float, nargs=3, metavar=("C1", "C4", "C8"),
+                       help="measured marginal verifier slot costs in accepted tokens for --by-lanes")
     args = parser.parse_args()
     try:
-        model, metrics = fit(*(read_trace(path) for path in (args.train, args.calibration, args.test)),
-                             slot_cost=args.slot_cost)
-        if model[-1] == 0.:
+        splits = [read_trace(path) for path in (args.train, args.calibration, args.test)]
+        model, metrics = fit(*splits, slot_cost=args.slot_cost, by_lanes=args.by_lanes,
+                             lane_slot_costs=args.lane_slot_costs)
+        if not any(model[4:]):
             raise ValueError("calibration found no cutoff better than no-cut at this slot cost")
-        if any(not math.isfinite(x) or abs(x) > 64. for x in model[:-1]):
+        if any(not math.isfinite(x) or abs(x) > 64. for x in model[:4]):
             raise ValueError("fitted cutoff coefficients exceed the recipe's numeric range")
         if metrics["test"]["gain_at_slot_cost"] <= 0.:
             raise ValueError("the calibrated cutoff did not beat no-cut on the untouched test split")
+        version = "v2:" if args.by_lanes else "v1:"
+        artifact = dict(model=version + ",".join(map(str, model)), metrics=metrics,
+                        slot_cost=args.lane_slot_costs or args.slot_cost)
+        if "scale" in splits[0][0]:
+            artifact["draft_scale"] = f"{splits[0][0]['scale'] / 100:.2f}"
         with args.output.open("x", encoding="utf-8") as output:
-            json.dump(dict(model="v1:" + ",".join(map(str, model)), metrics=metrics, slot_cost=args.slot_cost),
-                      output, indent=2, allow_nan=False)
+            json.dump(artifact, output, indent=2, allow_nan=False)
             output.write("\n")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

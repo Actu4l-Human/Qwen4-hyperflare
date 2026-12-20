@@ -53,6 +53,47 @@ class FitDraftTests(unittest.TestCase):
         self.assertEqual(metrics["test"]["withdrawn"], 300)
         self.assertEqual(metrics["test"]["foregone_accepted"], 0)
 
+    def test_lane_cutoff_uses_calibration_not_test_or_graph_capacity(self):
+        def split(run, reverse=False):
+            rows = []
+            for active in (1, 4, 8):
+                for i in range(60):
+                    # A single high-confidence proposal, then a low-confidence
+                    # tail. The whole tail pays off only at high concurrency.
+                    accepted = 4 if (active == 8) != reverse else 1
+                    rows.append(dict(round_(run, str(i), [15, 0, 0, 0], accepted, accepted + 1),
+                                     active=active, scale=110, context_log2=10))
+                    rows.append(dict(round_(run, str(i), [0], 0, 1),
+                                     active=active, scale=110, context_log2=10))
+            return rows
+
+        model, metrics = fit(split("a"), split("b"), split("c"), by_lanes=True)
+        changed, _ = fit(split("a"), split("b"), split("d", True), by_lanes=True)
+        self.assertEqual(model, changed)
+        self.assertEqual(len(model), 7)
+        self.assertGreater(model[4], model[6])
+        self.assertEqual(metrics["test"]["lanes"]["5+"]["foregone_accepted"], 0)
+        self.assertEqual(metrics["test"]["lanes"]["1"]["withdrawn"], 240)
+        self.assertEqual(metrics["test"]["lanes"]["2-4"]["withdrawn"], 240)
+        self.assertEqual(metrics["test"]["lanes"]["1"]["context_log2"], {"10": 120})
+        self.assertGreater(metrics["test"]["gain_at_slot_cost"], 0)
+
+    def test_v2_requires_consistent_scale_and_valid_live_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "train.log"
+            row = dict(round_("a", "1", [12], 1, 2), active=1, scale=110, context_log2=8)
+            path.write_text("qwen4_draft_v2 " + json.dumps(row) + "\n")
+            self.assertEqual(read_trace(path), [row])
+            for bad in (dict(active=0), dict(active=True), dict(scale=101), dict(context_log2=-1)):
+                path.write_text("qwen4_draft_v2 " + json.dumps(row | bad) + "\n")
+                with self.assertRaisesRegex(ValueError, "schema"):
+                    read_trace(path)
+            with self.assertRaisesRegex(ValueError, "scale"):
+                fit([row], [dict(row, run="b")], [dict(row, run="c", scale=115)], by_lanes=True)
+            with self.assertRaisesRegex(ValueError, "v2"):
+                fit([round_("a", "1", [12], 1, 2)], [dict(row, run="b")], [dict(row, run="c")],
+                    by_lanes=True)
+
     def test_trace_rejects_unknown_content_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "train.log"

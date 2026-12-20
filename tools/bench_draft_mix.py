@@ -26,6 +26,7 @@ from receipts import write_receipt
 
 SPLITS = {'train': 11037, 'calibration': 28061, 'test': 47339, 'benchmark': 63667}
 KINDS = ('python', 'config', 'tools', 'edit', 'code', 'prose')
+CLIENTS = (1, 2, 4, 8)
 WORDS = 'white pine stone rust copper river spruce blue fern cloud north tower meadow port'.split()
 
 
@@ -87,12 +88,14 @@ def fixture(kind, seed):
     return Job(kind, seed, [dict(role='user', content=prompt)], 256)
 
 
-def schedule(split):
+def schedule(split, *, clients=CLIENTS, kinds=KINDS):
     base = SPLITS[split]
-    schedule = [(n, task) for n in (1, 2, 4, 8) for task in KINDS]
+    schedule = [(n, task) for n in CLIENTS for task in KINDS]
     random.Random(base).shuffle(schedule)
+    # Filter after numbering so each subset retains its full-run prompts and seeds.
     for i, (n, task) in enumerate(schedule):
-        yield n, task, [fixture(task, base + i * 10 + lane) for lane in range(n)]
+        if n in clients and task in kinds:
+            yield n, task, [fixture(task, base + i * 10 + lane) for lane in range(n)]
 
 
 def source_counts(text):
@@ -164,21 +167,39 @@ def summarize(waves):
                 graded=sum(r['correct'] is not None for r in rows), correct=sum(r['correct'] is True for r in rows))
 
 
+def breakdown(waves):
+    """One synchronized wave per workload and concurrency, never pool unlike tasks."""
+    result = {}
+    for wave in waves:
+        detail = summarize([wave])
+        counts = wave['counters']
+        offered = counts.get('mtp_offered')
+        accepted = counts.get('mtp_accepted')
+        detail['mtp_acceptance'] = accepted / offered if offered and accepted is not None else None
+        result.setdefault(wave['kind'], {})[str(wave['clients'])] = detail
+    return result
+
+
 def main():
     p = client.ArgumentParser(description=__doc__)
     p.add_argument('--split', choices=SPLITS, default='benchmark')
+    p.add_argument('--clients', type=int, choices=CLIENTS, nargs='+', default=CLIENTS)
+    p.add_argument('--kinds', choices=KINDS, nargs='+', default=KINDS,
+                   help='code and prose measure free generation; python/config/tools/edit have exact grades')
     p.add_argument('--receipt', type=Path, required=True)
     args = p.parse_args()
     if args.receipt.exists() or args.receipt.is_symlink():
         p.error('choose a new receipt')
     if not client._is_loopback(urlsplit(client.endpoint()).hostname):
         p.error('use a dedicated loopback server')
-    model, _ = bp.preflight(8)
+    model, _ = bp.preflight(max(args.clients))
     if client.model_id() != model:
         raise client.ApiError('model changed before measurement')
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        waves = [wave(pool, kind, jobs, args.split) for _, kind, jobs in schedule(args.split)]
+    with ThreadPoolExecutor(max_workers=max(args.clients)) as pool:
+        jobs = schedule(args.split, clients=args.clients, kinds=args.kinds)
+        waves = [wave(pool, kind, batch, args.split) for _, kind, batch in jobs]
     summary = summarize(waves)
+    summary['by_kind_and_clients'] = breakdown(waves)
     write_receipt(args.receipt, dict(schema='draft-mix-v1', split=args.split, seed=SPLITS[args.split], waves=waves,
                                     complete=not summary['failed_requests'],
                                     sampling_summary=client.sampling_summary(agents.SAMPLING, metadata=client.model_sampling()),

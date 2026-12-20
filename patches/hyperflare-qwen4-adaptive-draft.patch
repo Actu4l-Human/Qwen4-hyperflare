@@ -1,0 +1,360 @@
+diff -r a/hyperflare_recipes/components/draft_sampling.py b/hyperflare_recipes/components/draft_sampling.py
+--- a/hyperflare_recipes/components/draft_sampling.py	2026-12-20 17:53:23.790016190 +0000
++++ b/hyperflare_recipes/components/draft_sampling.py	2026-12-20 17:55:43.736460493 +0000
+@@ -1007,6 +1007,7 @@
+     RUNNING_VAL: tl.constexpr,
+     HAS_ACTIVE_LIMITS: tl.constexpr,
+     COMPACT_OUT: tl.constexpr,
++    DRAFT_SCALE: tl.constexpr,
+ ):
+     """Single persistent per-request walk fusing selector scoring and conditional draft sampling."""
+     row = tl.program_id(0)
+@@ -1067,6 +1068,10 @@
+             ).to(tl.float32)
+             acc += tl.sum(s_val * _round(p_val * f_val).to(tl.float32)[None, :], axis=1)
+         score = tl.where(cand_in_succ, unary_val + _round(acc).to(tl.float32), -float("inf"))
++        if DRAFT_SCALE != 1.:
++            # Scale the corrected draft logit before penalties and filtering.
++            # Sampling and the verifier's q support share this exact score.
++            score *= DRAFT_SCALE
+ 
+         present = is_support & (raw_ids >= 0) & (raw_ids < V)
+         token_i32 = raw_ids.to(tl.int32)
+@@ -1253,6 +1258,7 @@
+     weights, features, unary, shortlist_ids, initial_pred,
+     requests, slots, generations, live_rows, seed, base_offset, block_state,
+     *, active=None, limits=None, compact: bool = False, valid_vocabulary: int | None = None,
++    draft_scale: float = 1.,
+ ) -> None:
+     """Execute the full sequential selector-scoring and conditional sampling walk in one launch."""
+     from ignition.components.sampling import RUNNING
+@@ -1288,7 +1294,7 @@
+         pred_w.shape[0], succ_limit, int(requests.vocab_size),
+         int(requests.capacity), batch, batch_pad, depth, d_pad,
+         support, k_pad, k_out, rank_dim, block_r,
+-        RUNNING, has_active_limits, compact,
++        RUNNING, has_active_limits, compact, draft_scale,
+         num_warps=num_warps, enable_fp_fusion=False,
+     )
+ 
+diff -r a/hyperflare_recipes/components/parallel_draft.py b/hyperflare_recipes/components/parallel_draft.py
+--- a/hyperflare_recipes/components/parallel_draft.py	2026-12-20 17:53:23.790185103 +0000
++++ b/hyperflare_recipes/components/parallel_draft.py	2026-12-20 17:55:43.759460578 +0000
+@@ -703,6 +703,10 @@
+         direct_shortlist = (self.shortlisted_selector is not None
+                             and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES
+                             and callable(getattr(self.shortlisted_selector, "score_shortlist", None)))
++        if w > 1 and getattr(o, "draft_scale", 1.) != 1. and not (
++            type(self.shortlisted_selector) is PreparedCandidateSelector and (use_compact_walk or direct_shortlist)
++        ):
++            raise ValueError("scaled DFlash2 requires corrected candidate-selector shortlist logits")
+         pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
+         if self.draft is not None and (proposals or fuse_markov):
+             if getattr(self.draft, "shortlist_output", False):
+@@ -1518,6 +1522,7 @@
+             if fused_walk:
+                 fused_selector_draft_walk(
+                     *walk_args, **walk_kwargs,
++                    draft_scale=getattr(o, "draft_scale", 1.),
+                     valid_vocabulary=getattr(self.shortlisted_selector, "valid_vocabulary", None),
+                 )
+             elif fused_lattice:
+@@ -1533,6 +1538,8 @@
+                         proposal_logits = None
+                         shortlist_scores = self.shortlisted_selector.score_shortlist(
+                             markov_token, step_position, selector_features, unary, shortlist_ids)
++                        if getattr(o, "draft_scale", 1.) != 1.:
++                            shortlist_scores = shortlist_scores * o.draft_scale
+                     elif sampler.has_source_logits:
+                         proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+                     else:
+diff -r a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py	2026-12-20 17:53:23.789390076 +0000
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py	2026-12-20 17:55:43.690460323 +0000
+@@ -171,7 +171,8 @@
+     def hybrid_draft_options(self):
+         return (getattr(self.parameters, "dflash2_hybrid_draft", "off"),
+                 getattr(self.parameters, "dflash2_cutoff_model", None),
+-                getattr(self.parameters, "dflash2_draft_trace", False))
++                getattr(self.parameters, "dflash2_draft_trace", False),
++                getattr(self.parameters, "dflash2_draft_scale", "1.00"))
+ 
+     @property
+     def stream_overlap(self) -> bool:
+@@ -440,7 +441,7 @@
+                 )
+             )
+         hybrid = config.hybrid_draft_options
+-        if hybrid != ("off", None, False):
++        if hybrid != ("off", None, False, "1.00"):
+             value["dflash2_hybrid_draft"] = hybrid
+         value["draft"] = None
+         if config.mtp:
+@@ -986,7 +987,7 @@
+     # Both tuning and compiled forwards depend on the projection layout and checkpoint.
+     tether_identity = _tether_identity(config, draft_config) if has_tether else None
+     hybrid_options = config.hybrid_draft_options
+-    use_hybrid = hybrid_options != ("off", None, False)
++    use_hybrid = hybrid_options != ("off", None, False, "1.00")
+     session = preparation_session(
+         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
+         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
+diff -r a/hyperflare_recipes/recipes/qwen38/dflash.py b/hyperflare_recipes/recipes/qwen38/dflash.py
+--- a/hyperflare_recipes/recipes/qwen38/dflash.py	2026-12-20 17:53:23.789582317 +0000
++++ b/hyperflare_recipes/recipes/qwen38/dflash.py	2026-12-20 17:55:43.725460452 +0000
+@@ -255,7 +255,7 @@
+                  shortlist_runtime=None, qsa_gather_runtime=None,
+                  block_proposal_broadcast=False, shortlist_only=False,
+                  vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
+-                 hybrid_draft_options=("off", None, False)):
++                 hybrid_draft_options=("off", None, False, "1.00")):
+         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
+         self.context, self.max_cache_pages = context, max_cache_pages
+         self.qsa_gather_runtime = qsa_gather_runtime
+@@ -264,14 +264,18 @@
+         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
+         self.draft_tables = None
+         self.hybrid_draft = None
+-        if hybrid_draft_options != ("off", None, False):
++        mode, model, trace, scale = hybrid_draft_options
++        self.draft_scale = float(scale)
++        if self.draft_scale != 1. and (not shortlist_only or vocabulary_top_k is None or weights.shard.world_size != 1):
++            raise ValueError("scaled DFlash2 requires the TP1 bounded shortlist verifier")
++        if mode != "off" or trace:
+             from .hybrid_draft import HybridDraft
+             from .hybrid_draft_config import parse_cutoff
+ 
+             if vocabulary_top_k is None or weights.shard.world_size != 1:
+                 raise ValueError("hybrid draft requires the TP1 bounded sparse target verifier")
+-            mode, model, trace = hybrid_draft_options
+-            self.hybrid_draft = HybridDraft(mode, None if model is None else parse_cutoff(model), trace, inputs, requests)
++            self.hybrid_draft = HybridDraft(mode, None if model is None else parse_cutoff(model),
++                                            trace, inputs, requests, scale=scale)
+         g = weights.geometry
+         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
+         key_heads = g.linear_num_key_heads // weights.shard.world_size
+diff -r a/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py b/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py
+--- a/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py	2026-12-20 17:53:23.789852798 +0000
++++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py	2026-12-20 17:55:43.670460248 +0000
+@@ -7,25 +7,30 @@
+ 
+ 
+ MODES = ("off", "copy", "learned", "both")
++SCALES = ("1.00", "1.05", "1.10", "1.15", "1.20")
+ 
+ 
+ def parse_cutoff(source):
+-    if not isinstance(source, str) or len(source) > 160 or not source.startswith("v1:"):
+-        raise ValueError("--dflash2-cutoff-model requires a v1 numeric artifact from tools/fit_draft.py")
++    if (not isinstance(source, str) or len(source) > 160 or not source.isascii()
++            or not source.startswith(("v1:", "v2:"))):
++        raise ValueError("--dflash2-cutoff-model requires a v1 or v2 numeric artifact from tools/fit_draft.py")
+     try:
+         values = tuple(float(x) for x in source[3:].split(","))
+     except ValueError as exc:
+         raise ValueError("--dflash2-cutoff-model requires finite numeric values") from exc
+-    if (len(values) != 5 or not all(math.isfinite(x) and abs(x) <= 64. for x in values[:4])
+-            or not 0. < values[4] <= 1.):
++    if (len(values) != (5 if source.startswith("v1:") else 7)
++            or not all(math.isfinite(x) and abs(x) <= 64. for x in values[:4])
++            or not all(0. <= x <= 1. for x in values[4:]) or not any(values[4:])):
+         raise ValueError("--dflash2-cutoff-model has invalid coefficients or cutoff")
+     return values
+ 
+ 
+-def validate_hybrid(mode, model, trace, *, dflash2, world_size, draft_tokens):
++def validate_hybrid(mode, model, trace, scale="1.00", *, dflash2, world_size, draft_tokens):
++    if scale not in SCALES:
++        raise ValueError(f"--dflash2-draft-scale must be one of {', '.join(SCALES)}")
+     if mode not in MODES:
+         raise ValueError(f"--dflash2-hybrid-draft must be one of {', '.join(MODES)}")
+-    if mode != "off" or trace or model is not None:
++    if mode != "off" or trace or model is not None or scale != "1.00":
+         if not dflash2 or world_size not in (None, 1) or not 1 <= draft_tokens <= 7:
+             raise ValueError("hybrid draft options require TP1 Qwen4 DFlash2 with 1–7 draft tokens")
+     if mode in ("learned", "both"):
+diff -r a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py	2026-12-20 17:53:23.789173851 +0000
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py	2026-12-20 17:55:43.676460271 +0000
+@@ -47,7 +47,7 @@
+ from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
+ from .draft_config import DRAFTERS, draft_spec
+ from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
+-from .hybrid_draft_config import MODES as HYBRID_DRAFT_MODES, validate_hybrid
++from .hybrid_draft_config import MODES as HYBRID_DRAFT_MODES, SCALES, validate_hybrid
+ 
+ # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
+ _TARGET_PAGE_LAYERS = 12
+@@ -656,6 +656,11 @@
+         False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+         requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
+     )
++    dflash2_draft_scale: str = param(
++        "1.00", flag="--dflash2-draft-scale", choices=SCALES,
++        group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_draft_scale", help="scale corrected Qwen4 DFlash2 proposal logits only",
++    )
+     dflash2_hybrid_draft: str = param(
+         "off", flag="--dflash2-hybrid-draft", choices=HYBRID_DRAFT_MODES,
+         group="advanced options", scope=ParameterScope.DEPLOYMENT,
+@@ -697,6 +702,7 @@
+         spec = self.speculation
+         try:
+             validate_hybrid(self.dflash2_hybrid_draft, self.dflash2_cutoff_model, self.dflash2_draft_trace,
++                            self.dflash2_draft_scale,
+                             dflash2=spec is not None and spec.method == "dflash2", world_size=context.world_size,
+                             draft_tokens=0 if spec is None else spec.draft_tokens)
+         except ValueError as exc:
+diff -r a/tests/components/test_fused_draft_walk_cuda.py b/tests/components/test_fused_draft_walk_cuda.py
+--- a/tests/components/test_fused_draft_walk_cuda.py	2026-12-20 17:53:53.531332658 +0000
++++ b/tests/components/test_fused_draft_walk_cuda.py	2026-12-20 17:58:53.798165206 +0000
+@@ -97,6 +97,44 @@
+     return block_state
+ 
+ 
++@pytest.mark.parametrize("scale", [1., 1.05, 1.10, 1.15, 1.20])
++def test_scaled_corrected_selector_matches_explicit_proposal_and_support(scale):
++    from hyperflare_recipes.components.draft_sampling import fused_selector_draft_walk
++
++    device = torch.device("cuda")
++    args = _make_state(device, 128, 2)
++    state, slots, gens, live, seed, offsets = args
++    _set_params(state, temp=.7, top_p=.95, pres=.2)
++    state.histogram[:, 3] = 1
++    proposals, block = _build_reference_chain(batch=2, depth=3, vocab=128, support=16,
++        state=state, slots=slots, gens=gens, live=live, seed=seed, base_offset=offsets)
++    pred = torch.ones((128, 16), device=device, dtype=torch.bfloat16)
++    succ = torch.zeros_like(pred)
++    succ[3, 0] = 1.
++    selector = _make_selector(pred, succ, 16)
++    features = torch.ones((2, 3, 16), device=device, dtype=torch.bfloat16)
++    unary = torch.linspace(0., 1., 16, device=device).expand(2, 3, -1).contiguous()
++    ids = torch.arange(16, device=device).expand(2, 3, -1).contiguous()
++    initial = torch.zeros(2, dtype=torch.int64, device=device)
++    actual = block.begin(device)
++    fused_selector_draft_walk(selector.weights, features, unary, ids, initial, *args, actual,
++                              draft_scale=scale)
++    # Include the predecessor/successor correction in the scaled logit,
++    # leaving request penalties and request temperature outside that scale.
++    logits = unary.clone()
++    logits[:, :, 3] += 1.
++    reference = _run_reference_chain(proposals, block, _make_selector(pred, torch.zeros_like(succ), 16),
++        features=features, unary=logits * scale, ids=ids, initial_pred=initial, slots=slots,
++        gens=gens, live=live, seed=seed, base_offset=offsets)
++    for key in ("support_ids", "sampled", "valid"):
++        assert torch.equal(actual[key], reference[key])
++    # As in the unscaled reference walk, the different reduction paths may
++    # round normalization by up to four FP32 ULPs.
++    actual_bits = actual["support_probabilities"].view(torch.int32)
++    expected_bits = reference["support_probabilities"].view(torch.int32)
++    assert (actual_bits - expected_bits).abs().max().item() <= 4
++
++
+ def _apply_mode(mode, *, state, slots, gens, live, base_offset, features, unary, ids, initial_pred, gen, vocab, support, batch, depth):
+     device = features.device
+     if mode == "topk_disabled":
+diff -r a/tests/recipes/test_qwen4_hybrid_draft.py b/tests/recipes/test_qwen4_hybrid_draft.py
+--- a/tests/recipes/test_qwen4_hybrid_draft.py	2026-12-20 17:53:53.531225233 +0000
++++ b/tests/recipes/test_qwen4_hybrid_draft.py	2026-12-20 17:54:46.990250135 +0000
+@@ -41,6 +41,40 @@
+     assert parse_cutoff("v1:-1,2,-3,4,0.1") == (-1., 2., -3., 4., .1)
+ 
+ 
++def test_concurrency_cutoff_requires_three_bounded_thresholds():
++    assert parse_cutoff("v2:0,0,0,0,0,.15,.3") == (0., 0., 0., 0., 0., .15, .3)
++    for invalid in ("0,0,0", ".1,.2", ".1,nan,.2", ".1,.2,1.1"):
++        with pytest.raises(ValueError):
++            parse_cutoff("v2:0,0,0,0," + invalid)
++
++
++def test_padded_graph_uses_actual_active_rows_and_reports_scale():
++    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
++        pytest.skip("requires opt-in CUDA tests")
++    def tensor(data, dtype=torch.int64):
++        return torch.tensor(data, dtype=dtype, device="cuda")
++
++    args = SimpleNamespace(row_slot_ids=tensor(range(8), torch.int32), row_generations=tensor([17] * 8),
++                           query_lengths=tensor([4] * 8, torch.int32))
++    state = SimpleNamespace(capacity=8, grammar_enabled=tensor([0] * 8, torch.int32))
++    policy = HybridDraft("learned", (0., 0., 0., 0., .10, .20, .40), True, args, state, scale="1.15")
++    for active, width in ((1, 4), (4, 3), (8, 2)):
++        proposal = SimpleNamespace(before=tensor([12] * 8), active=tensor([i < active for i in range(8)], torch.bool),
++            candidates=tensor([[19, 61, 62, 63]] * 8), drafts=tensor([[61, 62, 63]] * 8),
++            valid=tensor([[True] * 3] * 8, torch.bool), support_ids=tensor([[[61, 70]] * 3] * 8),
++            support_probabilities=tensor([[[.5, .5]] * 3] * 8, torch.float32))
++        limits, trace, copied = policy.rewrite(proposal, 8, 4)
++        assert limits.tolist() == [width] * active + [4] * (8 - active)
++        completion = SimpleNamespace(records=torch.full((1, 8, 32), -1, device="cuda", dtype=torch.int64))
++        completion.records[0, :active, 9] = width - 1
++        committed = SimpleNamespace(emitted_count=proposal.active.int())
++        policy.report(completion, tensor([0], torch.int32), committed, trace, copied, 8)
++        payload = completion.records[0, 0, 12].item()
++        assert (payload >> 28) & 255 == active
++        assert (payload >> 36) & 7 == 3
++        assert payload & ((1 << 28) - 1) == (0x888 & ((1 << (4 * (width - 1))) - 1))
++
++
+ def test_copy_uses_longest_match_replaces_entire_distribution_and_respects_generation():
+     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+         pytest.skip("requires opt-in CUDA tests")
+--- a/hyperflare_recipes/recipes/qwen38/hybrid_draft.py	2026-12-20 17:53:23.789715037 +0000
++++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft.py	2026-12-20 17:56:32.652641844 +0000
+@@ -11,2 +11,3 @@
+ from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
++from .hybrid_draft_config import SCALES
+ 
+@@ -81,3 +82,5 @@
+              COPY: tl.constexpr, LEARNED: tl.constexpr, TRACE: tl.constexpr,
+-             BIAS: tl.constexpr, PEAK: tl.constexpr, DEPTH: tl.constexpr, CROSS: tl.constexpr, TAU: tl.constexpr):
++             BIAS: tl.constexpr, PEAK: tl.constexpr, DEPTH: tl.constexpr, CROSS: tl.constexpr,
++             TAU1: tl.constexpr, TAU4: tl.constexpr, TAU8: tl.constexpr,
++             BATCH: tl.constexpr, BPAD: tl.constexpr, SCALE_INDEX: tl.constexpr):
+     row = tl.program_id(0)
+@@ -93,2 +96,10 @@
+         unconstrained = tl.load(Grammar + slot) == 0
++        # Graphs can be padded. Count only validated live rows, not batch capacity.
++        if TRACE or (TAU1 != TAU4) or (TAU1 != TAU8):
++            rows = tl.arange(0, BPAD)
++            live = tl.load(Active + rows, rows < BATCH, other=0)
++            lanes = tl.sum((live != 0).to(tl.int32), axis=0)
++            tau = tl.where(lanes == 1, TAU1, tl.where(lanes <= 4, TAU4, TAU8))
++        else:
++            tau = TAU1
+         if COPY:
+@@ -118,2 +129,6 @@
+                         tl.store(SupportProbs + cells, tl.where(first, 1., 0.), mask)
++        if TRACE:
++            # Keep the low 28 bits for peak bins. Grammar rows are never training data.
++            metadata = (lanes.to(tl.int64) << 28) | (SCALE_INDEX << 36)
++            trace = tl.where(unconstrained, metadata, -1)
+         if LEARNED or TRACE:
+@@ -134,3 +149,3 @@
+                                 survival *= 1. / (1. + tl.exp(logit))
+-                                count = tl.where(survival < TAU, i, count)
++                                count = tl.where(survival < tau, i, count)
+                         if TRACE:
+@@ -144,3 +159,3 @@
+ def _report(Records, Frame, Slots, Counts, Peaks, Copied,
+-            CAPACITY: tl.constexpr, FIELDS: tl.constexpr, TAG: tl.constexpr, TRACE: tl.constexpr):
++            CAPACITY: tl.constexpr, FIELDS: tl.constexpr, TRACE_TAG: tl.constexpr, TRACE: tl.constexpr):
+     row = tl.program_id(0)
+@@ -153,2 +168,4 @@
+         if TRACE:
++            encoded = tl.load(Peaks + row)
++            TAG = tl.where(encoded < 0, -1, TRACE_TAG | (encoded & (0x7ff << 28)))
+             bits = (tl.full((), 1, tl.int64) << (4 * offered)) - 1
+@@ -158,5 +175,6 @@
+ class HybridDraft:
+-    def __init__(self, mode, model, trace, inputs, requests):
++    def __init__(self, mode, model, trace, inputs, requests, *, scale="1.00"):
+         self.copy = mode in ("copy", "both")
+-        self.model = model
++        self.model = (*model, model[-1], model[-1]) if model is not None and len(model) == 5 else model
++        self.scale_index = SCALES.index(scale)
+         self.trace = trace
+@@ -201,3 +219,4 @@
+             _HISTORY, _MIN_MATCH, _MAX_MATCH, _TEXT_LIMIT, self.copy, self.model is not None, self.trace,
+-            *(self.model if self.model is not None else (0., 0., 0., 0., 0.)),
++            *(self.model if self.model is not None else (0.,) * 7),
++            batch, triton.next_power_of_2(batch), self.scale_index,
+             num_warps=4, enable_fp_fusion=False)

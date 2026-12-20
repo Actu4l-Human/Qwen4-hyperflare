@@ -20,6 +20,28 @@ class MixTest(unittest.TestCase):
                     if task in ('python', 'config'):
                         self.assertNotIn(job.want, job.messages[0]['content'])
 
+    def test_filtered_waves_preserve_exact_full_schedule_requests(self):
+        full = list(mix.schedule('benchmark'))
+        subset = list(mix.schedule('benchmark', clients=[1, 4, 8], kinds=['code', 'tools']))
+        self.assertEqual(subset, [w for w in full if w[0] != 2 and w[1] in ('code', 'tools')])
+        self.assertEqual({(n, k) for n, k, _ in subset},
+                         {(1, 'code'), (4, 'code'), (8, 'code'), (1, 'tools'), (4, 'tools'), (8, 'tools')})
+
+    def test_report_separates_concurrency_and_kind_with_real_wall_time(self):
+        def sample(n, kind, wall, correct):
+            return dict(clients=n, kind=kind, wall_s=wall,
+                        counters={'mtp_accepted': 12, 'mtp_offered': 16},
+                        rows=[dict(valid=True, correct=correct, completion_tokens=30)] * n)
+
+        report = mix.breakdown([sample(1, 'code', 2, None), sample(4, 'code', 3, None),
+                                sample(4, 'tools', 1, False)])
+        self.assertEqual(report['code']['4']['tokens_per_s'], 40.)
+        self.assertEqual(report['code']['1']['tokens_per_s'], 15.)
+        self.assertEqual(report['code']['1']['graded'], 0)
+        self.assertEqual(report['tools']['4']['graded'], 4)
+        self.assertEqual(report['tools']['4']['correct'], 0)
+        self.assertEqual(report['tools']['4']['mtp_acceptance'], .75)
+
     def test_timing_never_opts_into_confidence_collection(self):
         salts = [mix.cache_scope(split) for split in mix.SPLITS]
         for split, salt in zip(mix.SPLITS, salts, strict=True):
