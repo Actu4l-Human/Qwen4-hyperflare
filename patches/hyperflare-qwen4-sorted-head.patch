@@ -1,0 +1,104 @@
+--- a/hyperflare_recipes/components/draft_sampling.py
++++ b/hyperflare_recipes/components/draft_sampling.py
+@@ -330,6 +330,17 @@
+     tl.store(PackedTopP + row, tl.load(Params + safe * 6 + 1))
+ 
+ 
++@triton.jit
++def _sorted_candidates(Ids, Scores, index, SUPPORT: tl.constexpr, V: tl.constexpr):
++    # Sort token and column as a single key. The value is a column in the
++    # original projected shortlist, not a vocabulary ID. Support is <=64.
++    raw = tl.load(Ids + index, index < SUPPORT, other=V).to(tl.int64)
++    pairs = tl.sort((tl.where((raw >= 0) & (raw < V), raw, V) << 8) | index.to(tl.int64))
++    token = pairs >> 8
++    score = tl.load(Scores + (pairs & 255), token < V, other=-float("inf")).to(tl.float32)
++    return token, score
++
++
+ @triton.jit(do_not_specialize=["candidate_stride", "score_stride", "id_stride"])
+ def _draft_shortlist_score_candidates(
+     ShortlistScores, ShortlistIds, Histogram, PrefixIds, Slots, Generations, LiveRows,
+@@ -354,18 +365,13 @@
+         draft = tl.load(PrefixIds + row * candidate_stride + index)
+         prefix_valid &= (draft >= 0) & (draft < V)
+ 
++    # Qwen4's support is dynamic, not the fixed head in hyperflare-recipes #575.
++    # Sort (token, original column) in registers, then read corrected scores
++    # directly. Sentinel lanes cannot win a tie or acquire probability mass.
+     index = tl.arange(0, POOL)
+-    is_support = index < SUPPORT
+-    padding = index - SUPPORT
+-    token = tl.load(ShortlistIds + row * id_stride + index, is_support, other=0)
+-    token = tl.where(is_support, token, padding)
+-    present = is_support | ((padding >= 0) & (padding < K + SUPPORT) & (padding < V))
+-    for entry in tl.static_range(SUPPORT):
+-        support_id = tl.load(ShortlistIds + row * id_stride + entry)
+-        present &= is_support | (token != support_id)
+-    present &= (token >= 0) & (token < V)
+-
+-    score = tl.load(ShortlistScores + row * score_stride + index, is_support, other=-float("inf")).to(tl.float32)
++    token, score = _sorted_candidates(ShortlistIds + row * id_stride, ShortlistScores + row * score_stride,
++                                      index, SUPPORT, V)
++    present = token < V
+     temperature = tl.load(Params + safe * 6)
+     repetition = tl.load(Params + safe * 6 + 3)
+     presence = tl.load(Params + safe * 6 + 4)
+@@ -373,7 +379,7 @@
+     neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
+         & (frequency.to(tl.int32, bitcast=True) == 0))
+     if not neutral:
+-        count = tl.load(Histogram + safe * hist_stride + token, is_support & present, other=0)
++        count = tl.load(Histogram + safe * hist_stride + token, present, other=0)
+         for idx in tl.static_range(PREFIX):
+             draft = tl.load(PrefixIds + row * candidate_stride + idx)
+             count += ((token == draft) & (draft >= 0) & (draft < V)).to(tl.int32)
+@@ -382,13 +388,12 @@
+         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
+     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
+     if tl.load(GrammarEnabled + safe) != 0:
+-        word = tl.load(GrammarMask + safe * mask_stride + token // 32, is_support & present, other=0)
++        word = tl.load(GrammarMask + safe * mask_stride + token // 32, present, other=0)
+         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+-    score = tl.where(is_support, score, -float("inf"))
+ 
+-    has_nan = tl.max((is_support & present & (score != score)).to(tl.int32), 0)
++    has_nan = tl.max((present & (score != score)).to(tl.int32), 0)
+     maximum = tl.where(has_nan != 0, float("nan"),
+-                       tl.max(tl.where(is_support & present, score, -float("inf")), 0))
++                       tl.max(tl.where(present, score, -float("inf")), 0))
+     finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
+     tl.store(Maximum + row, maximum)
+     tl.store(Valid + row, live & prefix_valid & finite)
+@@ -548,6 +553,8 @@
+                 or scores.stride(-1) != 1 or ids.shape != scores.shape):
+             raise ValueError("draft shortlist scores require matching FP32 scores and Int64 IDs with at most 64 candidates")
+         self.proposal.bind_shortlist(ids, self.shortlist_candidates)
++        # Direct scores never need filler IDs from the rest of the vocabulary.
++        self.proposal._candidate_geometry = (1, DRAFT_CANDIDATES, DRAFT_CANDIDATES, self.state.capacity)
+         self.source_shortlist_scores = scores
+         self.has_shortlist_scores = True
+ 
+@@ -613,8 +620,8 @@
+                 self.source_shortlist_scores.stride(0), shortlist_ids.stride(0),
+             ), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch, V=vocab,
+                 PREFIX=self.prefix_offset, SUPPORT=self.source_shortlist_scores.shape[1],
+-                POOL=4 * DRAFT_CANDIDATES, K=DRAFT_CANDIDATES, RUNNING=RUNNING,
+-                num_warps=4, enable_fp_fusion=False)
++                POOL=DRAFT_CANDIDATES, K=DRAFT_CANDIDATES, RUNNING=RUNNING,
++                num_warps=1, enable_fp_fusion=False)
+             self._prepared = True
+             self._shortlist_score_kernel()
+             self.proposal.prepare(candidates_prepared=True)
+@@ -1047,8 +1054,10 @@
+     for t in range(DEPTH):
+         pred_valid = (prev_token >= 0) & (prev_token < PRED_VOCAB)
+         safe_pred = tl.minimum(tl.maximum(prev_token, 0), PRED_VOCAB - 1)
+-        raw_ids = tl.load(ShortlistIds + row_i64 * id_b_stride + t * id_t_stride + k_offs, mask=is_support, other=0).to(tl.int64)
+-        unary_val = tl.load(Unary + row_i64 * unary_b_stride + t * unary_t_stride + k_offs, mask=is_support, other=-float("inf")).to(tl.float32)
++        raw_ids, unary_val = _sorted_candidates(
++            ShortlistIds + row_i64 * id_b_stride + t * id_t_stride,
++            Unary + row_i64 * unary_b_stride + t * unary_t_stride, k_offs, SUPPORT, V,
++        )
+         cand_in_succ = is_support & pred_valid & (raw_ids >= 0) & (raw_ids < SUCC_VOCAB)
+         safe_succ_ids = tl.minimum(tl.maximum(raw_ids, 0), SUCC_VOCAB - 1)
+ 

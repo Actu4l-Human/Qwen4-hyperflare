@@ -1,0 +1,57 @@
+--- a/hyperflare_recipes/components/vocabulary.py
++++ b/hyperflare_recipes/components/vocabulary.py
+@@ -233,7 +233,29 @@
+ _E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+ 
+ 
+-def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor, read_chunk):
++# Uniform draft-only adaptation of hyperflare-recipes #570 (Apache-2.0).
++_E2M1_LEVELS = (0., .5, 1., 1.5, 2., 3., 4., 6.)
++
++
++def _minimum_error_scale(block, base, global_scale, bounds, levels):
++    """Minimize reconstruction error after E4M3 rounding; retain RTN on ties."""
++    magnitude = block.abs()
++    best_error = None
++    for multiplier in (1., *(0.65 + i * 0.0375 for i in range(25))):
++        scale = (base * multiplier).clamp(max=448.).to(torch.float8_e4m3fn).float()
++        effective = (scale / global_scale).unsqueeze(-1)
++        codes = torch.bucketize(magnitude / torch.where(effective > 0, effective, 1.), bounds, out_int32=True)
++        error = (levels[codes] * effective - magnitude).square().sum(-1)
++        if best_error is None:
++            best_error, best_scale = error, scale
++        else:
++            best_scale = torch.where(error < best_error, scale, best_scale)
++            best_error = torch.minimum(error, best_error)
++    return best_scale.to(torch.float8_e4m3fn)
++
++
++def _quantize_nvfp4_blocks(rows: int, columns: int, *, device, rows_per_chunk: int, max_abs: torch.Tensor,
++                           read_chunk, search=False):
+     """Pack chunk-dequantized FP32 [chunk, columns] rows into an uncalibrated NVFP4LinearWeight."""
+     from b12x.gemm.blockscaled import pack_weight
+     from b12x.quantization import swizzle_block_scale
+@@ -242,10 +264,13 @@
+     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
+     scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
+     bounds = torch.tensor(_E2M1_BOUNDS, device=device)
++    levels = torch.tensor(_E2M1_LEVELS, device=device) if search else None
+     for start in range(0, rows, rows_per_chunk):
+         end = min(start + rows_per_chunk, rows)
+         block = read_chunk(start, end).view(-1, columns // 16, 16)
+-        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
++        base = block.abs().amax(-1) / 6.0 * global_scale
++        scale = (_minimum_error_scale(block, base, global_scale, bounds, levels) if search
++                 else base.clamp(max=448.0).to(torch.float8_e4m3fn))
+         effective = scale.float() / global_scale
+         quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
+         codes = (
+@@ -280,7 +305,7 @@
+         max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+     return _quantize_nvfp4_blocks(
+         rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+-        read_chunk=lambda start, end: weight[start:end].float(),
++        read_chunk=lambda start, end: weight[start:end].float(), search=True,
+     )
+ 
+ 
