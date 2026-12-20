@@ -1,0 +1,253 @@
+diff -r a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -639,7 +639,7 @@
+     vision_embedding_cache_entries: int = param(
+         0, flag="--vision-embedding-cache-entries", metavar="N",
+         group="advanced options", scope=ParameterScope.DEPLOYMENT,
+-        help="reserve N GPU vision embedding rows (0–32), for salted single-image Qwen4 requests on one GPU",
++        help="reserve N GPU vision embedding rows (0–32), for salted Qwen4 attachments on one GPU",
+     )
+     dflash2_drafter: str | None = param(
+         None, flag="--dflash2-drafter", choices=tuple(DRAFTERS),
+diff -r a/hyperflare_recipes/recipes/qwen38/vision_state.py b/hyperflare_recipes/recipes/qwen38/vision_state.py
+--- a/hyperflare_recipes/recipes/qwen38/vision_state.py
++++ b/hyperflare_recipes/recipes/qwen38/vision_state.py
+@@ -65,7 +65,8 @@
+         if type(entries) is not int or not 1 <= entries <= 32:
+             raise ValueError("vision embedding cache requires 1–32 rows")
+         return cls(torch.empty((entries, PATCHES // 4, 2048), dtype=torch.bfloat16, device=device),
+-                   torch.full((1,), -1, dtype=torch.int32, device=device))
++                   # [first cache row, second cache row, patch split (0 for one image)]
++                   torch.tensor([-1, -1, 0], dtype=torch.int32, device=device))
+ 
+     def buffers(self):
+         return {"vision_embedding_rows_v1": self.rows, "vision_embedding_row_v1": self.row}
+@@ -142,6 +143,8 @@
+     BLOCK: tl.constexpr,
+     SLOTS: tl.constexpr = 4,
+     FEATURE_SLOTS: tl.constexpr = 4,
++    Selector=None,
++    ENTRIES: tl.constexpr = 0,
+ ):
+     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+     slot, epoch, count, offset = (
+@@ -162,11 +165,16 @@
+     error |= tl.where(active & (~epoch_valid | ~running), 2, 0)
+     geometry = (count > 0) & (count <= CAPACITY) & (count % 4 == 0)
+     geometry &= (tl.load(Cu) == 0) & (tl.load(Cu + 1) == count)
++    if ENTRIES:
++        first, second, split = tl.load(Selector), tl.load(Selector + 1), tl.load(Selector + 2)
++        geometry &= (first >= -1) & (first < ENTRIES) & (second >= -1) & (second < ENTRIES)
++        geometry &= ((split == 0) & (second == -1)) | (
++            (split > 0) & (split < count) & (split % 4 == 0) & ((second < 0) | (first != second)))
+     error |= tl.where(active & ~geometry, 4, 0)
+     same_features = tl.load(FeatureGeneration + slot, slot_valid, other=0) == epoch
+     previous_count = tl.load(FeatureCount + slot, slot_valid, other=0)
+     append = offset == tl.where(same_features, previous_count, 0)
+-    append &= (offset >= 0) & (offset + count // 4 <= _JIT_FEATURES)
++    append &= (offset >= 0) & (offset <= _JIT_FEATURES - count // 4)
+     error |= tl.where(active & ~append, 8, 0)
+     live_patches = tl.minimum(tl.maximum(count, 0), CAPACITY)
+     metadata_mask = active & (index < live_patches * 4)
+@@ -202,6 +210,7 @@
+     SafeNum,
+     CAPACITY: tl.constexpr,
+     BLOCK: tl.constexpr,
++    Selector=None,
+ ):
+     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+     count = tl.where(tl.load(Errors) == 0, tl.load(Num), 0)
+@@ -216,7 +225,12 @@
+     if tl.program_id(0) == 0:
+         tl.store(SafeNum, count)
+         tl.store(SafeCu, 0)
+-        tl.store(SafeCu + 1, count)
++        if Selector is not None:
++            split = tl.load(Selector + 2)
++            tl.store(SafeCu + 1, tl.where((count > 0) & (split > 0), split, count))
++            tl.store(SafeCu + 2, count)
++        else:
++            tl.store(SafeCu + 1, count)
+ 
+ 
+ @triton.jit
+@@ -262,9 +276,12 @@
+     value = tl.load(Output + index, valid, other=0)
+     tl.store(Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index, value, valid)
+     if CACHE_ENTRIES:
+-        row = tl.load(CacheRow).to(tl.int64)
+-        tl.store(CacheRows + row * (_JIT_PATCHES // 4) * FEATURE_WIDTH + index,
+-                 value, valid & (row >= 0) & (row < CACHE_ENTRIES) & (offset == 0))
++        boundary = tl.load(CacheRow + 2).to(tl.int64) // 4 * FEATURE_WIDTH
++        second = (boundary > 0) & (index >= boundary)
++        row = tl.where(second, tl.load(CacheRow + 1), tl.load(CacheRow)).to(tl.int64)
++        local_index = tl.where(second, index - boundary, index)
++        tl.store(CacheRows + row * (_JIT_PATCHES // 4) * FEATURE_WIDTH + local_index,
++                 value, valid & (row >= 0) & (row < CACHE_ENTRIES))
+ 
+ 
+ @triton.jit
+@@ -283,8 +300,10 @@
+     valid_geometry = (patches > 0) & (patches <= _JIT_PATCHES) & (patches % 4 == 0)
+     valid_geometry &= (row >= 0) & (row < CACHE_ENTRIES)
+     same_epoch = tl.load(FeatureGeneration + slot, physical, other=0) == epoch
+-    valid_offset = (tl.load(Offset) == 0) & (
+-        ~same_epoch | (tl.load(FeatureCount + slot, physical, other=0) == 0))
++    offset = tl.load(Offset)
++    previous = tl.load(FeatureCount + slot, physical, other=0)
++    valid_offset = (offset == tl.where(same_epoch, previous, 0)) & (offset >= 0)
++    valid_offset &= offset <= _JIT_FEATURES - patches // 4
+     error = tl.where(active & ~valid_slot, 1, 0) | tl.where(active & ~valid_epoch, 2, 0)
+     error |= tl.where(active & ~valid_geometry, 4, 0) | tl.where(active & ~valid_offset, 8, 0)
+     tl.store(Errors, error)
+@@ -292,17 +311,18 @@
+ 
+ @triton.jit
+ def _embedding_replay_copy(
+-    CacheRows, CacheRow, Arena, FeatureSlot, Num, Errors,
++    CacheRows, CacheRow, Arena, FeatureSlot, Num, Offset, Errors,
+     WIDTH: tl.constexpr, BLOCK: tl.constexpr, GRID: tl.constexpr,
+ ):
+     count = tl.load(Num)
+     if (tl.load(Errors) == 0) & (count > 0):
+         row, slot = tl.load(CacheRow).to(tl.int64), tl.load(FeatureSlot).to(tl.int64)
+         extent = count // 4 * WIDTH
++        offset = tl.load(Offset).to(tl.int64)
+         for start in range(tl.program_id(0) * BLOCK, extent, GRID * BLOCK):
+             index = start + tl.arange(0, BLOCK)
+             data = tl.load(CacheRows + row * (_JIT_PATCHES // 4) * WIDTH + index, index < extent, other=0)
+-            tl.store(Arena + slot * _JIT_FEATURES * WIDTH + index, data, index < extent)
++            tl.store(Arena + (slot * _JIT_FEATURES + offset) * WIDTH + index, data, index < extent)
+ 
+ 
+ @triton.jit
+@@ -431,7 +451,8 @@
+             requests,
+             output,
+         )
+-        self.metadata = VisionMetadata.allocate(capacity, 1, device)
++        self.segments = 2 if embedding_cache is not None else 1
++        self.metadata = VisionMetadata.allocate(capacity, self.segments, device)
+         def zeros(shape, dtype):
+             return torch.zeros(shape, dtype=dtype, device=device)
+         self.pixels = pixels
+@@ -440,7 +461,7 @@
+         if embedding_cache is not None:
+             _require(embedding_cache.rows, (embedding_cache.rows.shape[0], PATCHES // 4, width),
+                      torch.bfloat16, device, "vision embedding cache rows")
+-            _require(embedding_cache.row, (1,), torch.int32, device, "vision embedding cache row")
++            _require(embedding_cache.row, (3,), torch.int32, device, "vision embedding cache selector")
+         self.errors = zeros((1,), torch.int32)
+         self._prepared = False
+         i, m, f, r = inputs, self.metadata, features, requests
+@@ -536,7 +557,9 @@
+     def prepare(self):
+         cache = self.embedding_cache
+         cache_args = () if cache is None else (cache.rows, cache.row, cache.rows.shape[0])
+-        self._calls = tuple(_compile(kernel, (*args, self.requests.capacity, self.features.arena.shape[0]) if kernel is _vision_validate
++        self._calls = tuple(_compile(kernel, (*args, self.requests.capacity, self.features.arena.shape[0],
++                                              *cache_args[1:]) if kernel is _vision_validate
++            else (*args, cache.row) if kernel is _vision_sanitize and cache is not None
+             else (*args, self.features.arena.shape[0], self.width, *cache_args) if kernel is _feature_copy
+             else (*args, self.requests.capacity) if kernel is _vision_finish else args, grid)
+             for kernel, args, grid in self._kernels)
+@@ -568,7 +591,7 @@
+         if not self._prepared:
+             raise RuntimeError("vision handoff prepare() must complete before capture")
+         device = self.features.arena.device
+-        metadata = VisionMetadata.allocate(self.capacity, 1, device)
++        metadata = VisionMetadata.allocate(self.capacity, self.segments, device)
+         values = {"errors": torch.zeros((1,), dtype=torch.int32, device=device),
+                   "pixels": torch.empty((self.capacity, 1536), dtype=torch.bfloat16, device=device),
+                   **{name: getattr(metadata, name) for name in metadata.__dataclass_fields__}}
+@@ -596,7 +619,7 @@
+             r.capacity, f.arena.shape[0], cache.rows.shape[0],
+         ), (1, 1, 1))
+         self.copy = _compile(_embedding_replay_copy, (
+-            cache.rows, cache.row, f.arena, f.feature_slot, i.vision_num_patches, errors,
++            cache.rows, cache.row, f.arena, f.feature_slot, i.vision_num_patches, i.vision_feature_offset, errors,
+             f.arena.shape[2], 1024, 256,
+         ), (256, 1, 1))
+         self.finish = _compile(_vision_finish, (
+diff -r a/tests/recipes/test_qwen38_vision_state.py b/tests/recipes/test_qwen38_vision_state.py
+--- a/tests/recipes/test_qwen38_vision_state.py
++++ b/tests/recipes/test_qwen38_vision_state.py
+@@ -54,7 +54,7 @@
+     features = VisionFeatureState.allocate(device, image_slots=2, width=2048)
+     inputs = VisionInputs.allocate(device)
+     requests = DeviceRequestState.allocate(device)
+-    cache = VisionEmbeddingCache.allocate(device, 1)
++    cache = VisionEmbeddingCache.allocate(device, 2)
+     records = torch.zeros((2, 4, 32), dtype=torch.int64, device=device)
+     frame = torch.zeros(1, dtype=torch.int32, device=device)
+     seq = torch.ones(1, dtype=torch.int64, device=device)
+@@ -65,8 +65,11 @@
+     operation.functional()
+     replay = PreparedVisionEmbeddingReplay(inputs, features, requests, cache, completion_outputs(records), frame, seq)
+ 
++    boundaries = torch.empty(3, dtype=torch.int32, device=device)
++
+     def publish():
+-        values, _ = operation.begin()
++        values, metadata = operation.begin()
++        boundaries.copy_(metadata.cu_seqlens)
+         operation.finish(values, output)
+ 
+     save, load = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+@@ -80,8 +83,11 @@
+     inputs.vision_generation.fill_(17)
+     inputs.vision_num_patches.fill_(16)
+     inputs.vision_cu_seqlens[1] = 16
+-    cache.row.fill_(0)
++    cache.row.copy_(torch.tensor([0, 1, 4], device=device))
+     save.replay()
++    assert boundaries.tolist() == [0, 4, 16]
++    assert torch.equal(cache.rows[0, :1], output[:1])
++    assert torch.equal(cache.rows[1, :3], output[1:4])
+     expected = features.arena[1, :4].clone()
+     assert torch.equal(expected.view(torch.int16), output[:4].view(torch.int16))
+ 
+@@ -93,7 +99,14 @@
+     inputs.vision_generation.fill_(29)
+     frame.fill_(1)
+     seq.fill_(2)
++    inputs.vision_num_patches.fill_(12)
++    cache.row.copy_(torch.tensor([1, -1, 0], device=device))
+     load.replay()
++    inputs.vision_num_patches.fill_(4)
++    inputs.vision_feature_offset.fill_(3)
++    cache.row[0] = 0
++    load.replay()
++    expected = torch.cat((expected[1:], expected[:1]))
+     assert torch.equal(features.arena[0, :4].view(torch.int16), expected.view(torch.int16))
+     assert torch.all(features.arena[0, 4:] == 3) and torch.all(features.arena[1] == 3)
+     assert features.generation[1].item() == 29 and features.count[1].item() == 4
+@@ -101,14 +114,26 @@
+ 
+     # A stale generation plus out-of-range row must not modify a different live request.
+     inputs.vision_generation.fill_(28)
+-    cache.row.fill_(1)
++    inputs.vision_feature_offset.zero_()
++    cache.row[0] = 2
+     seq.fill_(3)
+     load.replay()
+     assert records[1, 1, :8].tolist() == [28, 3, 0, 0, -1, 3, 134, 0]
+     assert requests.status[1].item() == 1 and features.count[1].item() == 4
+     assert torch.equal(features.arena[0, :4].view(torch.int16), expected.view(torch.int16))
+ 
++    # Malformed split cannot expose adjacent segments or overwrite stored embeddings.
++    inputs.vision_generation.fill_(29)
++    inputs.vision_feature_offset.fill_(4)
++    inputs.vision_num_patches.fill_(16)
++    cache.row.copy_(torch.tensor([1, 0, 5], device=device))
++    save.replay()
++    assert boundaries.tolist() == [0, 0, 0]
++    assert records[1, 1, 6].item() == 132
++    assert torch.equal(cache.rows[1, :3], output[1:4])
++    assert torch.all(features.arena[0, 4:] == 3)
+ 
++
+ def _device():
+     assert os.environ.get("CUDA_VISIBLE_DEVICES")
+     return torch.device("cuda", 0)
