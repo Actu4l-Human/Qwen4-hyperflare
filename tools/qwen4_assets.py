@@ -150,10 +150,8 @@ def install_flare(root: Path, *, version: str = "0.7.5") -> Path:
     return _executable(root / "flare/flare", asset)
 
 
-def install_build_tools(root: Path) -> None:
-    """Install uv and a Rust host sysroot without executing upstream installers."""
-    _unpack(root, _UV, root / "uv", (_UV_DIR,))
-    _executable(root / "uv/uv", _UV)
+def install_rust(root: Path) -> None:
+    """Install a pinned Rust host sysroot without executing upstream installers."""
     rust = root / "rust"
     components = tuple(f"{_RUST_DIR}/{name}" for name in ("rustc", "cargo", f"rust-std-{_TARGET}"))
     # Rust's component manifests are inputs to its installer, not payload files.
@@ -162,3 +160,10 @@ def install_build_tools(root: Path) -> None:
     _executable(rust / "bin/cargo", _RUST)
     if not any((rust / "lib" / "rustlib" / _TARGET / "lib").glob("libstd-*.rlib")):
         raise RuntimeError(f"{_RUST.filename}: missing host standard library")
+
+
+def install_build_tools(root: Path) -> None:
+    """Install uv and the pinned Rust host sysroot for the exporter."""
+    _unpack(root, _UV, root / "uv", (_UV_DIR,))
+    _executable(root / "uv/uv", _UV)
+    install_rust(root)

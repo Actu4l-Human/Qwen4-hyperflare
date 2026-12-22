@@ -387,7 +387,7 @@ diff -r a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
              preparing_image: None,
              image_preparation_cursor: 0,
              vision_embedding_cache: None,
-+            pack_vision_pairs: std::env::var_os("FLARE_VISION_PACK_PAIRS").as_deref() != Some(std::ffi::OsStr::new("0")),
++            pack_vision_pairs: std::env::var_os("FLARE_VISION_PACK_PAIRS").as_deref() == Some(std::ffi::OsStr::new("1")),
              vision_embedding_in_flight: None,
              can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                  || sampling_graphs_bind_grammar_enabled(config),

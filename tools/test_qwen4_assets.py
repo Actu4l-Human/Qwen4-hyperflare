@@ -122,11 +122,9 @@ class InstallTest(unittest.TestCase):
             assets.install_flare(self.root)
         self.assertFalse((self.root / "flare/flare").is_symlink())
 
-    def test_builder_merges_only_the_required_components(self):
-        uv = "uv-aarch64-unknown-linux-gnu"
+    def _serve_rust(self):
         rust = "rust-1.100.1-aarch64-unknown-linux-gnu"
         target = "aarch64-unknown-linux-gnu"
-        self._serve("_UV", _archive({f"{uv}/uv": b"uv executable"}))
         self._serve("_RUST", _archive({
             f"{rust}/install.sh": b"not an installation command",
             f"{rust}/rustc/bin/rustc": b"compiler",
@@ -136,6 +134,16 @@ class InstallTest(unittest.TestCase):
             f"{rust}/rust-std-{target}/lib/rustlib/{target}/lib/libstd-012345.rlib": b"stdlib",
             f"{rust}/rust-docs/share/doc/rust/html/index.html": b"unneeded docs",
         }, compression="xz"))
+
+    def test_rust_only_needs_no_uv_download(self):
+        self._serve_rust()
+        assets.install_rust(self.root)
+        self.assertTrue(os.access(self.root / "rust/bin/cargo", os.X_OK))
+        self.assertFalse((self.root / "uv").exists())
+
+    def test_builder_merges_only_the_required_components(self):
+        self._serve("_UV", _archive({"uv-aarch64-unknown-linux-gnu/uv": b"uv executable"}))
+        self._serve_rust()
         assets.install_build_tools(self.root)
         for name, data in {
             "uv/uv": b"uv executable",

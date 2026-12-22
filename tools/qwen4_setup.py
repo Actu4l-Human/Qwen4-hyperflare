@@ -5,13 +5,14 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 
-from qwen4_assets import install_build_tools, install_flare
+from qwen4_assets import install_build_tools, install_flare, install_rust
 from spark_prereqs import ensure_prerequisites
 
 
@@ -23,7 +24,17 @@ RECIPES = '8b3f1bccb15081df973e6d62da1f382de5937c57'
 HC_REVISION = '12bc3ae234af855eca6aba58ba7d6a4379c72c00'
 HC_SOURCE = 'hyperflare_recipes/components/hyperconnection_combine.py'
 HC_SHA256 = 'b701a393fc3352b87b575d2b3dfb37fd1d8ec1cc7b03d6cd9348b5d6ee624a02'
-RUNTIMES = {'runtime': ('flare', '0.7.5'), 'runtime-0.7.7': ('flare-0.7.7', '0.7.7')}
+_VISION_RUNTIME = 'runtime-0.7.7-vision'
+_VISION_REVISION = '7af47681272586bf3d106b432e8cfc7f54444a2a'
+_VISION_PATCHES = {
+    'hyperflare-vision-embeddings.patch': 'a5b3b0166d529e8a647d2c58f4d8d40b6bf3ed425c95ffe5dd40a6f7f2cd06ea',
+    'hyperflare-multi-vision.patch': 'bc6b153855c8990c30c3afff63c0a94b5f3461f1c17ad54d9fb2767bd0d99cfd',
+}
+RUNTIMES = {
+    'runtime': ('flare', '0.7.5'),
+    'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
+    _VISION_RUNTIME: ('flare-0.7.7-vision', '0.7.7'),
+}
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
 KERNELS = {
@@ -132,18 +143,46 @@ def _kernel_source(stage, component, run):
     return repo / package
 
 
+def _build_environment(stage):
+    # The toolchain and caches are project-local; nothing inherits Hub tokens,
+    # ambient Git configuration, or installer/compiler overrides from the caller.
+    return dict(HOME=str(stage), PATH=f'{stage}/rust/bin:/usr/bin:/bin', LC_ALL='C.UTF-8',
+                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0',
+                GIT_ALLOW_PROTOCOL='https', CARGO_HOME=str(stage.parent / 'cache/cargo'),
+                CARGO_BUILD_JOBS='10', CARGO_NET_GIT_FETCH_WITH_CLI='true',
+                CUDA_HOME=os.environ.get('CUDA_HOME') or '/usr/local/cuda')
+
+
+def build_vision_runtime(stage, lock_fd):
+    print('[setup] Downloading and verifying the Rust build tools...', flush=True)
+    install_rust(stage)
+    env = _build_environment(stage)
+    env['PATH'] = f"{stage}/rust/bin:{env['CUDA_HOME']}/bin:/usr/bin:/bin"
+    env['CARGO_TARGET_DIR'] = str(stage / 'target')
+
+    def run(*args, cwd=stage):
+        subprocess.run(args, cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,))
+
+    source = stage / 'hyperflare'
+    print('[setup] Fetching the pinned Flare 0.7.7 source...', flush=True)
+    run('git', 'init', '-q', source)
+    run('git', '-C', source, 'fetch', '--no-tags', '--depth=1',
+        'https://github.com/NVIDIA/hyperflare-inference.git', _VISION_REVISION)
+    run('git', '-C', source, 'checkout', '-q', '--detach', _VISION_REVISION)
+    for name in _VISION_PATCHES:
+        run('git', '-C', source, 'apply', stage / name)
+    print('[setup] Building Flare with the per-attachment vision cache. This can take a while.', flush=True)
+    run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
+        'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
+    return stage / 'target/release/flare'
+
+
 def build_exporter(stage, lock_fd, component):
     print('[setup] Downloading and verifying uv and the Rust build tools...', flush=True)
     install_build_tools(stage)
-    # Isolate build caches from other installations. Only the checkpoint downloader
-    # needs access to a Hub token or a user's Hub configuration.
     cache = stage.parent / 'cache'
     venv = stage / 'venv'
-    env = dict(HOME=str(stage), PATH=f'{stage}/rust/bin:/usr/bin:/bin', LC_ALL='C.UTF-8',
-               GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0',
-               GIT_ALLOW_PROTOCOL='https', CARGO_HOME=str(cache / 'cargo'), CARGO_BUILD_JOBS='10',
-               CARGO_NET_GIT_FETCH_WITH_CLI='true', UV_CACHE_DIR=str(cache / 'uv'),
-               UV_PROJECT_ENVIRONMENT=str(venv), CUDA_HOME=os.environ.get('CUDA_HOME') or '/usr/local/cuda')
+    env = _build_environment(stage) | dict(UV_CACHE_DIR=str(cache / 'uv'), UV_PROJECT_ENVIRONMENT=str(venv))
 
     def run(*args, stdout=None):
         # A surviving build subprocess must keep a retry from reclaiming its cwd.
@@ -236,6 +275,62 @@ def _reclaim_interrupted(root, lock_fd):
             shutil.rmtree(stage)
 
 
+def _verify_vision_runtime(binary, home, lock_fd):
+    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise RuntimeError('missing regular Flare executable')
+    env = dict(HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C.UTF-8')
+
+    def probe(*args):
+        return subprocess.check_output([binary, *args], env=env, stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=15, pass_fds=(lock_fd,))
+
+    try:
+        if probe('--version').strip() not in (b'flare 0.0.0', b'flare 0.7.7'):
+            raise RuntimeError('unexpected Flare version (expected 0.7.7 or the untagged 0.0.0 build)')
+        flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)',
+                               probe('run', '--help'), re.MULTILINE))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('cannot inspect the Flare executable') from exc
+    if b'--vision-attachment-cache-entries' not in flags:
+        raise RuntimeError('Flare does not support --vision-attachment-cache-entries')
+    legacy_flags = {b'--mtp-adaptive-verification-alpha', b'--mtp-max-verification-token-budget'}
+    if b'--scheduler-policy' not in flags or flags & legacy_flags:
+        raise RuntimeError('Flare does not support the 0.7.7 scheduler')
+    if b'--no-scheduler-cost-cache' not in flags:
+        # Flare 0.7.7 can hide this flag in help but still accepts it before --help.
+        try:
+            probe('run', '--no-scheduler-cost-cache', '--help')
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError('Flare does not support --no-scheduler-cost-cache') from exc
+
+
+def _install_vision_runtime(root, lock, target):
+    fd = lock.fileno()
+    _reclaim_interrupted(root, fd)
+    stage = Path(tempfile.mkdtemp(dir=root, prefix='build-'))
+    try:
+        os.link(lock.name, stage / '.installing')
+        for name, digest in _VISION_PATCHES.items():
+            patch = PROJECT / 'patches' / name
+            data = patch.read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise RuntimeError(f'{patch}: SHA-256 mismatch; restore the pinned checkout before building')
+            (stage / name).write_bytes(data)
+        ensure_prerequisites()
+        binary = build_vision_runtime(stage, fd)
+        _verify_vision_runtime(binary, stage, fd)
+        publish = stage / 'runtime'
+        publish.mkdir(mode=0o700)
+        binary.rename(publish / 'flare')
+        publish.rename(target)
+    except Exception:
+        shutil.rmtree(stage)
+        raise
+    # On KeyboardInterrupt a subprocess can survive with the lock. Leave its cwd
+    # and marker intact for a later locked retry, just as for a killed installer.
+    shutil.rmtree(stage)
+
+
 def _install_exporter(root, lock, component):
     for name, digest in INPUTS.items():
         if hashlib.sha256((PROJECT / name).read_bytes()).hexdigest() != digest:
@@ -279,6 +374,15 @@ def ensure(root, component, *, offline):
             raise RuntimeError('Spark tool setup is already running in this checkout') from None
         target = root / (RUNTIMES[component][0] if component in RUNTIMES else component)
         if target.exists() or target.is_symlink():
+            if component == _VISION_RUNTIME:
+                try:
+                    if target.is_symlink():
+                        raise RuntimeError('expected a local Flare installation, not a symlink')
+                    _verify_vision_runtime(target / 'flare', target, lock.fileno())
+                except RuntimeError as exc:
+                    raise RuntimeError(f'{exc}; move {target} aside and retry') from exc
+                _reclaim_interrupted(root, lock.fileno())
+                return
             expected = ('flare',) if component in RUNTIMES else ('venv/bin/ignition', 'venv/bin/hf')
             if not all((target / path).is_file() and os.access(target / path, os.X_OK) for path in expected):
                 raise RuntimeError(f'incomplete installation: move {target} aside and retry')
@@ -288,6 +392,8 @@ def ensure(root, component, *, offline):
         check_host()
         if component in EXPORTERS:
             _install_exporter(root, lock, component)
+        elif component == _VISION_RUNTIME:
+            _install_vision_runtime(root, lock, target)
         else:
             version = RUNTIMES[component][1]
             print(f'[setup] Downloading and verifying Flare {version} for Linux arm64...', flush=True)
