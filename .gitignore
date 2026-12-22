@@ -4,8 +4,6 @@ scripts/local.sh
 .env
 .claude/
 /.omp/
-AGENTS.md
-CLAUDE.md
 # agent handoffs, prompts, notes and scratch
 HANDOFF*.md
 *HANDOFF*
