@@ -187,21 +187,6 @@ if [[ $QWEN4_TARGET == eidonix ]]; then select_variant hybrid-experts; fi
 export FLARE_QWEN4_GDN_REPLAY=${FLARE_QWEN4_GDN_REPLAY:-0}
 [[ $FLARE_QWEN4_GDN_REPLAY =~ ^[01]$ ]] || die 'FLARE_QWEN4_GDN_REPLAY must be 0 or 1'
 if [[ $FLARE_QWEN4_GDN_REPLAY == 1 ]]; then select_variant replay -replay; fi
-export VISION_EMBEDDING_CACHE_ENTRIES=${VISION_EMBEDDING_CACHE_ENTRIES:-0}
-[[ $VISION_EMBEDDING_CACHE_ENTRIES =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] ||
-  die 'VISION_EMBEDDING_CACHE_ENTRIES must be 0–32'
-export VISION_MULTI_IMAGE=${VISION_MULTI_IMAGE:-0}
-[[ $VISION_MULTI_IMAGE =~ ^[01]$ ]] || die 'VISION_MULTI_IMAGE must be 0 or 1'
-if [[ $VISION_MULTI_IMAGE == 1 ]]; then
-  [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
-  export FLARE_VISION_PACK_PAIRS=${FLARE_VISION_PACK_PAIRS:-1}
-  [[ $FLARE_VISION_PACK_PAIRS =~ ^[01]$ ]] || die 'FLARE_VISION_PACK_PAIRS must be 0 or 1'
-  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
-elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
-  die 'FLARE_VISION_PACK_PAIRS requires VISION_MULTI_IMAGE=1'
-elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
-  select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
-fi
 export DFLASH_HYBRID=${DFLASH_HYBRID:-off}
 draft_suffix=
 case $DFLASH_HYBRID in
@@ -244,6 +229,42 @@ if [[ -v DFLASH_DRAFT_SCALE || ${DFLASH_CUTOFF_MODEL:-} == v2:* ]]; then
 elif [[ -n $draft_suffix ]]; then
   select_variant hybrid-draft "$draft_suffix"
 fi
+
+# Only the managed loopback batch profile gets the automatic cache. start.sh
+# resolves --parallel and --core later, so keep the singleton marker intact.
+export QWEN4_AUTO_VISION=0
+if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
+      -z $recipe_variant && $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 &&
+      $DFLASH_DRAFTER == dari && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
+      $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
+      $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
+      ${HOST:-127.0.0.1} == 127.0.0.1 && ${FLARE_VERSION:-0.7.7} == 0.7.7 &&
+      ! -v DFLASH_ALPHA && -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
+  QWEN4_AUTO_VISION=1
+  VISION_MULTI_IMAGE=1
+  VISION_EMBEDDING_CACHE_ENTRIES=8
+fi
+export VISION_EMBEDDING_CACHE_ENTRIES=${VISION_EMBEDDING_CACHE_ENTRIES:-0}
+[[ $VISION_EMBEDDING_CACHE_ENTRIES =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] ||
+  die 'VISION_EMBEDDING_CACHE_ENTRIES must be 0–32'
+export VISION_MULTI_IMAGE=${VISION_MULTI_IMAGE:-0}
+[[ $VISION_MULTI_IMAGE =~ ^[01]$ ]] || die 'VISION_MULTI_IMAGE must be 0 or 1'
+# Pair packing is a runtime setting. A nested prepare reads .env again after
+# --parallel may have selected a different, uncached core.
+if [[ ${1:-} != start ]]; then
+  unset FLARE_VISION_PACK_PAIRS
+elif [[ $VISION_MULTI_IMAGE == 1 ]]; then
+  export FLARE_VISION_PACK_PAIRS=${FLARE_VISION_PACK_PAIRS:-0}
+  [[ $FLARE_VISION_PACK_PAIRS =~ ^[01]$ ]] || die 'FLARE_VISION_PACK_PAIRS must be 0 or 1'
+elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
+  die 'FLARE_VISION_PACK_PAIRS requires VISION_MULTI_IMAGE=1'
+fi
+if [[ $VISION_MULTI_IMAGE == 1 ]]; then
+  [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
+  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
+  select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+fi
 if [[ -n $variant_suffix ]]; then
   [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
@@ -278,13 +299,14 @@ case $FLARE_PROFILE in
     if [[ $QWEN4_TARGET != unbound ]]; then stem+="-$QWEN4_TARGET-$PLE_DTYPE"; fi
     stem+="-$FLARE_PROFILE"
     if [[ $DFLASH_DRAFTER != radixark ]]; then stem+="-$DFLASH_DRAFTER"; fi
-    stem+="$variant_suffix"
+    if [[ $QWEN4_AUTO_VISION == 0 ]]; then stem+="$variant_suffix"; fi
     if [[ $PREFILL_KERNELS != stock ]]; then stem+="-$PREFILL_KERNELS"; fi
     if [[ $PREFILL_CHUNK_SIZE != 4096 ]]; then stem+="-p$PREFILL_CHUNK_SIZE"; fi
     if [[ $KV_CACHE_FORMAT != fp8 ]]; then stem+="-kv4"; fi
     if [[ $B12X_PROFILE != pinned ]]; then stem+="-b12x-$B12X_PROFILE"; fi
     if [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 1 ]]; then stem+="-deterministic"; fi
     export CORE_MARKER="$stem.path"
+    if [[ $QWEN4_AUTO_VISION == 1 ]]; then stem+="$variant_suffix"; fi
     stem+="-batch"
     if [[ $batch_packed == 1 ]]; then stem+="-packed"; fi
     if [[ $DFLASH_IMAGE_SLOTS != 1 ]]; then stem+="-images$DFLASH_IMAGE_SLOTS"; fi

@@ -225,11 +225,24 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         del self.env['FLARE_PROFILE']
         default = self.prepare(DRY_RUN='1', IGNITION_BIN='')
         self.assertEqual(default.returncode, 0, default.stderr)
-        for arg in ('/exporter-packed/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
+        for arg in ('/exporter-next-multi-vision/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
                     '--packed-prefill', '--dflash2-drafter dari', '--online-mxfp8-scope all',
-                    'core-dflash2-mxfp8-dari-batch-packed-images2.path'):
+                    '--vision-attachment-cache-entries 8', 'core-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path'):
             self.assertIn(arg, default.stdout)
         self.assertNotIn('--language-model-only', default.stdout)
+        for settings in (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(VISION_MULTI_IMAGE='0'),
+                         dict(FLARE_VERSION='0.7.5'), dict(DFLASH_ALPHA='1.5'), dict(HOST='0.0.0.0')):
+            with self.subTest(settings=settings):
+                stock = self.prepare(DRY_RUN='1', IGNITION_BIN='', **settings)
+                self.assertEqual(stock.returncode, 0, stock.stderr)
+                self.assertIn('/exporter-packed/venv/bin/ignition', stock.stdout)
+                self.assertIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', stock.stdout)
+                self.assertNotIn('--vision-attachment-cache-entries', stock.stdout)
+        (self.checkout / '.env').write_text('FLARE_VISION_PACK_PAIRS=1\n')
+        single = self.prepare(DRY_RUN='1', IGNITION_BIN='', PARALLEL='1')
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertIn('core-dflash2-mxfp8-dari.path', single.stdout)
+        self.assertNotIn('--vision-attachment-cache-entries', single.stdout)
         self.assertFalse(self.state.exists())
 
     def test_single_lane_and_legacy_mxfp8_use_separate_markers(self):

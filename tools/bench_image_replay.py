@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Measure attachment replay and two-segment encoding on an idle native loopback Flare server.
 
-Use the same seed and repetitions on a fresh default server (--mode baseline), a signed
-multi-vision core with >=4 entries and FLARE_VISION_PACK_PAIRS=0 (--mode cache), and
-that same core with pairing enabled (--mode packed). The barrier proves simultaneous
+Use the same seed and repetitions on the default attachment cache (--mode cache),
+the uncached server (VISION_EMBEDDING_CACHE_ENTRIES=0, --mode baseline), and the
+cached core with FLARE_VISION_PACK_PAIRS=1 (--mode packed). The barrier proves simultaneous
 client dispatch, not GPU overlap. Process-wide counters require an exclusive server.
 Use --history separately to test partially cached prompts and eviction with 4–8 entries.
 """
@@ -216,7 +216,7 @@ def summarize(waves):
 
 def main():
     parser = client.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=('baseline', 'cache', 'packed'), default='packed')
+    parser.add_argument('--mode', choices=('baseline', 'cache', 'packed'), default='cache')
     parser.add_argument('--seed', type=int, default=48921)
     parser.add_argument('--reps', type=int, default=3)
     parser.add_argument('--history', action='store_true', help='test partial prefix hits and 4–8-entry eviction')
