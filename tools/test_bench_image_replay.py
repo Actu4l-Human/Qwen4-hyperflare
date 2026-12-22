@@ -41,11 +41,35 @@ class ImageReplay(unittest.TestCase):
             self.assertNotEqual(first, second)
             self.assertEqual(left == right, role == 'duplicate')
 
+    def test_pair_cannot_trade_exact_replay_for_a_larger_encoder(self):
+        for role in ('different_buckets', 'capacity_overflow'):
+            two = dict(hits=0, misses=2, encodes=2, pairs=0)
+            self.assertTrue(bench.confirmed('packed', role, two))
+            self.assertFalse(bench.confirmed('packed', role, dict(two, encodes=1, pairs=1)))
+        self.assertTrue(bench.confirmed('packed', 'separate_replay', dict(hits=2, misses=0, encodes=0, pairs=0)))
+
     def test_order_matters_and_both_images_are_required(self):
         self.assertTrue(bench.correct('Blue, red.', ('blue', 'red')))
         self.assertFalse(bench.correct('Red blue', ('blue', 'red')))
         self.assertFalse(bench.correct('Red', ('red', 'red')))
         self.assertFalse(bench.correct('Blue, red, red', ('blue', 'red')))
+
+    def test_new_suffix_requires_old_prefix_and_space_for_the_new_image(self):
+        history = dict(prompt_tokens=9424, image_tokens=100)
+        reply = dict(prompt_tokens=9614, cached_tokens=9425, image_tokens=244)
+        self.assertTrue(bench.resumed(history, reply))
+        self.assertFalse(bench.resumed(history, dict(reply, cached_tokens=24)))
+        self.assertFalse(bench.resumed(history, dict(reply, cached_tokens=9480)))
+        self.assertFalse(bench.resumed(history, dict(reply, image_tokens=100)))
+
+    def test_partial_prefix_reuse_never_counts_the_first_image_as_an_embedding_hit(self):
+        first = dict(hits=0, misses=1, encodes=1, pairs=0)
+        self.assertTrue(bench.confirmed('packed', 'new_suffix', first))
+        self.assertFalse(bench.confirmed('packed', 'new_suffix', dict(first, hits=1)))
+        self.assertTrue(bench.confirmed('cache', 'known_suffix', dict(hits=1, misses=0, encodes=0, pairs=0)))
+        reload = dict(hits=0, misses=2, encodes=1, pairs=1, evictions=2)
+        self.assertTrue(bench.confirmed('packed', 'post_eviction', reload))
+        self.assertFalse(bench.confirmed('packed', 'post_eviction', dict(reload, evictions=0)))
 
     def test_p95_uses_high_tail(self):
         self.assertEqual(bench.p95([9, 1, 4]), 9)

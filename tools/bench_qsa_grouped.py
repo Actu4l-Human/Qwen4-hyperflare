@@ -2,6 +2,8 @@
 
 Run with the Ignition Python. No patch installation or model weights needed.
 This isolates the BF16 compressed index (not the downstream FP8 KV attention).
+At 1M, score/topk time the first stripe; combined includes all four chunks
+with the pinned implementation's carry merge. Sizes are per request.
 """
 import argparse
 import importlib.util
@@ -31,13 +33,16 @@ def load_candidate():
 def workspace(t, scores):
     rows, width = scores.shape
 
-    def allocate(cols=None, dtype=t.int32):
-        return t.empty((rows,) if cols is None else (rows, cols), device=scores.device, dtype=dtype)
-
+    # Match the packed B12X stable-top-k workspace, including the offsets of
+    # the views when both the row capacity and the block count are odd.
     blocks = (width + 511) // 512
-    return dict(hist_a=allocate(512), prefix=allocate(dtype=t.float32), rank=allocate(),
-                greater=allocate(blocks), ties=allocate(blocks), stable_values=allocate(512, t.float32),
-                stable_ids=allocate(512))
+    sizes = [rows * n for n in (blocks, blocks, 512, 512, 1, 1)]
+    storage = t.empty(sum(sizes), device=scores.device, dtype=t.int32)
+    ties, greater, values, ids, prefix, rank = storage.split(sizes)
+    return dict(hist_a=t.empty((rows, 512), device=scores.device, dtype=t.int32),
+                prefix=prefix.view(t.float32), rank=rank, greater=greater.view(rows, blocks),
+                ties=ties.view(rows, blocks), stable_values=values.view(t.float32).view(rows, 512),
+                stable_ids=ids.view(rows, 512))
 
 
 def capture(t, fn):
@@ -71,10 +76,12 @@ def compare(t, baseline, candidate, repeats, iterations):
 
 def run_case(t, kernels, ops, lanes, context, verify, args):
     rows = lanes * verify
-    width = context // 4
+    groups = context // 4
+    chunk = min(groups, 65536)
+    width = chunk + (512 if groups > chunk else 0)
     page = 16
-    pages = width // page
-    caps = SimpleNamespace(max_groups=width, group_budget=512, index_heads=4, index_head_dim=128,
+    pages = groups // page
+    caps = SimpleNamespace(max_groups=groups, group_budget=512, index_heads=4, index_head_dim=128,
                            compress_ratio=4, compressed_page_size=page)
     device = 'cuda'
     q = t.randn((rows, 4, 128), device=device, dtype=t.bfloat16)
@@ -96,31 +103,42 @@ def run_case(t, kernels, ops, lanes, context, verify, args):
                 topk_values=values, topk_group_ids=ids, merge_lengths=merge,
                 group_budget=512, sm_count=sm)
 
-    def score():
+    def score(offset=0):
         kernels.launch_score_representatives_tiled(
             prepared_query=q, query_positions=positions, request_ids=req, sequence_lengths=lengths,
             compressed_cache=cache, compressed_block_table=table, scores=scores,
-            eligible_counts=counts, merge_lengths=merge, group_offset=0, group_count=width,
-            caps=caps, sm_count=sm)
+            eligible_counts=counts, merge_lengths=merge, group_offset=offset, group_count=chunk,
+            reuse_eligible=bool(offset), skip_empty_merge=bool(offset), caps=caps, sm_count=sm)
 
     def grouped():
         ops.grouped_score(kernels._launch_triton, q, positions, lengths, starts, cache,
-                          table, scores, counts, merge, width, page)
+                          table, scores, counts, merge, chunk, page)
 
-    def select():
+    def select(offset=0):
         kernels.launch_topk_groups(scores=scores, eligible_counts=merge, topk_values=radix,
-                                   topk_group_ids=scratch['hist_a'], group_budget=512, sm_count=sm)
+                                   topk_group_ids=scratch['hist_a'], group_budget=512, sm_count=sm,
+                                   skip_negative_lengths=bool(offset))
         kernels.launch_stabilize_topk(scores=scores, prior_ids=ids, eligible_counts=counts,
                                       radix_topk_values=radix, tie_counts=scratch['ties'],
                                       greater_counts=scratch['greater'], thresholds=scratch['prefix'],
-                                      greater_totals=scratch['rank'], group_offset=0, **copy)
+                                      greater_totals=scratch['rank'], group_offset=offset, **copy)
 
     def parallel():
         ops.parallel_topk(kernels._launch_triton, scores, merge, **scratch)
         kernels.launch_copy_stable_topk(**copy)
 
+    def combined(first, choose):
+        first()
+        choose()
+        for offset in range(chunk, groups, chunk):
+            kernels.launch_stage_topk_carry(prior_values=values, eligible_counts=counts,
+                                             scores=scores, group_offset=offset, group_budget=512,
+                                             skip_empty_merge=True, sm_count=sm)
+            score(offset)
+            select(offset)
+
     graphs = [capture(t, f) for f in (score, grouped, select, parallel,
-                                      lambda: (score(), select()), lambda: (grouped(), parallel()))]
+                                      lambda: combined(score, select), lambda: combined(grouped, parallel))]
     # Poison scratch between runs. Replay all cases with the same captured addresses.
     original_lengths, original_positions = lengths.clone(), positions.clone()
     original_q = q.clone()
@@ -145,7 +163,7 @@ def run_case(t, kernels, ops, lanes, context, verify, args):
             req.copy_(t.arange(lanes, device=device).repeat_interleave(verify))
         scores.fill_(-1.)
         graphs[4].replay()
-        expected_scores, expected_counts = scores.clone(), counts.clone()
+        expected_scores, expected_counts, expected_merge = scores.clone(), counts.clone(), merge.clone()
         expected_values, expected_ids = values.clone(), ids.clone()
         scores.fill_(-1.)
         counts.fill_(-1)
@@ -154,12 +172,12 @@ def run_case(t, kernels, ops, lanes, context, verify, args):
         values.fill_(-2.)
         graphs[5].replay()
         causal = t.minimum((positions + 1) // 4, lengths[req] // 4).int()
-        for actual, expected in ((counts, causal), (counts, expected_counts), (merge, causal),
+        for actual, expected in ((counts, causal), (counts, expected_counts), (merge, expected_merge),
                                  (scores, expected_scores), (ids, expected_ids), (values, expected_values)):
             t.testing.assert_close(actual, expected, rtol=0, atol=0, msg=lambda m: scenario + ': ' + m)
         if scenario == 'ties':
             t.testing.assert_close(ids, t.arange(512, device=device, dtype=t.int32).expand_as(ids))
-    result = dict(lanes=lanes, context_per_lane=context, verify_rows=verify, total_rows=rows,
+    result = dict(lanes=lanes, context_per_lane=context, verify_rows=verify, total_rows=rows, chunks=groups // chunk,
                   parity=['ties', 'short', 'ragged', 'normal'])
     for name, i in [('score', 0), ('topk', 2), ('combined', 4)]:
         result[name] = compare(t, graphs[i], graphs[i + 1], args.repeats, args.iterations)
@@ -170,7 +188,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--lanes', type=int, nargs='+', default=[1, 4, 8], choices=[1, 4, 8])
     parser.add_argument('--contexts', type=int, nargs='+', default=[32768, 131072, 262144],
-                        choices=[32768, 131072, 262144])
+                        choices=[32768, 131072, 262144, 1048576])
     parser.add_argument('--verify', type=int, nargs='+', default=[8], choices=range(1, 9))
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--iterations', type=int, default=30)

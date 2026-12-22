@@ -25,8 +25,18 @@ class LocalityTests(unittest.TestCase):
         self.assertGreater(len(far.split(before)[1].split()), 8000)
         self.assertLess(len(near.split(before)[1].split()), 100)
 
+    def test_longer_attention_context_changes_only_the_gap_not_the_edit(self):
+        far, near, source, change, expected = bench.fixture(813)
+        long_far, long_near, *task = bench.fixture(813, extra_notes=32768)
+        self.assertEqual(task, [source, change, expected])
+        self.assertEqual(long_far.partition(source)[0], far.partition(source)[0])
+        self.assertEqual(long_near.partition(source)[2], near.partition(source)[2])
+        self.assertEqual(long_far.replace(source, ''), long_near.replace(source, ''))
+        self.assertEqual(len(long_far.split()) - len(far.split()), 32768)
+
     def test_assembled_prompts_keep_all_cold_evidence_but_only_repeat_the_current_block(self):
-        far, _, source, _, expected = bench.fixture(817)
+        # At the largest gap, both cold layouts must still include all notes.
+        far, _, source, _, expected = bench.fixture(817, extra_notes=245760)
         before, after = far.split(source)
         from smart_client import Session
         sources = {'prompt.txt': before.strip(), 'registry.py': source, 'notes.txt': after.strip()}

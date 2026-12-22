@@ -9,9 +9,9 @@ hub="$HF_CACHE/hub"
 snapshot="$hub/models--${PINNED_MODEL//\//--}/snapshots/$PINNED_REVISION"
 view="$HF_CACHE/hyperflare-qwen4/${PINNED_MODEL//\//-}-$PINNED_REVISION"
 adapter_args=()
-if [[ $QWEN4_TARGET == omp ]]; then
-  view+="-omp-$OMP_REVISION"
-  adapter="$hub/models--${OMP_ADAPTER//\//--}/snapshots/$OMP_REVISION"
+if [[ -n ${ADAPTER_REPO:-} ]]; then
+  view+="-$QWEN4_TARGET-$ADAPTER_REVISION"
+  adapter="$hub/models--${ADAPTER_REPO//\//--}/snapshots/$ADAPTER_REVISION/${ADAPTER_SUBDIR:-}"
   adapter_args=(--adapter "$adapter")
 fi
 if [[ $QWEN4_TARGET != unbound ]]; then view+="-ple-$PLE_DTYPE"; fi
@@ -26,6 +26,10 @@ if [[ -n $extended_exporter ]]; then
   exporter=$extended_exporter
   [[ $PREFILL_KERNELS == stock || -z ${IGNITION_BIN:-} ]] ||
     die 'PREFILL_KERNELS selects a managed exporter; unset IGNITION_BIN'
+  case $recipe_variant in
+    mse-head|sorted-head|compact-verify|multi-vision|pdl|qsa-index)
+      [[ -z ${IGNITION_BIN:-} ]] || die "$recipe_variant selects a managed exporter; unset IGNITION_BIN" ;;
+  esac
 elif [[ $B12X_PROFILE != pinned ]]; then
   [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
   exporter="exporter-$B12X_PROFILE"
@@ -71,8 +75,11 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   case $recipe_variant in
     hybrid-experts) export_cmd+=(--force-moe-decode-a16) ;;
     replay) export_cmd+=(--gdn-replay) ;;
+    pdl) export_cmd+=(--qwen4-pdl) ;;
     vision-embeddings) export_cmd+=(--vision-embedding-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
-    hybrid-draft)
+    multi-vision) export_cmd+=(--vision-attachment-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
+    hybrid-draft|adaptive-draft)
+      if [[ -n ${DFLASH_DRAFT_SCALE:-} ]]; then export_cmd+=(--dflash2-draft-scale "$DFLASH_DRAFT_SCALE"); fi
       if [[ -n ${FLARE_QWEN4_DRAFT_TRACE:-} ]]; then
         export_cmd+=(--dflash2-draft-trace)
       else
@@ -90,7 +97,7 @@ if [[ $DRY_RUN == 1 ]]; then
     export_cmd+=(--config "$STATE_DIR/<temporary-export-config>")
   fi
   log "Would verify $PINNED_MODEL@$PINNED_REVISION in $snapshot (HF_HUB_OFFLINE=$HF_HUB_OFFLINE)"
-  if [[ $QWEN4_TARGET == omp ]]; then log "Would verify and merge $OMP_ADAPTER@$OMP_REVISION"; fi
+  if [[ -n ${ADAPTER_REPO:-} ]]; then log "Would verify and merge $ADAPTER_REPO@$ADAPTER_REVISION"; fi
   if [[ $DFLASH_DRAFTER == agent-merge ]]; then log "Would verify and convert $merge_repo@$merge_rev"; fi
   printf 'Would run:'; printf ' %q' "${export_cmd[@]}"; printf '\n'
   log "Would record the exported model.safetensors path in $CORE_MARKER"
@@ -134,8 +141,8 @@ download() {
 checkpoint_view() {
   if [[ $QWEN4_TARGET == unbound ]]; then
     "$launcher_python" -I scripts/qwen4_view.py "$@"
-  elif [[ $QWEN4_TARGET == eidonix ]]; then
-    "$launcher_python" -IB scripts/qwen4_eidonix.py "$@"
+  elif [[ $QWEN4_TARGET == eidonix || $QWEN4_TARGET == nvidia ]]; then
+    "$launcher_python" -IB "scripts/qwen4_$QWEN4_TARGET.py" "$@"
   else
     # Conversion uses the locked exporter environment, not the OS Python.
     local python="${ignition%/*}/python"
@@ -152,8 +159,8 @@ else
   [[ $status == 1 ]] || exit "$status"
   files=$(checkpoint_view --list-files)
   mapfile -t assets <<< "$files"
-  if [[ $QWEN4_TARGET == omp ]]; then
-    download "$OMP_ADAPTER" "$OMP_REVISION" adapter_config.json adapter_model.safetensors
+  if [[ -n ${ADAPTER_REPO:-} ]]; then
+    download "$ADAPTER_REPO" "$ADAPTER_REVISION" "${ADAPTER_SUBDIR:-}adapter_config.json" "${ADAPTER_SUBDIR:-}adapter_model.safetensors"
   fi
   download "$PINNED_MODEL" "$PINNED_REVISION" "${assets[@]}"
   checkpoint_view --state "$STATE_DIR" "$snapshot" "$view"
@@ -217,6 +224,12 @@ if os.environ['B12X_PROFILE'] != 'pinned':
     kernels += '-' + os.environ['B12X_PROFILE']
 if os.environ['PREFILL_KERNELS'] != 'stock':
     kernels += '-' + os.environ['PREFILL_KERNELS']
+if os.environ['QWEN4_EXPERIMENT'] != 'stock':
+    kernels += '-' + os.environ['QWEN4_EXPERIMENT']
+if os.environ['VISION_MULTI_IMAGE'] == '1':
+    kernels += '-multi-vision'
+if 'DFLASH_DRAFT_SCALE' in os.environ:
+    kernels += '-adaptive-draft'
 if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':
     kernels += '-deterministic'
 for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / kernels)]:
@@ -226,6 +239,16 @@ PY
   export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
   export PATH="$managed_bin:$CUDA_HOME/bin:/usr/bin:/bin" PYTHONNOUSERSITE=1 HF_HOME="$HF_CACHE"
   unset PYTHONHOME PYTHONPATH
+  # The signed graph contains the selected kernels. Never let an ambient
+  # environment variable silently enable a second kernel or change identity.
+  case $QWEN4_EXPERIMENT in
+    grouped-qsa|grouped-topk) export QWEN4_GROUPED_QSA=1 ;;
+    *) unset QWEN4_GROUPED_QSA ;;
+  esac
+  case $QWEN4_EXPERIMENT in
+    parallel-topk|grouped-topk) export QWEN4_PARALLEL_TOPK=1 ;;
+    *) unset QWEN4_PARALLEL_TOPK ;;
+  esac
 fi
 log "Exporting $FLARE_PROFILE on GPU 0; first-time tuning and graph capture may take an hour or more."
 "${export_cmd[@]}" | tee "$output"

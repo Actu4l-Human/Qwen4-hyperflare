@@ -24,15 +24,16 @@ from receipts import write_receipt
 MODES = {'image': ('native', 'low', 'auto', 'high'), 'video': ('uniform', 'scene'), 'pdf': ('visual', 'auto')}
 
 
-def measurements(reply, prepare_s, images):
-    """Only a short, common text prefix may be cached in a cold comparison."""
+def measurements(reply, prepare_s, images, *, history=False):
+    """Only explicit history probes may reuse more than a short text prefix."""
     prompt, cached = reply.prompt_tokens, reply.cached_tokens
-    if not prompt or cached is None or not 0 <= cached <= min(64, prompt - 1):
+    if not prompt or cached is None or not 0 <= cached < prompt or (not history and cached > 64):
         raise client.ApiError('missing or excessive prefix reuse; benchmark with a fresh server')
     details = reply.usage.get('prompt_tokens_details') or {}
     multi = details.get('multimodal_tokens') or {}
     visual = multi.get('image', 0) if isinstance(multi, dict) else None
-    if (type(visual) is not int or not 0 <= visual <= prompt - cached or
+    # Flare reports all visual tokens, including those in a resumed prefix.
+    if (type(visual) is not int or not 0 <= visual <= (prompt if history else prompt - cached) or
             (images and not visual) or (not images and visual)):
         raise client.ApiError('unknown or inconsistent image token accounting')
     if not all(type(x) in (int, float) and math.isfinite(x) and x > 0

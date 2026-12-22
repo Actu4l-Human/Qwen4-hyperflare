@@ -50,9 +50,10 @@ PROMETHEUS_COUNTERS = {
         "host_cache_fetch_failed", "device_kv_pages_demoted", "device_kv_pages_promoted",
         "host_cache_store_failed", "host_cache_bytes_in", "host_cache_bytes_out",
         "vision_embedding_cache_hits", "vision_embedding_cache_misses", "vision_embedding_cache_evictions",
+        "vision_encoder_launches", "vision_encoder_pairs",
         "checkpoint_shared_prefix_candidates", "checkpoint_shared_prefix_captures",
         "checkpoint_shared_prefix_restores", "checkpoint_shared_prefix_promotions",
-        "checkpoint_shared_prefix_skip_storage",
+        "checkpoint_shared_prefix_skip_storage", "checkpoint_turn_fallbacks",
     )},
     **{f'checkpoint_captures_total{{role="{role}"}}': f"checkpoint_captures_{role}"
        for role in ("anchor", "message", "endpoint")},

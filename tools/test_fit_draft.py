@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fit_draft import fit, observations, read_trace
+from fit_draft import fit, measured_costs, observations, read_trace
 
 
 def round_(run, request, peaks, accepted, emitted, *, copy=False):
@@ -93,6 +93,36 @@ class FitDraftTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "v2"):
                 fit([round_("a", "1", [12], 1, 2)], [dict(row, run="b")], [dict(row, run="c")],
                     by_lanes=True)
+
+    def test_cost_uses_one_program_per_launch_and_removes_context_penalty(self):
+        rows = []
+        for active in (1, 4, 8):
+            for i in range(40):
+                # Larger contexts are independently more expensive. Estimating
+                # cost across contexts would attribute that work to wider graphs.
+                long = i >= 20
+                packed = active + i % 2 + long
+                ns = 1000 + 500 * long + packed * 10
+                row = dict(round_("cal", str(i), [12], 1, 2), active=active, scale=115,
+                           context_log2=10 + long)
+                rows.append(dict(row, program=dict(batch=active, packed=packed, gpu_ns=ns, emitted=active * 2)))
+                rows.extend([row] * (active - 1))
+        costs, evidence = measured_costs(rows)
+        for active, cost, info in zip((1, 4, 8), costs, evidence.values(), strict=True):
+            self.assertEqual(info['launches'], 40)
+            self.assertAlmostEqual(cost, 10 * 2 * active / (1250 + (active + 1) * 10))
+        with self.assertRaisesRegex(ValueError, 'variation'):
+            measured_costs([r for r in rows if 'program' not in r])
+
+    def test_trace_rejects_invalid_program_geometry_or_times(self):
+        row = dict(round_("a", "1", [12], 1, 2), active=4, scale=110, context_log2=8)
+        program = dict(batch=4, packed=12, gpu_ns=1500, emitted=6)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace"
+            for bad in (dict(batch=2), dict(packed=3), dict(gpu_ns=True), dict(emitted=0), dict(content='text')):
+                path.write_text("qwen4_draft_v2 " + json.dumps(dict(row, program=program | bad)) + "\n")
+                with self.assertRaisesRegex(ValueError, 'program'):
+                    read_trace(path)
 
     def test_trace_rejects_unknown_content_fields(self):
         with tempfile.TemporaryDirectory() as tmp:

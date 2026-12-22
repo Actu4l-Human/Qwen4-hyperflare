@@ -111,6 +111,28 @@ class BenchAgentsTests(unittest.TestCase):
             self.assertEqual([c['id'] for c in assistant['tool_calls']], [r['tool_call_id'] for r in results])
             self.assertNotIn(sentinel, json.dumps(second))
 
+    def test_auto_choice_can_decline_a_call_without_changing_the_replay_or_strict_grader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(flag):
+                path = Path(tmp) / ('free' if flag else 'strict')
+                argv = ['--url', 'http://localhost:1', '--cases', '1', '--receipt', str(path), *flag]
+                with (patch.object(client, 'API_URL'), patch.object(client, 'model_id', return_value='local'),
+                      patch.object(client, 'chat', return_value=reply(finish='stop', text='{}')) as post,
+                      redirect_stdout(io.StringIO())):
+                    self.assertEqual(bench.main(argv), 0)
+                return json.loads(path.read_text())['rows'], [c.kwargs for c in post.call_args_list]
+
+            free, sent = run(['--auto-tools'])
+            strict, baseline = run([])
+            self.assertEqual(sent[0]['tool_choice'], 'auto')
+            self.assertFalse(any(t['function']['strict'] for t in sent[0]['tools']))
+            self.assertEqual(free[0]['reason'], 'no-complete-call')
+            self.assertFalse(free[0]['exact'])
+            self.assertNotEqual(free[0]['request_sha256'], strict[0]['request_sha256'])
+            self.assertEqual(free[1]['request_sha256'], strict[1]['request_sha256'])
+            self.assertEqual(baseline[0]['tool_choice'], 'required')
+            self.assertTrue(all(t['function']['strict'] for t in baseline[0]['tools']))
+
     def test_request_failure_is_not_low_quality_and_receipt_is_not_overwritten(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             receipt = Path(tmp) / 'run.json'

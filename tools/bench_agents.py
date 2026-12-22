@@ -201,14 +201,18 @@ SAMPLING = dict(temperature=0.7, top_p=0.95, top_k=20)
 def run_cases(args, rows):
     client.model_id()  # Preflight discovery is outside timed chat requests.
     rng = random.Random(args.seed)
+    tools = TOOLS
+    if args.auto_tools:
+        tools = [dict(tool, function=dict(tool['function'], strict=False)) for tool in TOOLS]
     for i in range(args.cases):
         kind, messages, replay, calls, edit = fixture(i, rng)
         for phase, history, budget, choice, grade, want in (
-            ('tools', messages, 256, 'required', grade_tools, calls),
+            ('tools', messages, 256, 'auto' if args.auto_tools else 'required', grade_tools, calls),
             ('edit_replay', messages + replay, 384, 'none', grade_edit, edit),
         ):
             request = dict(messages=history, max_tokens=budget, **SAMPLING,
-                           seed=rng.getrandbits(32), thinking=False, stream=True, tools=TOOLS,
+                           seed=rng.getrandbits(32), thinking=False, stream=True,
+                           tools=tools if phase == 'tools' else TOOLS,
                            tool_choice=choice, parallel_tool_calls=len(calls) > 1)
             # Fixture generation and both seeds still advance. Never replace
             # a failed sample or condition a replay on the generated answer.
@@ -252,6 +256,8 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, default=61937)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--metrics', action='store_true', help='sample native process-wide speculative counters around each turn')
+    parser.add_argument('--auto-tools', action='store_true',
+                        help='allow non-strict automatic tool selection; still require exact names and arguments to pass')
     parser.add_argument('--skip-turns', type=int, default=0,
                         help='resume at the next unsent turn with the same seed and case count; use a new receipt')
     parser.add_argument('--continue-on-error', action='store_true',
@@ -277,7 +283,7 @@ def main(argv=None):
             summary = dict(phases=phase_stats(rows), timed_turns=sum(bool(r.get('timing', {}).get('valid')) for r in rows),
                            valid_turns=sum(bool(r.get('valid')) for r in rows), exact_turns=sum(bool(r.get('exact')) for r in rows))
             json.dump(dict(version=VERSION, workload='synthetic-agent-replay', seed=args.seed, cases=args.cases,
-                           skipped_turns=args.skip_turns, failed_requests=errors,
+                           skipped_turns=args.skip_turns, failed_requests=errors, auto_tools=args.auto_tools,
                            sampling_summary=client.sampling_summary(SAMPLING, metadata=client.model_sampling()),
                            complete=not failed, error='request-failed' if failed else None, metrics_enabled=args.metrics,
                            summary=summary, rows=rows), file, indent=2, allow_nan=False)

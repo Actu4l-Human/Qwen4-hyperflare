@@ -337,17 +337,97 @@ printf 'Hugging Face target: nvidia/test-core\\n'
 
     def test_adapter_and_original_use_different_verified_views_and_core_names(self):
         opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', PLE_DTYPE='fp8')
-        for target in ('qwen', 'omp', 'mako-pro', 'mako-speed'):
+        for target in ('qwen', 'omp', 'pi', 'kaio', 'super', 'mako-pro', 'mako-speed'):
             with self.subTest(target=target):
                 trial = self.prepare(**opts, QWEN4_TARGET=target)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
                 self.assertIn(f'core-{target}-fp8-dflash2-mxfp8-dari-batch-packed-images2.path', trial.stdout)
                 self.assertIn('/exporter-next/venv/bin/ignition', trial.stdout)
-                if target in ('qwen', 'omp'):
+                if target in ('qwen', 'omp', 'pi', 'kaio', 'super'):
                     self.assertIn('Qwen/Qwen4-35B-A3B@', trial.stdout)
-                    self.assertEqual('-omp-' in trial.stdout.split('Would run:')[1].splitlines()[0], target == 'omp')
+                    invocation = trial.stdout.split('Would run:')[1].splitlines()[0]
+                    if target == 'qwen':
+                        self.assertNotIn('Would verify and merge', trial.stdout)
+                    else:
+                        pin = trial.stdout.split('Would verify and merge ')[1].splitlines()[0]
+                        self.assertRegex(pin, r'^[\w./-]+@[0-9a-f]{40}$')
+                        self.assertIn(f'-{target}-{pin.split("@")[1]}-ple-fp8', invocation)
                 else:
                     self.assertIn('SharkQuant/Mako-', trial.stdout)
+        self.assertFalse(self.state.exists())
+
+    def test_nvidia_must_use_its_own_fp8_table_and_view(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', QWEN4_TARGET='nvidia')
+        plan = self.prepare(**opts)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn('nvidia/Qwen4-35B-A3B-NVFP4@', plan.stdout)
+        self.assertIn('core-nvidia-fp8-dflash2-mxfp8-dari-batch-packed-images2.path', plan.stdout)
+        self.assertNotIn('Would verify and merge', plan.stdout)
+        self.assertNotEqual(self.prepare(**opts, PLE_DTYPE='bf16').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_scaled_proposals_and_lane_cutoffs_do_not_share_signed_graphs(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
+        fit = dict(DFLASH_HYBRID='learned', DFLASH_CUTOFF_MODEL='v2:4,-6,.01,-1,0,.15,.2')
+        markers = set()
+        for scale in ('1.00', '1.05', '1.10', '1.15', '1.20'):
+            for extra in ({}, fit, {'FLARE_QWEN4_DRAFT_TRACE': 'fit1'}):
+                trial = self.prepare(**opts, DFLASH_DRAFT_SCALE=scale, **extra)
+                self.assertEqual(trial.returncode, 0, trial.stderr)
+                self.assertIn('--dflash2-draft-scale ' + scale, trial.stdout)
+                self.assertIn('/exporter-next-adaptive-draft/', trial.stdout)
+                self.assertEqual('--dflash2-cutoff-model' in trial.stdout, bool(extra.get('DFLASH_CUTOFF_MODEL')))
+                marker = trial.stdout.splitlines()[-1]
+                self.assertNotIn(marker, markers)
+                markers.add(marker)
+        for scale in ('1', '1.2', '1.14', 'nan', '-1'):
+            self.assertNotEqual(self.prepare(**opts, DFLASH_DRAFT_SCALE=scale).returncode, 0)
+        for thresholds in ('0,0,0', '.1,.2', '0,-.1,.1', '.2,1.1,1', '0,nan,0'):
+            self.assertNotEqual(self.prepare(**opts, DFLASH_HYBRID='learned',
+                                             DFLASH_CUTOFF_MODEL='v2:0,0,0,0,' + thresholds).returncode, 0)
+        self.assertNotEqual(self.prepare(**opts, DFLASH_DRAFT_SCALE='1.05', FLARE_QWEN4_GDN_REPLAY='1').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_new_vision_abi_cannot_share_single_image_cache_core(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8')
+        self.assertNotEqual(self.prepare(**opts, VISION_MULTI_IMAGE='1').returncode, 0)
+        first = self.prepare(**opts, VISION_EMBEDDING_CACHE_ENTRIES='8')
+        paired = self.prepare(**opts, VISION_EMBEDDING_CACHE_ENTRIES='8', VISION_MULTI_IMAGE='1')
+        for plan in (first, paired):
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn('--vision-embedding-cache-entries 8', first.stdout)
+        self.assertIn('--vision-attachment-cache-entries 8', paired.stdout)
+        self.assertNotIn('--vision-embedding-cache-entries', paired.stdout)
+        self.assertNotEqual(first.stdout.splitlines()[-1], paired.stdout.splitlines()[-1])
+        self.assertIn('/exporter-next-multi-vision/', paired.stdout)
+        self.assertFalse(self.state.exists())
+
+    def test_index_and_draft_kernel_experiments_do_not_alias_release_or_each_other(self):
+        markers = set()
+        for variant in ('grouped-qsa', 'parallel-topk', 'grouped-topk', 'mse-head', 'compact-verify', 'sorted-head'):
+            opts = dict(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT=variant)
+            with self.subTest(variant=variant):
+                trial = self.prepare(**opts, IGNITION_BIN='')
+                self.assertEqual(trial.returncode, 0, trial.stderr)
+                self.assertIn('--packed-prefill', trial.stdout)
+                self.assertIn('--image-concurrency 2', trial.stdout)
+                saved = trial.stdout.splitlines()[-1]
+                self.assertIn(f'-{variant}-batch-packed-images2.path', saved)
+                self.assertNotIn(saved, markers)
+                markers.add(saved)
+                self.assertNotEqual(self.prepare(**opts, IGNITION_BIN='stock').returncode, 0)
+                self.assertNotEqual(self.prepare(**opts, IGNITION_BIN='', B12X_PROFILE='gb10-dec19').returncode, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_pdl_graphs_use_a_dedicated_exporter_and_cache(self):
+        opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='pdl')
+        result = self.prepare(**opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('/exporter-next-pdl/', result.stdout)
+        self.assertIn('--qwen4-pdl', result.stdout)
+        self.assertIn('-pdl-batch-packed-images2.path', result.stdout)
+        self.assertNotEqual(self.prepare(**opts, DFLASH_DRAFT_SCALE='1.15').returncode, 0)
+        self.assertNotEqual(self.prepare(**opts, QWEN4_TARGET='omp').returncode, 0)
         self.assertFalse(self.state.exists())
 
     def test_hybrid_storage_uses_the_checkpoint_precision_and_separate_loader(self):
@@ -402,6 +482,7 @@ printf 'Hugging Face target: nvidia/test-core\\n'
             ('chiseled', 'WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4',
              'ade21818ea2487f9bd35a4e44319e41ca0474487'),
             ('swift', 'ukisai/Swift-Qwen4-35B-A3B', '1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f'),
+            ('unbound-bf16', 'nokeepai/Qwen4-35B-A3B-Unbound', '51d1db697eb4613ba5aa478d485f0df0feb06190'),
         ):
             for dtype in ('bf16', 'fp8'):
                 trial = self.prepare(**opts, QWEN4_TARGET=target, PLE_DTYPE=dtype)

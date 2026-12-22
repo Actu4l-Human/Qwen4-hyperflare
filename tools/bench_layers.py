@@ -143,7 +143,7 @@ class TextRole:
     """Private continuation and I/O for one prompt or batch of decoding requests."""
 
     def __init__(self, torch, *, device, context, prefill_tokens, rows, weights, rotary, table, deliver,
-                 session, workspace, name):
+                 session, workspace, name, lend_state=True):
         from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
         from hyperflare_recipes.recipes.qwen38.attention import QSAState
         from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch, PreparedDecoder
@@ -157,8 +157,9 @@ class TextRole:
         self.rows, self.context, self.prefill_tokens = rows, context, prefill_tokens
         self.pages_per_row = context // 64
         self.pool = pool = HybridStatePool.allocate(rows + 1, device, geometry=g)
-        register_benchmark_state(session, next(iter(pool.gdn.values())).recurrent,
-                                 storage=pool.backing, restore=pool.reset_for_preparation)
+        if lend_state:
+            register_benchmark_state(session, next(iter(pool.gdn.values())).recurrent,
+                                     storage=pool.backing, restore=pool.reset_for_preparation)
         self.requests = requests = DeviceRequestState.allocate(device, capacity=rows)
         pages = rows * self.pages_per_row
         pool.memory_capacity[1] = pages
@@ -254,7 +255,7 @@ VECTOR_FIELDS_READ = 9
 
 
 @contextmanager
-def prepared_roles(torch, args):
+def prepared_roles(torch, args, *, keep_bf16_head=False):
     from b12x.preparation import autotune_effort
     from hyperflare_recipes.recipes.qwen38.attention import RotaryTables
     from hyperflare_recipes.recipes.qwen38.checkpoint import inspect_qwen38_checkpoint
@@ -318,8 +319,9 @@ def prepared_roles(torch, args):
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 
                 weights = replace(weights, lm_head=mxfp8_draft_head(weights.target_lm_head))
-                weights.tree.lm_head.weight = torch.nn.Parameter(
-                    torch.empty(0, dtype=torch.bfloat16, device='meta'), requires_grad=False)
+                if not keep_bf16_head:
+                    weights.tree.lm_head.weight = torch.nn.Parameter(
+                        torch.empty(0, dtype=torch.bfloat16, device='meta'), requires_grad=False)
             release_page_cache(manifest.shard_paths)
         with phase(progress, 'Allocate private eager request roles'):
             # Only read-only weights/rotary data and the declaration scratch arena
@@ -327,6 +329,7 @@ def prepared_roles(torch, args):
             rotary = RotaryTables.allocate(weights.tree.config.text_config, max(arrival_context, decode_context), device)
             workspace = ScratchArena(device, overlap=False)
             mapped = {}
+            tuning_rows = set()
 
             def role(name, context, prefill_tokens, rows):
                 table = PLETable.load(manifest, device, tokens=max(prefill_tokens, rows), progress=progress)
@@ -337,9 +340,14 @@ def prepared_roles(torch, args):
                 frame = torch.zeros(1, dtype=torch.int32, device=device)
                 table.sequence = torch.zeros(1, dtype=torch.int64, device=device)
                 table.timings = ReadinessTimings.allocate(frame, 1)
+                # One borrowed tuning arena per recurrent layout (device and
+                # geometry are fixed). Live states remain private even when
+                # both arrivals use the same single-request layout.
+                lend = rows not in tuning_rows
+                tuning_rows.add(rows)
                 return TextRole(torch, device=device, context=context, prefill_tokens=prefill_tokens, rows=rows,
                                 weights=weights, rotary=rotary, table=table, deliver=LocalPLE(torch, table, owners, mapped),
-                                session=session, workspace=workspace, name=name)
+                                session=session, workspace=workspace, name=name, lend_state=lend)
 
             arrival = role('arrival', arrival_context, args.prefill_tokens, 1)
             background = role('background', decode_context, args.decode_prompt_tokens, role_rows)

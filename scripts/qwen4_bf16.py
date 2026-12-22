@@ -69,6 +69,44 @@ QWEN = SWIFT._replace(
 del QWEN.shards["model-00011-weights.safetensors"]
 
 
+# Same tokenizer, architecture, index, tensor shapes and shard lengths as QWEN.
+# Both controls go through the same fused BF16 -> W4A16 export, independently
+# of the production Unbound ModelOpt W4A4 checkpoint.
+_UNBOUND_DIGESTS = (
+    "c52864e9940cd7743550e0578f6a18089fa6df16ea43d17b2600d9015edd3372",
+    "6ee5750ca19af89d0c255bbe76d82a3ae48ed003250144b86c46966519f3a6ef",
+    "10f5c7faf7a7815d88d18df59a15e9e2b5f33e3108b51fa1c2b2d4fd64bd91b2",
+    "fbaaf514921a46cf2b012b1463f7b748f9dbd2cb314ad3c6bd8f9609dda9aace",
+    "40aacbf8c2805d110932fea3c806d9a946c15c27346dcadff99303dcf3acd1d3",
+    "f6ae366dc854a1f273510b5720376c9b2911e755e4a599bc7151c635feeac462",
+    "eea96665319a02d4103e3b30f736567f5a85bbf87dfa026880b4e4f28e8ccaaa",
+    "8e68b48287b3361b7c2062bae2a08f5144a50442f04e41ea59f49e5e1415a60b",
+    "7ff3d0f25b0899a08d8a00edc0745bafb4a04e71b312093446b3d10493d12847",
+    "f1bcd92c7b453c82116b264dde0c67652d36abead7365f45d84f89a45b7d6bb4",
+    "5aaec64314bd02ae06bd1ef5f1868d6f9803a45139db9f5fe076a7e51b394eeb",
+    "8c2b6db41176384cedc8e3c4ca4d9ff70cc4f732f086821cffdd4e79b8358494",
+    "5fd2fcb32f50219e126a70b18d6de701a83aa4ad03c69f82c594fcb3631bc4b3",
+    "500a004d21f07ef3b693a30c6cd6b9c6ec416c023ab34a7785c56c51f9621593",
+    "8fcb21b0b724b6d2f8588bec5b7815d9f6937fb25d915e9eb40f8746c7dbd05a",
+    "536de74ffa4540069bfea58a73b2bdcf5ceaca50bc2626314b59e9c8e802917e",
+    "382250df587d59ea12389e27b0ed9e597b51334eb887fa0f98cd2c0d53e7db51",
+    "2a371c253058ecd9b9cd43df08592810ffe98beca8a342e75ae3570939586927",
+    "29e001e4dadcf9c94ad8d2d948a1510136b5a444c2f12235436da2c9d9d1c2d6",
+    "36f987806e6c24beaf43ce9b44b409c70e2807c25cfd687fc645f42a892a3c41",
+    "82b16f95285067beea78a216ac55bcb292e6a82eb05a90e1dd125dad2b90ad5c",
+    "7c622c066ebcdfc505aa96d641e3055af81226a2f0800ffdf4eb5e5f73d59884",
+    "aeca74e33f4f8f4661a2f138bcd349ae0965efa48c1d61f9ca349d908e9be024",
+)
+UNBOUND_BF16 = QWEN._replace(
+    repo="nokeepai/Qwen4-35B-A3B-Unbound", revision="51d1db697eb4613ba5aa478d485f0df0feb06190",
+    shards={**QWEN.shards, **{
+        name: (digest, QWEN.shards[name][1])
+        for name, digest in zip((f"model-{i:05d}-of-00033.safetensors" for i in range(11, 34)),
+                                _UNBOUND_DIGESTS, strict=True)
+    }},
+)
+
+
 class Adapter(NamedTuple):
     repo: str
     revision: str

@@ -36,6 +36,8 @@ _MAX_VERIFICATION_FLAG = '--mtp-max-verification-token-budget'
 _COST_CACHE_FLAG = '--no-scheduler-cost-cache'
 _POLICY_FLAG = '--scheduler-policy'
 _COALESCE_FLAG = '--scheduler-prefix-coalesce-max-wait-ms'
+_VISION_FLAG = '--vision-embedding-cache-entries'
+_ATTACHMENT_FLAG = '--vision-attachment-cache-entries'
 
 
 class LaunchError(Exception):
@@ -110,6 +112,13 @@ def options():
     if args.version not in (_LEGACY_FLARE, _MODERN_FLARE):
         raise LaunchError('FLARE_VERSION must be 0.7.5 or 0.7.7')
     check_retired_tuning(args)
+    args.pdl = env.get('QWEN4_EXPERIMENT') == 'pdl'
+    if args.pdl and args.version != _MODERN_FLARE:
+        raise LaunchError('PDL requires Flare 0.7.7 for dependency readback; use --preset agent')
+    # Kernel-only patches have no upstream reproduction flag. A manual path
+    # cannot establish which implementation produced it; use its own marker.
+    if args.core and env.get('QWEN4_EXPERIMENT', 'stock') not in ('stock', 'pdl'):
+        raise LaunchError('kernel experiments require a separate managed export; unset FLARE_CORE and omit --core')
     if args.parallel_draft:
         concurrent = env['FLARE_PROFILE'] == 'dflash2-mxfp8' and args.parallel > 1
         default_alpha = '1:1.5,2:1.5,4:1.0,8:0.8' if concurrent else '1.5'
@@ -120,6 +129,8 @@ def options():
     if args.shared_cuts not in ('0', '1'):
         raise LaunchError('SHARED_PREFIX_CHECKPOINTS must be 0 or 1')
     args.vision_rows = env.get('VISION_EMBEDDING_CACHE_ENTRIES', '0')
+    # Single-image and per-attachment graphs have different selector layouts.
+    args.vision_flag = _ATTACHMENT_FLAG if env.get('VISION_MULTI_IMAGE') == '1' else _VISION_FLAG
     args.trace = env.get('FLARE_QWEN4_DRAFT_TRACE')
     args.replay = env.get('FLARE_QWEN4_GDN_REPLAY') == '1'
     for opt, enabled in (('SHARED_PREFIX_CHECKPOINTS', args.shared_cuts == '1'),
@@ -158,7 +169,7 @@ def options():
         raise LaunchError('draft tracing and vision embedding reuse require a trusted loopback service')
     if args.host not in ('127.0.0.1', '0.0.0.0'):
         raise LaunchError('HOST must be 127.0.0.1 or 0.0.0.0')
-    default_model = env['OMP_ADAPTER'] if env['QWEN4_TARGET'] == 'omp' else env['PINNED_MODEL']
+    default_model = env.get('ADAPTER_REPO', env['PINNED_MODEL'])
     args.model = env.get('SERVED_NAME', default_model.split('/')[-1])
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,199}', args.model):
         raise LaunchError('invalid SERVED_NAME')
@@ -242,7 +253,7 @@ def check_runtime(args, env):
     if args.shared_cuts == '1':
         required['--shared-prefix-checkpoints'] = 'SHARED_PREFIX_CHECKPOINTS'
     if args.vision_rows != '0':
-        required['--vision-embedding-cache-entries'] = 'VISION_EMBEDDING_CACHE_ENTRIES'
+        required[args.vision_flag] = 'VISION_EMBEDDING_CACHE_ENTRIES'
     if args.disk_gib:
         for suffix in ('disk', 'disk-limit', 'memory', 'max-age'):
             required['--prefix-cache-' + suffix] = 'PREFIX_CACHE_DISK_GIB'
@@ -261,6 +272,8 @@ def check_runtime(args, env):
         flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
         if args.trace and b'qwen4-draft-v1:' not in help_text:
             raise LaunchError('FLARE_BIN does not support FLARE_QWEN4_DRAFT_TRACE; build the hybrid-draft patch')
+        if args.trace and 'DFLASH_DRAFT_SCALE' in env and b'qwen4_draft_v2' not in help_text:
+            raise LaunchError('scaled confidence traces require the adaptive-draft runtime patch')
     if modern_source and (_POLICY_FLAG.encode() not in flags or _ALPHA_FLAG.encode() in flags
                           or _MAX_VERIFICATION_FLAG.encode() in flags):
         raise LaunchError('custom source build does not support the selected FLARE_VERSION=0.7.7 scheduler')
@@ -343,7 +356,7 @@ def commands(args, core):
     if args.shared_cuts == '1':
         run.append('--shared-prefix-checkpoints')
     if args.vision_rows != '0':
-        run.extend(['--vision-embedding-cache-entries', args.vision_rows])
+        run.extend([args.vision_flag, args.vision_rows])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -612,6 +625,8 @@ def start(args, state, record, active, lock_fd):
     if reuse:
         if args.trace:
             raise LaunchError('start a fresh process for each trace run; use ./start.sh restart')
+        if env.get('VISION_MULTI_IMAGE') == '1':
+            raise LaunchError('multi-image experiments require a fresh process; use ./start.sh restart')
         _, run = commands(args, core)
         if run != active.command:
             raise LaunchError('different serving settings; use ./start.sh restart')
@@ -638,7 +653,7 @@ def start(args, state, record, active, lock_fd):
     # under a new target's name, even when SERVED_NAME is a custom alias.
     if env['QWEN4_TARGET'] != 'unbound':
         target = env['PINNED_MODEL'].replace('/', '-')
-        suffix = f"-omp-{env['OMP_REVISION']}" if env['QWEN4_TARGET'] == 'omp' else ''
+        suffix = f"-{env['QWEN4_TARGET']}-{env['ADAPTER_REVISION']}" if 'ADAPTER_REPO' in env else ''
         expected = f"{target}-{env['PINNED_REVISION']}{suffix}-ple-{env['PLE_DTYPE']}"
         if model.get('model_id') != expected:
             raise LaunchError('core does not match QWEN4_TARGET and PLE_DTYPE; '
@@ -647,10 +662,18 @@ def start(args, state, record, active, lock_fd):
     flags = preparation.get('reproduction_args') if isinstance(preparation, dict) else None
     if not args.trace and isinstance(flags, list) and '--dflash2-draft-trace' in flags:
         raise LaunchError('trace-only core; set FLARE_QWEN4_DRAFT_TRACE with its patched runtime or use a normal core')
-    if args.vision_rows != '0' or args.trace or args.replay or env.get('DFLASH_HYBRID', 'off') != 'off':
+    if isinstance(flags, list) and '--qwen4-pdl' in flags and args.version != _MODERN_FLARE:
+        raise LaunchError('PDL core requires Flare 0.7.7 for dependency readback; use --preset agent')
+    if isinstance(flags, list) and args.vision_rows == '0' and _ATTACHMENT_FLAG in flags:
+        raise LaunchError('attachment cache core requires VISION_MULTI_IMAGE=1 and matching VISION_EMBEDDING_CACHE_ENTRIES')
+    scale = env.get('DFLASH_DRAFT_SCALE')
+    if args.vision_rows != '0' or args.trace or args.replay or args.pdl or scale or env.get('DFLASH_HYBRID', 'off') != 'off':
         if not isinstance(flags, list):
             raise LaunchError('missing core preparation metadata for experimental options')
-        for flag, value in (('--vision-embedding-cache-entries', args.vision_rows),
+        if args.pdl and '--qwen4-pdl' not in flags:
+            raise LaunchError('core does not contain --qwen4-pdl; select the matching export')
+        for flag, value in ((args.vision_flag, args.vision_rows),
+                            ('--dflash2-draft-scale', scale if scale != '1.00' or '--dflash2-draft-scale' in flags else None),
                             ('--dflash2-hybrid-draft', env.get('DFLASH_HYBRID', 'off')),
                             ('--dflash2-cutoff-model', env.get('DFLASH_CUTOFF_MODEL'))):
             if value not in (None, '', '0', 'off'):

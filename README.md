@@ -106,6 +106,8 @@ QWEN4_TARGET=chiseled ./start.sh --dry-run
 QWEN4_TARGET=swift PLE_DTYPE=fp8 ./start.sh --dry-run
 QWEN4_TARGET=mako-pro PLE_DTYPE=fp8 ./start.sh --dry-run
 QWEN4_TARGET=omp PLE_DTYPE=fp8 ./start.sh --dry-run
+QWEN4_TARGET=pi PLE_DTYPE=fp8 ./start.sh --dry-run
+QWEN4_TARGET=nvidia ./start.sh --dry-run
 QWEN4_TARGET=eidonix ./start.sh --dry-run
 DFLASH_DRAFTER=agent-merge ./start.sh --dry-run
 B12X_PROFILE=gb10-dec19 ./start.sh --dry-run
@@ -114,7 +116,10 @@ B12X_PROFILE=gb10-dec19 ./start.sh --dry-run
 - [Chiseled NVFP4](https://huggingface.co/WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4/tree/ade21818ea2487f9bd35a4e44319e41ca0474487) retains the original expert weights. The converter splits its single BF16 n-gram table into 128 planes without changing the elements. The default MXFP8 serving profile still converts eligible dense projections; select `FLARE_PROFILE=dflash2` to avoid that conversion.
 - [Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f) ships BF16 weights. Ignition quantizes its fused routed experts to NVFP4 **W4A16** at export. This is neither a BF16 inference run nor a calibrated W4A4 model.
 - `mako-pro` and `mako-speed` select the [Pro](https://huggingface.co/SharkQuant/Mako-Pro-Qwen4-35B-A3B-BF16) and [Speed](https://huggingface.co/SharkQuant/Mako-Speed-Qwen4-35B-A3B-BF16) derivatives of Swift. `qwen` selects [official Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B); `omp` merges the [OMP xhigh preview](https://huggingface.co/harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview) into that base, **not Unbound**. It changes 40 attention projections, not the template or the client's reasoning policy. These targets use the same expert conversion as Swift. Compare `omp` against `qwen` at matching effort and precision.
+- `pi`, `kaio` and `super` merge the [multi-effort Pi adapter](https://huggingface.co/harness-hub/Qwen4-35B-A3B-pi-adapted), [Kaio tool adapter](https://huggingface.co/kaio-compute/qwen4-35b-a3b-tool-calling-lora) or [five-harness adapter, r32 only](https://huggingface.co/pragmaticcs/Qwen4-35B-A3B-Pi-Hermes-OpenCode-Codex-OMP-Merged-SuperAdapter) into the official BF16 Qwen source, not into Unbound. Kaio also changes 90 linear-attention projections. This transfers a GGUF-trained adapter to a different base precision; it does not reproduce the author's serving stack. Set reasoning effort on requests, not through the adapter name.
+- `unbound-bf16` starts from [Unbound v1.4 BF16](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound/tree/51d1db697eb4613ba5aa478d485f0df0feb06190). Compare it with `qwen` at identical table precision and DFlash2 settings to study draft acceptance with the same W4A16 expert conversion. It is **not** the default `unbound` ModelOpt export or a BF16 inference run.
 - The preceding alternatives use BF16 embeddings by default (38.1 GiB in RAM). Opting into `PLE_DTYPE=fp8` halves that table but can change answers. The source snapshot stays intact; allow space for **source + normalized copy + signed core** per variant, plus caches. Budget at least 250 GiB free for Chiseled or 350 GiB for each new BF16 model. Do not place the cache on an untrusted shared volume.
+- `nvidia` is the [NVIDIA ModelOpt NVFP4 checkpoint](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4/tree/00b1f612ea8c24739c2fc38d010d92ce54349e22), with its native FP8 embedding table. It has its own four pinned shards; no rewriting or adapter is involved. The normal `dflash2-mxfp8` profile still converts eligible dense projections.
 - `eidonix` keeps the [hybrid checkpoint](https://huggingface.co/eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid)'s 12 MXFP8 and 28 NVFP4 routed layers and its native NVFP4 embedding table. Leave `PLE_DTYPE` unset. The exporter uses a corrected quantization sidecar in the verified view; the original files are unchanged.
 - `agent-merge` converts only the [pinned BF16 GGUF](https://huggingface.co/ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge) into the native DFlash2 layout. The 32 FP32 tensors round to BF16; both generated files are hash-checked. This isn't a generic GGUF importer. Choose one experimental recipe at a time. Eidonix and Agent-Merge require stock prefill kernels.
 - `gb10-dec19` is a separate [FlashInfer kernel revision](https://github.com/local-inference-lab/flashinfer/commit/b0e67f2f8c58be337a13abf65f81694fd95370a9), not a runtime upgrade. It supports the default packed Unbound + Dari profile. Leave `IGNITION_BIN` unset and re-export.
@@ -127,6 +132,8 @@ For alternate targets, the helper verifies the original snapshot and publishes a
 
 These are independent experiments. Keep Unbound, `dflash2-mxfp8`, Dari, stock prefill, FP8 KV and pinned B12X. Stop serving before preparing another core. Unset `FLARE_CORE` and `IGNITION_BIN` for an automatic export. Keep your original core and trust store.
 
+See the [GB10 comparisons and reproduction commands](BENCHMARKS.md#draft-serving-and-model-experiments-on-gb10) before re-exporting. The quickest improvements were specific to repeated attachments and short video clips. None of these experiments changes the default server.
+
 | Setting | What changes | Runtime |
 |---|---|---|
 | `SHARED_PREFIX_CHECKPOINTS=1` | Learns where prompts diverge. A second branch may create a checkpoint for later requests. No new core. | `shared-cuts` |
@@ -134,25 +141,52 @@ These are independent experiments. Keep Unbound, `dflash2-mxfp8`, Dari, stock pr
 | `FLARE_QWEN4_GDN_REPLAY=1` | Exports a graph with deferred FP32 recurrent updates. | No runtime patch |
 | `DFLASH_HYBRID=copy` | Exports request-local copying with full target verification. | Use `hybrid-draft` for separate copy counters |
 | `FLARE_QWEN4_DRAFT_TRACE=train-01` | Exports and logs draft confidence for calibration, **not timing**. | `hybrid-draft` |
-| `DFLASH_HYBRID=learned` or `both` | Exports a fitted cutoff alone or with copying. Set `DFLASH_CUTOFF_MODEL` to the fitted `v1:` string. | Use `hybrid-draft` for comparison |
+| `DFLASH_HYBRID=learned` or `both` | Exports a fitted cutoff alone or with copying. Set `DFLASH_CUTOFF_MODEL` to the fitted `v1:` or `v2:` string. | Use a matching patch for counters |
+| `DFLASH_DRAFT_SCALE=1.15` | Changes only the corrected draft logits. Explicit scales and lane-aware `v2:` fits select a separate adaptive exporter. | Stock for timing; `hybrid-draft` then `adaptive-draft` for tracing |
+| `QWEN4_EXPERIMENT=mse-head`, `sorted-head` or `compact-verify` | Respectively fit NVFP4 draft scales at export, sort the dynamic support by vocabulary ID, or compare a compact full-vocabulary verifier to the stock sparse verifier. | Stock |
+| `QWEN4_EXPERIMENT=grouped-qsa`, `parallel-topk` or `grouped-topk` | Use request-aligned compressed-key scoring, parallel selection, or both for eligible small-row first chunks. Subsequent chunks use the normal carry merge. | Stock |
+| `QWEN4_EXPERIMENT=pdl` | Enable Triton programmatic dependencies in compiled Qwen4 forwards, with a separate static launcher. | `--preset agent` for dependency readback |
+| `VISION_MULTI_IMAGE=1 VISION_EMBEDDING_CACHE_ENTRIES=8` | Replay independent attachments and pack eligible pairs within a prompt. Requires **both** a new core and a new binary. | `vision-embeddings` then `multi-vision` |
 
-For rows requiring a patched runtime, use **one clean source directory per patch**. Install Rust and the upstream native build prerequisites first. The patches target [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a), not the 0.7.5 export tools.
+Use a **clean source directory per runtime variant**. Install Rust and the upstream native build prerequisites first. Runtime patches target [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a), not the 0.7.5 export tools. `retention`, `restore` (the [upstream NVMe backport](https://github.com/NVIDIA/hyperflare-inference/pull/1247)) and `temporal` are independent runtime-only variants. The per-attachment experiment can also use `restore` with a private disk tier. Do not reuse a cache, calibration or core from an incompatible experiment.
 
 ```bash
-variant=shared-cuts   # or vision-embeddings or hybrid-draft
+variant=shared-cuts   # or retention, restore, temporal, vision-embeddings, hybrid-draft
 src="$PWD/work/flare-$variant"
 git clone --no-checkout https://github.com/NVIDIA/hyperflare-inference.git "$src"
 git -C "$src" checkout --detach 7af47681272586bf3d106b432e8cfc7f54444a2a
 git -C "$src" apply "$PWD/patches/hyperflare-$variant.patch"
+# For multi-vision, after vision-embeddings:
+# git -C "$src" apply "$PWD/patches/hyperflare-multi-vision.patch"
+# For lane-aware traces, after hybrid-draft:
+# git -C "$src" apply "$PWD/patches/hyperflare-adaptive-draft.patch"
 cargo build --locked --release --manifest-path "$src/flare-cli/Cargo.toml" --bin flare
 export FLARE_BIN="$src/flare-cli/target/release/flare" FLARE_PRESET=agent
 ```
 
 Use the same trust store and **public** publisher profile as your installation. With a managed installation, point `FLARE_TRUST_STORE` at the existing `trust.toml` in your private state directory. Leave `DFLASH_ALPHA` unset. Source builds report `0.0.0`, so keep the 0.7.7 preset explicit. Set the option from the table before `./start.sh --dry-run`, then launch normally. To revert, stop, unset the overrides and start with the original profile.
 
-[Vision reuse](BENCHMARKS.md#reusing-vision-embeddings) requires a single image and an explicit nonempty `cache_salt` per trusted scope. With either CLI, use the same private `--cache-session FILE` for those requests. No disk tier is required. The pixels, encoder metadata and bucket must match. Text before the image can change. CPU preparation still runs; unscoped or multi-image requests bypass the cache. `tools/bench_reuse.py --mode images` tests changed positions, replacement and isolation. `--mode branches` tests forks under pressure. Both need `--receipt FILE`. Add `--require-hits` to require native evidence, not just a faster answer.
+[Original vision reuse](BENCHMARKS.md#reusing-vision-embeddings) requires a single image. With `VISION_MULTI_IMAGE=1`, a hit can also supply a nonzero feature offset or a reordered attachment. Both require an explicit nonempty `cache_salt` per trusted scope. With either CLI, use the same private `--cache-session FILE`. CPU preparation still runs. Unsalted images may be encoded together, but cannot consume or publish cache rows. Set `FLARE_VISION_PACK_PAIRS=0` and restart for a cache-only comparison on the new core. Use `tools/bench_image_replay.py --mode baseline|cache|packed --receipt FILE` to check actual encoder counts, reordered images, partially cached pairs, simultaneous duplicates and scope isolation. `tools/bench_reuse.py --mode images --require-hits` checks the **original single-image** contract; `--mode branches` checks forks.
+
+For native temporal input, start the `temporal` runtime on loopback and run `work/media/bin/python tools/temporal_input.py --video clip.mp4 --frames 8 'What changed?'`. The sandboxed client samples 2–16 ordered JPEGs. The runtime packs two genuine temporal planes per vision patch, with midpoint timestamps and video tokens. Each pair is its own attention segment, not a whole-clip encoder pass. This experimental wire format is not `video_url` and does not require a native demuxer or new server dependencies. The regular video client still uses labelled stills.
+
+To trace active lanes, set **both** `DFLASH_DRAFT_SCALE` and `FLARE_QWEN4_DRAFT_TRACE`, even for scale `1.00`. Keep the scale fixed through collection, fitting and evaluation. Add `--by-lanes` to the fit command below to derive thresholds for one, two to four, and five or more live rows. The fitted JSON reports the collection scale; use that same value with the returned `model`. The three cutoffs are chosen from calibration, not the final test or timing requests. Use `python3 tools/compare_draft_mix.py CONTROL.json CANDIDATE.json` on complete timing receipts. It refuses mismatched prompts, seeds, grade coverage, sampling or cache hits and reports both wall time and time per output token.
 
 For a cutoff fit, use only a **private test server with synthetic traffic**. Restart the trace core with a distinct run ID for each `tools/bench_draft_mix.py --split train|calibration|test --receipt FILE` run. Only the three calibration splits opt in using the `qwen4-draft-v1:` namespace prefix. Readiness probes and ordinary requests do not. Keep the corresponding `flare.log` files separate. Fit with `python3 tools/fit_draft.py --train train.log --calibration calibration.log --test test.log --output fit.json`. The fitter refuses overlapping run IDs, insufficient samples and cutoffs that fail the held-out cost test. Unset `FLARE_QWEN4_DRAFT_TRACE` before exporting and timing a policy. Reserve `--split benchmark` for timing. The fit's cost model is a screening rule, not a speedup measurement.
+
+For a lane-aware fit, add `--by-lanes` to the `fit_draft.py` command. The default compares the lost accepted proposals with a fixed cost of 0.15 per withdrawn slot. To estimate that cost from **calibration only**, also pass `--measure-slot-costs`. This uses one CUDA timing per fully opted-in launch, grouped by active rows, captured batch capacity and the first lane's context-length bin. It fails if the sample lacks width variation or a usable cost estimate. The resulting slopes include the proposal and target work. A shorter proposal may still run on exactly the same padded graph; check the uninstrumented wall time before adopting a cutoff.
+
+The original and multi-image caches use different selectors. The multi-image exporter and runtime both use `--vision-attachment-cache-entries` internally. Keep `VISION_MULTI_IMAGE` and the entry count set for **both** preparation and serving; `--vision-embedding-cache-entries` is the single-image version. Packing only combines attachments if both would select the same encoder size alone and still fit together. Reuse requires the same actual encoder size: rounding can differ between sizes even on identical pixels.
+
+To benchmark a specific workload:
+
+- Use `work/media/bin/python tools/bench_image_replay.py --mode cache --reps 3 --receipt FILE` for cache-only replay. Use `--mode packed` for eligible pairs and `--mode baseline` on the default. For a mixed workload, use `tools/bench_mixed.py --shared-namespace --panel full` with the media Python and a new receipt. This allows repeated attachments inside one private workload, not reuse across users.
+- Repeat `bench_image_replay.py` with `--history` and a fresh receipt to test a new or changed image after a cached image-bearing turn. The separate pressure sequence targets 4–8 cache entries. It checks both re-encoding after eviction and reuse after reloading. A fast response without the expected cached prefix and encoder counts does not pass.
+- To compare long edits, run `python3 tools/bench_locality.py --extra-notes 122880 --reps 2 --seed 19649 --receipt FILE`. The extra notes move the total prompt near 132K. Replace `122880` with `24576` or `245760` for the shorter and longer comparisons. This changes the background, not the edit. Check the actual prompt length and keep the context budget fixed across servers.
+
+- Run `python3 tools/bench_turn_retention.py --turns 3 --steps 6 --pressure 6 --receipt FILE` on each binary. Pressure adds independent conversations **between** user turns. Compare the reusable fraction after stripping reasoning, physical prefill and exact answers. A refresh counter is not a hit.
+- Run `python3 tools/bench_restore_load.py --phase control --receipt FILE` without disk caching. For a disk-enabled run, use a new private session as in the [restart experiment](BENCHMARKS.md#returning-to-a-long-prefix). Use `--phase prime --session FILE`, restart, then `--phase restore` and `--phase isolated` with the same session and a new receipt per phase. `--vision baseline` adds a reversed image pair; `--vision cached` requires the multi-image runtime and matching core. Every burst includes a live decoder in addition to the requested client count.
+- Compare `work/media/bin/python tools/bench_temporal.py --mode stills --reps 3 --receipt FILE` with `--mode temporal` on the patched runtime. Compare the same frame count; native pairs change both prompt semantics and the visual token count.
 
 ### Prepare from the pinned checkpoint
 
@@ -530,7 +564,9 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. mDNS advertising is off. |
 | `FLARE_API_KEY_FILE` | Optional owner-only regular file (`chmod 600`) containing one printable bearer key. Use this setting rather than a separate `server.api_key` in Flare's config so the probe has the same credential. |
 | `SERVED_NAME` | Defaults to the selected checkpoint's name. Override only when intentionally using a different API alias. |
-| `QWEN4_TARGET`, `PLE_DTYPE` | `unbound` (FP8 only), `eidonix` (native NVFP4 only), or `chiseled`, `swift`, `mako-pro`, `mako-speed`, `qwen`, `omp` (BF16 table by default, optional `fp8`). See [target and conversion notes](#alternative-checkpoints-and-prefill). |
+| `QWEN4_TARGET`, `PLE_DTYPE` | `unbound` and `nvidia` (FP8 only), `eidonix` (native NVFP4 only), or `chiseled`, `swift`, `mako-pro`, `mako-speed`, `qwen`, `unbound-bf16`, `omp`, `pi`, `kaio`, `super` (BF16 table by default, optional `fp8`). See [target and conversion notes](#alternative-checkpoints-and-prefill). |
+| `QWEN4_EXPERIMENT` | `stock` (default) or one [experimental export](#experimental-native-builds). Kernel-only variants require their own managed exporter and core record. Unset `IGNITION_BIN` and `FLARE_CORE`. |
+| `DFLASH_DRAFT_SCALE` | Unset by default. Set `1.00`, `1.05`, `1.10`, `1.15` or `1.20` to compile a specific proposal scale without changing target sampling. |
 | `FLARE_PRESET`, `--preset` | `default` or `agent`. The [agent runtime](#opt-in-agent-runtime) defaults to 0.7.7, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Runtime only. |
 | `FLARE_VERSION` | Managed runtime `0.7.5` (default) or `0.7.7`. Both use the pinned 0.7.5 exporter. Select `0.7.7` explicitly for a compatible untagged source build or to preview a custom 0.7.7 binary. |
 | `FLARE_SCHEDULER_POLICY` | Unset to keep Flare's settings, or `balanced`, `interactive`, `throughput`. Runtime only. |
@@ -548,6 +584,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_QWEN4_DRAFT_TRACE` | Unset by default. Use a unique 1–64 character run ID (letters, digits, `.`, `-`, `_`) on a private calibration process. Requires the [hybrid runtime](#experimental-native-builds) and a dedicated trace export. |
 | `FLARE_QWEN4_GDN_REPLAY` | `0` by default. `1` selects the [experimental deferred-update graph](BENCHMARKS.md#recurrent-state-isolated-gpu-comparison). |
 | `VISION_EMBEDDING_CACHE_ENTRIES` | `0` by default. Reserve 1–32 GPU entries at export and start the matching [vision runtime](#experimental-native-builds) on loopback. |
+| `VISION_MULTI_IMAGE`, `FLARE_VISION_PACK_PAIRS` | `VISION_MULTI_IMAGE=1` selects the separate per-attachment cache ABI. Pair packing defaults on only on that variant; set `FLARE_VISION_PACK_PAIRS=0` and restart to disable it. |
 | `PREFILL_CHUNK_SIZE` | DFlash2 export: `4096` (default) or `8192`. `512` is a numerical reference for `dflash2` with one lane, pinned kernels and FP8 KV. This is the prompt work per step, not the context budget. |
 | `B12X_DYNAMIC_DETERMINISTIC_OUTPUT` | DFlash2 export: `0` (default) or `1` for deterministic dynamic MoE reductions. Not a guarantee of repeatable text. |
 | `PACKED_PREFILL` | On for `dflash2-mxfp8` batches with pinned or `gb10-dec19` kernels and FP8 KV, off otherwise. `1` requires batch preparation; `0` disables it. Packs short text up to 128 tokens per request. Long and image prompts use the normal path. |
@@ -579,6 +616,8 @@ python3 tools/bench_agentperf.py --port 8888 > work/replay.json
 
 # Synthetic tool selection and replayed edits. Never executes the requested tools.
 python3 tools/bench_agents.py --url http://127.0.0.1:8888 --metrics --receipt work/agent.json
+# Same requested calls and exact grader, but do not require or grammar-constrain the initial calls.
+python3 tools/bench_agents.py --url http://127.0.0.1:8888 --metrics --auto-tools --receipt work/agent-auto.json
 # Timed semantic edits, instruction following and reasoning with natural stops.
 python3 tools/bench_tasks.py --url http://127.0.0.1:8888 --receipt work/tasks.json \
   --max-tokens 1536 --low-budget 64 --high-budget 256 --xhigh-budget 768

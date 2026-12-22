@@ -17,7 +17,7 @@ class AlternateTargetTest(unittest.TestCase):
 
     def test_download_list_pins_all_indexed_shards_and_no_checkpoint_code(self):
         for name, shards in [('chiseled', 4), ('swift', 34), ('mako-pro', 34), ('mako-speed', 34),
-                             ('qwen', 33), ('omp', 33), ('pi', 33), ('kaio', 33), ('super', 33)]:
+                             ('qwen', 33), ('unbound-bf16', 33), ('omp', 33), ('pi', 33), ('kaio', 33), ('super', 33)]:
             result = self.view(name, '--list-files')
             self.assertEqual(result.returncode, 0, result.stderr)
             files = result.stdout.splitlines()
@@ -35,7 +35,7 @@ class AlternateTargetTest(unittest.TestCase):
             adapter.mkdir()
             for target, size in [('pi', 1148), ('kaio', 1607), ('super', 1149)]:
                 with self.subTest(target=target):
-                    cmd = [sys.executable, '-IB', SCRIPTS / 'qwen4_view.py', '--target', target,
+                    cmd = [sys.executable, '-IB', SCRIPTS / 'qwen4_view.py', '--checkpoint', target,
                            '--snapshot-only', root / 'missing']
                     absent = subprocess.run(cmd, capture_output=True, text=True)
                     self.assertEqual(absent.returncode, 2)

@@ -18,7 +18,8 @@ if [[ -f .env ]]; then
           PACKED_PREFILL|KV_CACHE_FORMAT|PREFIX_COALESCE_MS|B12X_PROFILE|SCHEDULER_COST_CACHE) ;;
           PREFIX_CACHE_DISK_GIB|PREFIX_CACHE_MAX_AGE_SECONDS|SHARED_PREFIX_CHECKPOINTS) ;;
           VISION_EMBEDDING_CACHE_ENTRIES|FLARE_QWEN4_GDN_REPLAY|FLARE_QWEN4_DRAFT_TRACE) ;;
-          DFLASH_HYBRID|DFLASH_CUTOFF_MODEL) ;;
+          DFLASH_HYBRID|DFLASH_CUTOFF_MODEL|DFLASH_DRAFT_SCALE|QWEN4_EXPERIMENT) ;;
+          VISION_MULTI_IMAGE|FLARE_VISION_PACK_PAIRS) ;;
           HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
           *) die "unsupported .env option $_key; see .env.example for Hyperflare settings" ;;
         esac ;;
@@ -46,6 +47,7 @@ export DRY_RUN=${DRY_RUN-0}
 # omitted version distinguishable from an explicit, incompatible release pin.
 case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7) ;; *) die 'FLARE_VERSION must be 0.7.5 or 0.7.7' ;; esac
 export QWEN4_TARGET=${QWEN4_TARGET:-unbound}
+unset ADAPTER_REPO ADAPTER_REVISION ADAPTER_SUBDIR
 case $QWEN4_TARGET in
   unbound)
     export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound-NVFP4
@@ -69,13 +71,32 @@ case $QWEN4_TARGET in
   mako-speed)
     export PINNED_MODEL=SharkQuant/Mako-Speed-Qwen4-35B-A3B-BF16
     export PINNED_REVISION=6a674c07968a0dcb787cba6dd6bbbdd9e6d18164 ;;
-  qwen|omp)
+  unbound-bf16)
+    export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound
+    export PINNED_REVISION=51d1db697eb4613ba5aa478d485f0df0feb06190 ;;
+  nvidia)
+    export PINNED_MODEL=nvidia/Qwen4-35B-A3B-NVFP4
+    export PINNED_REVISION=00b1f612ea8c24739c2fc38d010d92ce54349e22
+    [[ ${PLE_DTYPE:-fp8} == fp8 ]] || die 'NVIDIA ships an FP8 embedding table; unset PLE_DTYPE'
+    export PLE_DTYPE=fp8 ;;
+  qwen|omp|pi|kaio|super)
     export PINNED_MODEL=Qwen/Qwen4-35B-A3B
     export PINNED_REVISION=c93e56b88723044caa5fb44d752795e41f7a0cc8
-    if [[ $QWEN4_TARGET == omp ]]; then
-      export OMP_ADAPTER=harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview
-      export OMP_REVISION=ecaef21bad89d58f2bd0f063fbf004355f2c9336
-    fi ;;
+    case $QWEN4_TARGET in
+      omp)
+        export ADAPTER_REPO=harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview
+        export ADAPTER_REVISION=ecaef21bad89d58f2bd0f063fbf004355f2c9336 ;;
+      pi)
+        export ADAPTER_REPO=harness-hub/Qwen4-35B-A3B-pi-adapted
+        export ADAPTER_REVISION=a611deb0aa902252cea5898bdbef556713887fed ;;
+      kaio)
+        export ADAPTER_REPO=kaio-compute/qwen4-35b-a3b-tool-calling-lora
+        export ADAPTER_REVISION=a7cf93894780b83e713c91f6a32a31c3c932c741 ;;
+      super)
+        export ADAPTER_REPO=pragmaticcs/Qwen4-35B-A3B-Pi-Hermes-OpenCode-Codex-OMP-Merged-SuperAdapter
+        export ADAPTER_REVISION=9b8d0ebd9ac8a0f5a5413aa30c43f5f97df1ac26
+        export ADAPTER_SUBDIR=r32/ ;;
+    esac ;;
   *) die 'unsupported QWEN4_TARGET; see .env.example' ;;
 esac
 export PLE_DTYPE=${PLE_DTYPE:-bf16}
@@ -154,6 +175,13 @@ select_variant() {
   recipe_variant=$1
   variant_suffix=${2:-}
 }
+export QWEN4_EXPERIMENT=${QWEN4_EXPERIMENT:-stock}
+case $QWEN4_EXPERIMENT in
+  stock) ;;
+  mse-head|sorted-head|compact-verify|pdl) select_variant "$QWEN4_EXPERIMENT" "-$QWEN4_EXPERIMENT" ;;
+  grouped-qsa|parallel-topk|grouped-topk) select_variant qsa-index "-$QWEN4_EXPERIMENT" ;;
+  *) die 'unsupported QWEN4_EXPERIMENT; see .env.example' ;;
+esac
 if [[ $DFLASH_DRAFTER == agent-merge ]]; then select_variant agent-merge; fi
 if [[ $QWEN4_TARGET == eidonix ]]; then select_variant hybrid-experts; fi
 export FLARE_QWEN4_GDN_REPLAY=${FLARE_QWEN4_GDN_REPLAY:-0}
@@ -162,14 +190,24 @@ if [[ $FLARE_QWEN4_GDN_REPLAY == 1 ]]; then select_variant replay -replay; fi
 export VISION_EMBEDDING_CACHE_ENTRIES=${VISION_EMBEDDING_CACHE_ENTRIES:-0}
 [[ $VISION_EMBEDDING_CACHE_ENTRIES =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] ||
   die 'VISION_EMBEDDING_CACHE_ENTRIES must be 0–32'
-if [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
+export VISION_MULTI_IMAGE=${VISION_MULTI_IMAGE:-0}
+[[ $VISION_MULTI_IMAGE =~ ^[01]$ ]] || die 'VISION_MULTI_IMAGE must be 0 or 1'
+if [[ $VISION_MULTI_IMAGE == 1 ]]; then
+  [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
+  export FLARE_VISION_PACK_PAIRS=${FLARE_VISION_PACK_PAIRS:-1}
+  [[ $FLARE_VISION_PACK_PAIRS =~ ^[01]$ ]] || die 'FLARE_VISION_PACK_PAIRS must be 0 or 1'
+  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
+  die 'FLARE_VISION_PACK_PAIRS requires VISION_MULTI_IMAGE=1'
+elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 fi
 export DFLASH_HYBRID=${DFLASH_HYBRID:-off}
+draft_suffix=
 case $DFLASH_HYBRID in
   off|copy)
     [[ -z ${DFLASH_CUTOFF_MODEL:-} ]] || die 'DFLASH_CUTOFF_MODEL requires learned or both'
-    if [[ $DFLASH_HYBRID == copy ]]; then select_variant hybrid-draft -copy; fi ;;
+    if [[ $DFLASH_HYBRID == copy ]]; then draft_suffix=-copy; fi ;;
   learned|both)
     [[ -n ${DFLASH_CUTOFF_MODEL:-} ]] || die 'DFLASH_CUTOFF_MODEL is required; use tools/fit_draft.py'
     # Validate the numeric artifact before any download. Different fits must
@@ -178,20 +216,33 @@ case $DFLASH_HYBRID in
 import hashlib, math, os
 s = os.environ['DFLASH_CUTOFF_MODEL']
 try:
-    values = tuple(map(float, s[3:].split(','))) if s.startswith('v1:') and len(s) <= 160 and s.isascii() else ()
+    values = tuple(map(float, s[3:].split(','))) if s.startswith(('v1:', 'v2:')) and len(s) <= 160 and s.isascii() else ()
 except ValueError:
     values = ()
-if len(values) != 5 or not all(math.isfinite(v) and abs(v) <= 64 for v in values[:4]) or not 0 < values[4] <= 1:
+if (len(values) != (7 if s.startswith('v2:') else 5)
+        or not all(math.isfinite(v) and abs(v) <= 64 for v in values[:4])
+        or not all(0 <= v <= 1 for v in values[4:]) or not any(values[4:])):
     raise SystemExit('invalid DFLASH_CUTOFF_MODEL; use the model string from tools/fit_draft.py')
 print(hashlib.sha256(s.encode()).hexdigest()[:24])
 PY
     ) || die 'invalid DFLASH_CUTOFF_MODEL'
-    select_variant hybrid-draft "-$DFLASH_HYBRID-$cutoff_id" ;;
+    draft_suffix="-$DFLASH_HYBRID-$cutoff_id" ;;
   *) die 'DFLASH_HYBRID must be off, copy, learned or both' ;;
 esac
 if [[ -n ${FLARE_QWEN4_DRAFT_TRACE:-} ]]; then
   [[ $FLARE_QWEN4_DRAFT_TRACE =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die 'invalid FLARE_QWEN4_DRAFT_TRACE run ID'
-  select_variant hybrid-draft -trace
+  [[ $DFLASH_HYBRID == off ]] || die 'FLARE_QWEN4_DRAFT_TRACE requires DFLASH_HYBRID=off'
+  draft_suffix=-trace
+fi
+if [[ -v DFLASH_DRAFT_SCALE || ${DFLASH_CUTOFF_MODEL:-} == v2:* ]]; then
+  export DFLASH_DRAFT_SCALE=${DFLASH_DRAFT_SCALE-1.00}
+  case $DFLASH_DRAFT_SCALE in
+    1.00|1.05|1.10|1.15|1.20) ;;
+    *) die 'DFLASH_DRAFT_SCALE must be 1.00, 1.05, 1.10, 1.15 or 1.20' ;;
+  esac
+  select_variant adaptive-draft "-scale${DFLASH_DRAFT_SCALE/./}$draft_suffix"
+elif [[ -n $draft_suffix ]]; then
+  select_variant hybrid-draft "$draft_suffix"
 fi
 if [[ -n $variant_suffix ]]; then
   [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||

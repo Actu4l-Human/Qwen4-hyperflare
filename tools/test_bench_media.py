@@ -20,6 +20,27 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaises(client.ApiError):
             bench_media.measurements(r, 0.125, 1)
 
+    def test_resumed_visual_total_includes_the_image_in_history_only_on_opt_in(self):
+        reply = client.Reply()
+        reply.first_token_s, reply.seconds = .25, .75
+        reply.timings = {'prompt_ms': 200.}
+        reply.usage = {'prompt_tokens': 9614, 'completion_tokens': 4,
+                       'prompt_tokens_details': {'cached_tokens': 9425, 'multimodal_tokens': {'image': 244}}}
+        with self.assertRaises(client.ApiError):
+            bench_media.measurements(reply, 0, 2)
+        measured = bench_media.measurements(reply, 0, 2, history=True)
+        self.assertEqual((measured['cached_tokens'], measured['image_tokens']), (9425, 244))
+        # Inside the cold text allowance, the image accounting itself must
+        # still reject visual tokens overlapping that prefix.
+        reply.usage['prompt_tokens'] = 300
+        reply.usage['prompt_tokens_details']['cached_tokens'] = 60
+        with self.assertRaises(client.ApiError):
+            bench_media.measurements(reply, 0, 2)
+        self.assertEqual(bench_media.measurements(reply, 0, 2, history=True)['image_tokens'], 244)
+        reply.usage['prompt_tokens_details']['multimodal_tokens']['image'] = 301
+        with self.assertRaises(client.ApiError):
+            bench_media.measurements(reply, 0, 2, history=True)
+
     def test_missing_image_evidence_is_not_scored_as_a_zero_cost_image(self):
         r = client.Reply()
         r.first_token_s, r.seconds = 0.25, 0.75

@@ -22,7 +22,7 @@ WORDS = ('apple cold east field forest green hill house island lake market new n
          'sand silver small stone summer train tree warm water west window winter').split()
 
 
-def fixture(seed):
+def fixture(seed, *, extra_notes=0):
     rng = random.Random(seed)
     notes = [' ' + rng.choice(WORDS) for _ in range(8448)]
     lines = [f'    "part_{i:02d}": "{rng.choice(WORDS)}-{rng.randint(1000, 9999)}-{rng.choice(WORDS)}",'
@@ -33,9 +33,15 @@ def fixture(seed):
     lines[index] = replacement
     expected = 'REGISTRY = {\n' + '\n'.join(lines) + '\n}'
 
+    # Draw the extra context after the task, so the same seed always means
+    # the same source, edit and grading reference across sequence lengths.
+    middle = ''.join(notes[328:-60])
+    if extra_notes:
+        middle += ' ' + ' '.join(rng.choices(WORDS, k=extra_notes))
+
     def document(first, last):
         return ('Inspect the Python dictionary. Ignore the surrounding filler notes.\n' + ''.join(notes[:328])
-                + '\n\n' + first + '\n\n' + ''.join(notes[328:-60]) + '\n\n' + last + '\n\n' + ''.join(notes[-60:]))
+                + '\n\n' + first + '\n\n' + middle + '\n\n' + last + '\n\n' + ''.join(notes[-60:]))
 
     return document(source, ''), document('', source), source, replacement, expected
 
@@ -69,7 +75,7 @@ def assembled_prompt(session, sources, question, *, focused, cached):
         return question, 0.
     start = time.perf_counter()
     messages, selection = session.append_sources([], sources, question, focus='auto' if focused else None,
-                                                  excerpt_only=cached, budget=1 << 20)
+                                                  excerpt_only=cached, budget=4 << 20)
     elapsed = time.perf_counter() - start
     verify(selection, sources)
     if focused and selection.ranges[-1][0] != 'registry.py':
@@ -77,8 +83,8 @@ def assembled_prompt(session, sources, question, *, focused, cached):
     return messages[0]['content'], elapsed
 
 
-def pair(seed, *, cached, reverse, assembled=False):
-    far, near, source, replacement, expected = fixture(seed)
+def pair(seed, *, cached, reverse, assembled=False, extra_notes=0):
+    far, near, source, replacement, expected = fixture(seed, extra_notes=extra_notes)
     question = ('Replace just the matching line with the following line, including the trailing comma:\n'
                 + replacement + '\nReturn the entire updated REGISTRY dictionary exactly. Preserve every other '
                 'character including indentation and line breaks. No comments or Markdown.')
@@ -141,6 +147,8 @@ def main():
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--seed', type=int, default=19649)
     parser.add_argument('--reps', type=int, default=8)
+    parser.add_argument('--extra-notes', type=int, default=0,
+                        help='add filler words between the two possible source positions; see actual prompt tokens in rows')
     parser.add_argument('--cached', action='store_true', help='keep the old document fixed; repeat only the edited block')
     parser.add_argument('--assembled', action='store_true', help='use the smart client’s cited --focus auto layout')
     args = parser.parse_args()
@@ -148,13 +156,16 @@ def main():
         parser.error('use a dedicated loopback Flare endpoint')
     if not 1 <= args.reps <= 100 or not 0 <= args.seed < 2**63:
         parser.error('expected 1–100 repetitions and a nonnegative 63-bit seed')
+    if not 0 <= args.extra_notes <= 245760:
+        parser.error('expected 0–245760 extra note words')
     if args.receipt.exists() or args.receipt.is_symlink() or not args.receipt.parent.is_dir():
         parser.error('choose a new receipt path in an existing directory')
     rows = []
     try:
         bench_prefill.preflight(1)
         for i in range(args.reps):
-            rows.extend(pair(args.seed + i, cached=args.cached, reverse=i % 2 == 1, assembled=args.assembled))
+            rows.extend(pair(args.seed + i, cached=args.cached, reverse=i % 2 == 1, assembled=args.assembled,
+                             extra_notes=args.extra_notes))
     except client.ApiError:
         # A partial pair cannot be compared. Keep earlier pairs, but never
         # serialize transport or server diagnostics that could include content.
@@ -163,7 +174,7 @@ def main():
     stats = {arm: summary([r for r in rows if r['focused'] == flag])
              for arm, flag in (('baseline', False), ('focused', True))} if rows else {}
     write_receipt(args.receipt, dict(schema='flare-edit-locality-v1', cached=args.cached, seed=args.seed,
-                                     assembled=args.assembled,
+                                     assembled=args.assembled, extra_notes=args.extra_notes,
                                      complete=complete, requested_pairs=args.reps, completed_pairs=len(rows) // 2,
                                      error=None if complete else 'request-or-measurement-failed',
                                      summary=stats, rows=rows))

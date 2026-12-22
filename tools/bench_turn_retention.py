@@ -120,12 +120,14 @@ def main():
     rows = collect(args, model)
     probes = [r for r in rows if r['phase'] == 'stripped']
     loop = [r for r in rows if r['phase'] not in ('pressure', 'isolated')]
+    fallbacks = [r['counters'].get('checkpoint_turn_fallbacks') for r in loop]
     summary = dict(stripped_reuse=1 - sum(r['missed_shared_tokens'] for r in probes)
                    / sum(r['shared_with_previous'] for r in probes),
                    stripped_wall_s=bp.distribution(r['wall_s'] for r in probes),
                    loop_wall_s=sum(r['wall_s'] for r in loop),
                    prefill_tokens=sum(r['counters']['prefill_tokens'] for r in loop),
                    evictions=sum(r['counters']['snapshot_evictions'] for r in rows[:-1]),
+                   fallback_refreshes=sum(fallbacks) if None not in fallbacks else None,
                    isolated=all(not r['cached_tokens'] for r in rows if r['phase'] in ('pressure', 'isolated', 'cold')),
                    correct=sum(r['correct'] is True for r in rows), graded=args.turns + 1)
     write_receipt(args.receipt, dict(schema='turn-retention-v1', model=model, lanes=lanes, seed=args.seed,

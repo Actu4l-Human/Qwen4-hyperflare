@@ -925,12 +925,17 @@
              commit.logprobs.release_logits()
          self.decoder.release_outputs()
          self.operations = target, proposals, verify, commit
-@@ -1844,10 +1857,13 @@
+@@ -1844,10 +1857,18 @@
              }
              target_logits = logits if use_compact else logits.view(b, w, -1)
              compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
 +            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
 +            if self.compact_verification:
++                if gd is not None:
++                    # The mask wait consumes logits, but must also follow the
++                    # proposal mailbox write even when Inductor reorders kernels.
++                    from .collectives import order_barrier
++                    order_barrier(target_logits, [gd.mailbox.device_view])
 +                compact_kwargs.update(packed_requests=metadata.requests, packed_starts=metadata.query_start_loc)
 +                verify_kwargs = dict(sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
              offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}

@@ -68,7 +68,7 @@ diff -r a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
                                          "run": run,
                                          "request": format!("{}-{}", lane.request.slot, lane.request.generation),
                                          "peaks": peaks,
-@@ -4820,7 +4820,17 @@
+@@ -4820,7 +4820,36 @@
                                          "accepted": vector.accepted_drafts,
                                          "emitted": vector.emitted_count,
                                          "copy": vector.copy_offered_mask != 0,
@@ -82,6 +82,25 @@ diff -r a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
 +                                        event["active"] = active.into();
 +                                        event["scale"] = scale.into();
 +                                        event["context_log2"] = live.consumed_tokens.max(1).ilog2().into();
++                                        // Charge a launch once. Do not report collective work on a
++                                        // step which contains an unmarked or grammar-constrained lane.
++                                        if row == 0 && active as usize == step.lanes.len()
++                                            && let Some(ns) = completion.timing.gpu_ns.into_iter().flatten().max()
++                                            && ns > 0 && step.lanes.iter().all(|l| {
++                                                self.active(l.request).and_then(|a| a.incoming.prompt.cache_salt())
++                                                    .is_some_and(|s| s.starts_with("qwen4-draft-v1:"))
++                                                && completion.records[l.request.slot as usize].vector.as_ref()
++                                                    .is_some_and(|v| v.model_reserved >= crate::model::QWEN4_DRAFT_TRACE_TAG
++                                                        && v.emitted_count > 0)
++                                            })
++                                        {
++                                            let tokens: i64 = step.lanes.iter().map(|l| {
++                                                completion.records[l.request.slot as usize].vector.as_ref().unwrap().emitted_count
++                                            }).sum();
++                                            event["program"] = serde_json::json!({
++                                                "batch": step.batch_capacity, "packed": step.packed_token_capacity,
++                                                "gpu_ns": ns, "emitted": tokens });
++                                        }
 +                                        eprintln!("qwen4_draft_v2 {event}");
 +                                    }
                                  }

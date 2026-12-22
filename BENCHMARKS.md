@@ -1,5 +1,454 @@
 # Qwen4 Hyperflare: media and serving experiments
 
+## Draft, serving and model experiments on GB10
+
+**Recommendation: keep Unbound + Dari, eight lanes and two image slots as the general default.** The December 20–22 trials found different winners depending on what repeats:
+
+- **Repeated screenshots or scans in one trusted session:** [cache individual attachments](#independent-attachment-replay-and-eligible-pairs). With packing disabled, 1,008 mixed requests took 7.24% less time than the default and p95 first-token latency fell from 4.33 to 3.74 seconds. It needs a new core and runtime.
+- **Coding-agent sessions:** try the [agent preset](README.md#opt-in-agent-runtime) on the existing core first. It saved 6.76% on the three repository traces but was effectively tied across the entire [fixed-output replay](#fixed-output-agent-replay). A separately calibrated 1.10 draft scale was promising for the full replay, not the cold mix.
+- **Short videos:** [native temporal pairs](#temporal-frame-pairs-versus-labelled-stills) halved visual tokens on the tested clips. They use a different representation; this is not a transparent image-cache optimization.
+- **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
+- **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
+
+The control is the existing signed default core at `971abc1`: Unbound v1.4 NVFP4, Dari Agent, seven proposals, MXFP8 projections, FP8 KV, packed 4,096-token prefill, eight lanes, two image slots and 262,144 tokens of total KV capacity. Serving comparisons use Flare 0.7.5 unless marked otherwise. We turned off saved scheduler timings on all arms. Runtime-only patches use Flare 0.7.7 and a separate unmodified 0.7.7 comparison. We measured startup separately, used one GPU exclusively, and did not combine the changes unless explicitly indicated.
+
+The cold mixture is `tools/bench_draft_mix.py --split benchmark --receipt FILE`. It has 24 synchronized bursts at 1/2/4/8 clients, with 15 requests each for Python rewrites, configuration rewrites, tool calls, replayed edits, code and prose. Only the first four workloads have exact grades. Separate salts prevent prompt reuse. **A rate increase does not necessarily mean less waiting.** `tools/compare_draft_mix.py` checks matched prompts, token counts, ordering, seeds, sampling and cache use. Its interval for time per output token resamples paired bursts 2,000 times, not correlated requests within a burst. It cannot account for run-order drift. Lengths vary with sampled outputs, and the original dynamic MoE kernels are not a deterministic reference.
+
+### Running a signed comparison
+
+Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), the same two image slots, and `SCHEDULER_COST_CACHE=0`. Change only one export experiment at a time. Use a new receipt directory for each arm. The workload, case order and sampling seeds stay fixed; server startup and the model export are outside the measured intervals.
+
+```bash
+run=$(mktemp -d work/comparison.XXXXXXXX)
+url=http://127.0.0.1:8888
+export API_URL=$url
+python3 -B tools/bench_draft_mix.py --split benchmark --receipt "$run/mix.json"
+for seed in 61937 71863; do
+  python3 -B tools/bench_agents.py --url "$url" --metrics --seed "$seed" --cases 16 \
+    --continue-on-error --receipt "$run/tools-$seed.json"
+done
+for seed in 61937 71863; do
+  python3 -B tools/bench_repair_loop.py --url "$url" --effort xhigh --seed "$seed" \
+    --receipt "$run/loop-$seed.json"
+done
+work/media/bin/python -B tools/bench_mixed.py --panel screen --shared-namespace --receipt "$run/screen.json"
+```
+
+For models, repeat the `bench_agents` loop with `--auto-tools` and new filenames just before the repairs. After xhigh, repeat the first repair seed at `high`, `low` and `off`; each non-off run uses a 2,048-token thinking cap and every turn has a 3,072-token total limit. Run one-shot `bench_tasks.py --suite repairs --tiers off,high --max-tokens 1536 --high-budget 1024` and `bench_locality.py --assembled --reps 6 --seed 19649` (then with `--cached`) before the screen. After the screen, run `bench_tasks.py --public work/academic --tiers off,high --max-tokens 1536 --high-budget 1024` on the [verified subsets](README.md#verification-and-compatibility). Use `--url "$url" --seed 61937 --reps 1` for both `bench_tasks.py` invocations, a new `--receipt FILE` for each command and the matching `--tokenizer` if re-encoding text. Do not execute any model-produced code. A grade miss is a measured outcome, not grounds for a retry. An incomplete panel is not used to estimate aggregate throughput.
+
+### Sharpening the proposals
+
+`DFLASH_DRAFT_SCALE` multiplies Dari's corrected scores, not the target logits. The probability used to verify a proposal is the one used to sample it. We signed one core per setting, with **no learned cutoff**. The first pass used the original default, 1.15, 1.00, 1.05, 1.10 and 1.20, with other experiments in between. The contiguous repeat used 1.20, 1.10, 1.05, 1.15, 1.00 and the default. In particular, 1.15 preceded 1.00 both times. The neutral **1.00** export runs the same experimental recipe as the sharpened variants. The existing default and the neutral export reported the same preparation options, but their captured graphs were not identical.
+
+| Draft scale | 180 requests, s | Output tok/s | P95 first delta | Accepted / offered | Time/token vs default | Time/token vs neutral, paired 95% interval |
+|---|---:|---:|---:|---:|---:|---:|
+| Existing default | 151.78 | 218.55 | 1.563 s | 55.21% | — | +5.45% [+3.63, +7.12] |
+| 1.00 | 143.95 | 230.46 | 1.498 s | 52.97% | −5.17% | — |
+| 1.05 | 148.71 | 223.02 | 1.561 s | 52.44% | −2.00% | +3.34% [+1.37, +5.34] |
+| 1.10 | 151.00 | 223.33 | 1.478 s | 52.45% | −2.14% | +3.19% [+0.78, +5.78] |
+| 1.15 | 143.68 | 230.96 | 1.396 s | 54.30% | −5.37% | −0.22% [−2.06, +1.68] |
+| 1.20 | 146.38 | 227.27 | 1.483 s | 52.11% | −3.83% | +1.41% [−0.81, +3.60] |
+
+Each row pools two runs. The paired intervals keep both observations of a workload/concurrency together, resampling those 24 groups 4,000 times (seed 18355). The 1.15 vs 1.00 change was −0.82% in the first run and +0.39% in the second. **The older core is not a control for sharpening alone.** The 5.37% advantage over it almost disappears on the neutral comparison.
+
+| Draft scale | Cold exact / 120 | Replay edits / 64 | Xhigh repairs / 48 | Seconds per solve | Mixed screen / 160 |
+|---|---:|---:|---:|---:|---:|
+| Existing default | 95 | 19 | 48 | 3.83 | 160 |
+| 1.00 | 98 | 20 | 47 | 3.72 | 158 |
+| 1.05 | 94 | 19 | 46 | 3.78 | 160 |
+| 1.10 | 93 | 14 | 48 | 3.23 | 160 |
+| 1.15 | 96 | 21 | 47 | 3.45 | 160 |
+| 1.20 | 97 | 22 | 44 | 3.66 | 160 |
+
+All six got 64/64 separate required tool selections and typed arguments right. These are repeated measurements of the same cases and seeds, **not** 48 unique repairs. At 1.10 the two runs used 13,286 total repair tokens against the default's 15,498; the model spent less time producing fewer tokens, despite slower cold time per token than 1.00. At 1.20 the best individual cold grade (50/60) coincided with the worst repair result (21/24). We would not select a scale by either peak alone.
+
+### Calibrating proposal length for active lanes
+
+A separate trace-only 1.15-scale core and [adaptive runtime](README.md#experimental-native-builds) ran 90 requests each in three fresh processes. Each run recorded **90 distinct opted-in streams**: 4,589 training rounds, 4,587 calibration rounds and 4,594 test rounds. Across these and the timing split, all 360 request fingerprints were distinct. The confidence model predicts rejection from selector peak bin, draft depth and their interaction. It does not train on undelivered positions. Grammar-constrained rows do not contribute training labels.
+
+On 14,740 reached test positions the calibrated Brier score was **0.0974**, versus 0.1559 for a constant training-set rejection rate (lower is better). The active-lane policy uses observed live rows rather than the padded graph size. For the measured-price variant, within groups of equal live rows, captured batch and first-lane context bin, the fitted marginal cost of an extra packed row was 1.094 / 0.683 / 0.412 ms. In units of emitted tokens those prices were 0.110 / 0.156 / 0.171 for 1 / 2–4 / 5+ live rows. They came from 325 / 671 / 265 eligible calibration launches with width variation. The dataset is short-context. Neither the context bins nor the measured GPU timings indicate how expensive verification would be at 256K.
+
+| Calibration policy | Survival thresholds | Test slots withdrawn | Accepted proposals lost | Estimated net benefit at common measured prices |
+|---|---|---:|---:|---:|
+| One threshold, fixed price 0.15 | 0.15 | 4,829 | 240 | 537 token equivalents |
+| Three thresholds, fixed price 0.15 | 0.30 / 0.20 / 0.10 | 4,729 | 276 | 472 |
+| Three thresholds, measured prices | 0.10 / 0.20 / 0.15 | 5,033 | 281 | 531 |
+
+These estimates are **not measured throughput**. Withdrawing a proposal need not reduce the packed graph size. We priced all three policies with the same fitted costs in the last column; the fit tool itself reports benefit at its own selected price. To reproduce the policies, use `DFLASH_DRAFT_SCALE=1.15`, `DFLASH_HYBRID=learned` and the exact `DFLASH_CUTOFF_MODEL` string in table order:
+
+```text
+v1:4.644882589,-6.430165364,-0.178324253,-2.085993405,0.15
+v2:4.644882589,-6.430165364,-0.178324253,-2.085993405,0.3,0.2,0.1
+v2:4.644882589,-6.430165364,-0.178324253,-2.085993405,0.1,0.2,0.15
+```
+
+### Do the cutoffs save time?
+
+We removed tracing, exported each policy separately and measured the reserved 90-request split, the two agent seeds and the 128-request media screen. The four rows below all use **scale 1.15** on Flare 0.7.5. The first row is the uncut 1.15 run from the scale sweep, not an additional trial. The fixed and measured prices come from calibration, not from these timings.
+
+| Policy | Accepted / offered | Total cold wall | Output tok/s | P95 first delta | Grade / 60 | Edits / 32 | Repairs / 24 · s per solve | Time/token vs uncut, paired 95% interval |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| No cutoff | 11,802 / 21,838 | 71.36 s | 232.57 | 1.29 s | 49 | 10 | 23 · 3.32 | — |
+| One fixed-price threshold | 11,803 / 17,060 | 70.41 s | 235.45 | 1.47 s | 48 | 14 | 23 · 3.41 | −1.23% [−4.56, +1.83] |
+| By lane count, fixed price | 11,688 / 17,168 | 75.29 s | 220.49 | 2.34 s | 50 | 7 | 23 · 3.89 | +5.48% [+1.50, +11.27] |
+| By lane count, measured prices | 11,703 / 16,894 | 71.79 s | 231.05 | 1.63 s | 49 | 12 | 22 · 3.72 | +0.66% [−1.87, +3.73] |
+
+All four got 32/32 required calls and 80/80 graded media answers. The measured-price rule cut offers by 22.6% and raised acceptance from 54.0% to 69.3%, **but did not increase accepted work or reduce waiting** in this run. The single threshold had the lowest total time; its paired interval included no change.
+
+### Refitting the lane policy at each draft scale
+
+We repeated training, calibration and testing **separately at each scale**. Across all five scales that is 1,350 traced requests and 69,784 per-request round records. The same inputs appear at every scale; the four splits within a scale have 360 distinct request fingerprints. Each measured-price fit passed its held-out cost check. We checked that the compiled model string exactly matched that scale's fit and tracing was disabled before measuring throughput.
+
+| Scale | Cutoffs: 1 / 2–4 / 5+ | Test Brier | Acceptance, uncut → cut | Cold wall | P95 first delta | Grade / 60 | Repairs / 24 · s per solve | Time/token vs same scale uncut, paired 95% interval |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1.00 | .08 / .12 / .15 | .0914 | 52.8 → 68.3% | 72.72 s | 1.56 s | 50 | 23 · 4.44 | +0.95% [−1.73, +3.87] |
+| 1.05 | .04 / .12 / .15 | .0929 | 52.4 → 67.8% | 75.42 s | 2.35 s | 47 | 24 · 3.27 | +0.83% [−4.05, +8.22] |
+| 1.10 | .12 / .20 / .15 | .0938 | 52.6 → 70.2% | 74.10 s | 1.85 s | 48 | 24 · 3.38 | +2.33% [−1.40, +6.95] |
+| 1.15 | .10 / .20 / .15 | .0974 | 54.0 → 69.3% | 71.79 s | 1.64 s | 49 | 22 · 3.72 | +0.66% [−1.87, +3.73] |
+| 1.20 | .12 / .12 / .20 | .0920 | 52.4 → 69.7% | 72.68 s | 1.50 s | 46 | 24 · 3.77 | −0.66% [−5.22, +4.92] |
+
+The 1.15 row is the same measured-price run as above. Each comparison uses the first uncut run at that scale, not the faster of the two. For comparison the existing default took 76.63 s for 48/60 and 3.47 s per successful repair on its first run. All five fits got 32/32 required tool calls and 80/80 graded media answers. **No cutoff reliably saved time on the cold mix.** Conditioning on fewer, stronger proposals improved the acceptance ratio at every scale.
+
+For exact reproduction, set `DFLASH_HYBRID=learned`, `DFLASH_DRAFT_SCALE` as above and the matching `DFLASH_CUTOFF_MODEL`. The 1.15 string is the third in [the calibration section](#calibrating-proposal-length-for-active-lanes); here are the others:
+
+```text
+1.00  v2:4.518844289,-6.612533486,0.050865226,-1.91589975,0.08,0.12,0.15
+1.05  v2:4.504198269,-6.501252146,0.110388956,-2.006432093,0.04,0.12,0.15
+1.10  v2:4.718278299,-6.667028203,0.068322656,-2.125434653,0.12,0.2,0.15
+1.20  v2:4.921293014,-6.764762483,0.067221548,-2.112874568,0.12,0.12,0.2
+```
+
+### Fixed-output agent replay
+
+We ran the [pinned AA AgentPerf Local traces](README.md#verification-and-compatibility) twice for each of 18 configurations, one active client at a time. Each pass started a new server, **not** a continuation from another arm. All 6,048 measured turns met their exact budgets: 2,538,856 prompt tokens and 30,883 completion tokens per pass. Prompt-token reuse ranged from 92.34% to 92.37%. We matched the eight per-task token counts, sampling, trace revision and explicit namespace. One interrupted pass produced no complete receipt and was restarted from turn one. No partial time is included.
+
+Use the same verified local traces on every server. After `python3 tools/bench_agentperf.py --prepare`, run this on a fresh, idle endpoint for each pass:
+
+```bash
+python3 -B tools/bench_agentperf.py --port 8888 --seed 4321 --output-token-policy exact \
+  --cache-namespace 78131648589523704131741985791406 > "$(mktemp work/agent-replay.XXXXXXXX)"
+```
+
+The table follows the first pass order; the second ran in reverse. Times are sums of request wall times, excluding startup. The repository column averages the 108 Django and Sphinx turns only. P95 is first streamed token including the role header, not first visible text. Sampling can change the generated content even with identical budgets. **This is a serving replay, not a task-quality score or a canonical AgentPerf result.** No tools were executed.
+
+| Configuration | Pass A / B, s | Mean s | vs default | Repository mean s | P95 first token A / B, ms |
+|---|---:|---:|---:|---:|---:|
+| Existing default | 373.28 / 316.99 | 345.13 | — | 134.92 | 833 / 790 |
+| Fresh default recipe | 367.69 / 320.88 | 344.28 | −0.25% | 132.60 | 854 / 832 |
+| NEXT, no changes | 366.39 / 327.25 | 346.82 | +0.49% | 136.94 | 842 / 836 |
+| 1.00 | 360.58 / 361.98 | 361.28 | +4.68% | 136.76 | 881 / 820 |
+| 1.00 + measured cutoff | 338.40 / 357.50 | 347.95 | +0.82% | 135.17 | 816 / 828 |
+| 1.05 + measured cutoff | 346.70 / 334.57 | 340.63 | −1.30% | 134.00 | 863 / 812 |
+| 1.05 | 363.72 / 342.97 | 353.35 | +2.38% | 131.27 | 856 / 817 |
+| 1.10 | 365.13 / 352.37 | 358.75 | +3.94% | 136.70 | 841 / 819 |
+| 1.10 + measured cutoff | 343.38 / 310.05 | 326.72 | −5.34% | 130.51 | 841 / 814 |
+| 1.15 + measured cutoff | 324.65 / 340.89 | 332.77 | −3.58% | 135.23 | 828 / 814 |
+| 1.15 | 354.98 / 314.76 | 334.87 | −2.97% | 137.90 | 865 / 812 |
+| 1.15 + fixed global cutoff | 362.16 / 323.22 | 342.69 | −0.71% | 134.91 | 889 / 837 |
+| 1.15 + fixed-price lane cutoffs | 335.52 / 340.94 | 338.23 | −2.00% | 132.92 | 861 / 828 |
+| 1.20 | 352.46 / 345.47 | 348.96 | +1.11% | 134.01 | 875 / 815 |
+| 1.20 + measured cutoff | 342.77 / 323.97 | 333.37 | −3.41% | 132.13 | 843 / 831 |
+| Existing core, agent preset | 362.85 / 327.79 | 345.32 | +0.05% | 125.80 | 752 / 741 |
+| NEXT, agent preset | 312.17 / 333.87 | 323.02 | −6.41% | 127.14 | 808 / 803 |
+| NEXT + PDL, agent preset | 361.27 / 320.27 | 340.77 | −1.27% | 126.48 | 768 / 800 |
+
+**The most consistent draft candidate was 1.10 with its own measured-price cutoff.** It reduced total wait versus default by 8.01% and 2.19%, and versus uncut 1.10 by 5.95% and 12.01%. Its two-pass time/token change on the fixed budget was −5.34% [−8.23, −0.44] versus default and −8.93% [−12.99, −3.92] versus uncut 1.10. Repository time improved 3.27% versus default. First visible p95 did not consistently improve: 1.374 / 1.256 s versus 1.321 / 1.276 s, with 149–155 visible observations per pass across the study. On the [cold mixture](#refitting-the-lane-policy-at-each-draft-scale), the same cutoff took slightly longer per token than uncut 1.10.
+
+The lowest mean across all eight traces was unmodified NEXT on 0.7.7. Its advantage over default was uncertain [−15.46%, +1.87%]. On that same runtime and recipe, [PDL](#programmatic-dependent-launch) added 5.49% to mean replay time [−4.39%, +17.89%]. For just the repository turns, the existing core with `--preset agent` was quickest in the table, improving on default by 7.56% and 5.89% in the two passes without a re-export.
+
+Intervals resample the eight whole tasks with both passes kept together (4,000 draws, seed 9308). They do not adjust for choosing among many candidates or eliminate run-order drift. The default alone varied by 56 seconds. The apparent 1.15 cutoff benefit reversed from −8.54% to +8.30% versus the same scale uncut. None of these timings establishes fewer mistakes, successful tool use or a general throughput improvement.
+
+### Which checkpoint survives reasoning removal?
+
+We replayed the same three user turns, each with six tool results, starting from an 8K ledger. The next user turn removes the previous reasoning. We compared rendered token IDs to determine the **reachable** prefix, then checked the native cache count, physical prefill, eviction and fallback counters. This is a teacher-forced cache test: tool replies stay fixed after errors and no tool runs. It is not a model-driven completion rate.
+
+Flare 0.7.7 considers the generation header prefix-invariant on this template. That does not imply the subsequently generated reasoning will survive. The [retention patch](patches/hyperflare-retention.patch) preserves the user-message boundary on tool-enabled turns, then refreshes one reachable ancestor for up to 16 cache epochs. It stops at a fork even after the other branch disappears. It neither pins snapshots nor reuses a different conversation's state. A first version that only looked for already-protected anchors recorded **zero** refreshes; it is excluded below.
+
+| Prior traffic / total KV budget | Runtime | Stripped reuse | Physical prefill tokens | Whole loop | Actual refreshes |
+|---|---|---:|---:|---:|---:|
+| Matched prior traffic / 262K | Default 0.7.5 | 99.96% | 26,315 | 7.76 s | — |
+| Same | 0.7.7 | 0% | 46,107 | 9.84 s | — |
+| Same | Retention | 99.96% | 26,253 | 6.49 s | 16 |
+| Fresh / 262K | 0.7.7 | 100% | 26,233 | 6.57 s | — |
+| Same | Retention | 99.96% | 26,256 | 6.97 s | 17 |
+| Six unrelated requests between turns / 65K | Default 0.7.5 | 0% | 46,188 | 10.40 s | — |
+| Same | 0.7.7 | 0% | 46,107 | 9.89 s | — |
+| Same | Retention | 0% | 46,108 | 9.70 s | 16 |
+
+Prior traffic means the cold draft mixture, two sets of tools and replayed edits, attachment checks and labelled-still video panel, in that order. Only **two** stripped transitions were measured per run. The loaded comparison recovered 8,345 of 8,349 and 11,510 of 11,514 reachable tokens. The lighter fresh comparison was slower than stock, and heavy pressure erased the benefit. The loaded arms all scored 2/4 on the final-answer checks (including the isolated repeat); the 65K arms scored 1/4, 2/4 and 2/4 respectively. Isolated requests reused zero tokens. Do not infer an accuracy gain from cache survival.
+
+### Independent attachment replay and eligible pairs
+
+The [multi-image experiment](README.md#experimental-native-builds) caches individual embeddings, not answers. The signed eight-entry core has 107 graphs instead of 106 and adds 140 MiB to the reported device footprint. We ran both modes on this **same** core and runtime. `FLARE_VISION_PACK_PAIRS=0` disables only packing. Each process first ran the attachment probes, then `tools/bench_mixed.py --panel screen --shared-namespace`, then `--panel full --shared-namespace`. Each panel used its own fresh, private salt and receipt.
+
+| 1,008 requests / 168 bursts | First → reverse run | Summed wall | Time vs default | Exact / 720 | P95 first token | Embedding hits / 1,440 |
+|---|---:|---:|---:|---:|---:|---:|
+| Default 0.7.5 | 357.03 → 346.77 s | 703.80 s | — | 715 | 4.33 s | Disabled |
+| Agent 0.7.7 | 348.21 → 344.62 s | 692.83 s | −1.56% | 718 | 4.38 s | Disabled |
+| Per-attachment cache | 324.20 → 328.63 s | 652.84 s | −7.24% | 716 | 3.74 s | 540 |
+| Cache + eligible pairs | 324.76 → 330.92 s | 655.68 s | −6.84% | 713 | 3.86 s | 550 |
+
+We repeated all four arms in reverse order. Each 504-request run had the same seeds, source hashes, 518,000 prompt tokens, 250,755 visual tokens and zero reported text-prefix reuse. Cache alone reduced total wait by **7.24% versus the default** (paired 95% interval 5.74–8.86%) and **5.77% versus unmodified 0.7.7** (4.34–7.36%). Packing added 0.43% versus cache alone (−0.47% to +1.29%). Intervals resample 84 matched burst groups with their repeats together, 4,000 draws with seed 9308. The cache-only misses were three PDF tables and one OCR label; the packed misses were seven PDF tables. These are repeated fixtures, not proof of general accuracy equivalence.
+
+The reverse pass also measured encoder calls. Cache alone ran 449 encodes for 449 misses. With packing, 441 misses took 279 launches, including 162 two-attachment launches. **Fewer launches did not reduce end-to-end time** compared with cache alone. CPU decoding, prompt processing and generation remain.
+
+| Eight-client workload, sums in seconds | Default | 0.7.7 | Cache | Cache + pairs |
+|---|---:|---:|---:|---:|
+| Still images | 36.59 | 35.37 | 27.98 | 28.19 |
+| Scans | 47.13 | 45.62 | 37.60 | 37.60 |
+| Labelled video frames | 29.40 | 27.53 | 26.66 | 24.48 |
+| Alternating text and media | 71.02 | 70.55 | 66.57 | 66.02 |
+
+**Why not pack every pair?** In a full 27-layer tower probe, encoding the same 256-patch input at a 1,024-patch capacity changed 76,906 of 131,072 BF16 values. The difference remained with the second image absent. We now require both images to fit together in **each one's original capacity**, and key stored bits by the actual graph capacity that ran. New real-weight tests compared independent encodes with both image orders bit for bit at capacities 256, 1,024, 4,096 and 16,384.
+
+In `tools/bench_image_replay.py --reps 3`, all four configurations answered 48/48 correctly. For each cache mode all 42 waves had the expected counter deltas. There were 30 hits, 42 scoped misses and 12 unsalted attachments. Packing reduced encoder launches from 54 to 42, with 12 pairs. Every simultaneous shared-scope duplicate required **one** encode; each isolated pair required two. Unsalted inputs never published or read cached rows. Neither incompatible capacities nor a sum exceeding the common capacity was packed. The client barrier establishes overlapping requests, not parallel execution of two GPU encoders.
+
+With `--history --reps 3`, each configuration answered 36/36 correctly, including all nine partial-prefix turns. Those turns reused 9,341–9,395 tokens including the first image. Each new or changed image in the suffix required exactly one encode. Repeating a known suffix image under a new question cost one embedding hit, not two: the old image was already covered by the prefix. After ten intervening attachments in other namespaces, both original entries missed. The next reordering hit both rows without a new encode. These counter checks were on the eight-entry cache; the stock binaries do not expose embedding counters.
+
+### Concurrent restores under active decode
+
+We used a fresh 32 GiB disk tier for each 0.7.7 binary, no in-memory host cache, a two-hour expiry and an ordinary restart. We did **not** flush the OS page cache. Each burst started a 1,024-token decoder, waited for eight visible content deltas, then dispatched independent 8,192-token lookups. The client counts below exclude the decoder. On eight lanes the largest burst necessarily queues work. Three seeds per client count; matching request hashes across prime, restore and isolated namespace repeats. [Commands and session handling](README.md#experimental-native-builds).
+
+| Simultaneous lookups | Stock → patched median first text | Stock → patched p95 first text | Native decoder p99 bucket upper bound | Worst observed decoder SSE gap, stock → patched |
+|---:|---:|---:|---:|---:|
+| 1 | 124 → 114 ms | 191 → 191 ms | 50 → 50 ms | 50 → 52 ms |
+| 4 | 172 → 172 ms | 440 → 423 ms | 75 → 75 ms | 163 → 147 ms |
+| 8 | 368 → 370 ms | 796 → 790 ms | 150 → 150 ms | 173 → 244 ms |
+
+These are **restores**, not fresh prefills. Each reader confirmed 39/39 host hits with actual inbound bytes, zero fetch failures, and 39 correct answers. All arrivals overlapped the active stream through their first visible token. The cold primes scored 39/39 and 37/39 respectively; the isolated reruns both scored 37/39 with no cached tokens. At eight arrivals, the isolated median was 8.95 s on stock and 8.08 s on the patch.
+
+The [read scheduling backport](patches/hyperflare-restore.patch) did not clearly outperform existing restoration. Native p99 pools the decoder's committing-step histogram across repetitions, not emitted tokens. Client gaps include network and buffering effects, and a maximum is not a percentile. In particular, the worst gap grew at eight lookups despite slightly faster p95 arrival times. Retaining eligible prefixes mattered much more than changing the reader.
+
+### Both caches under load
+
+`tools/bench_restore_load.py --vision baseline` adds a concurrent two-image request to the preceding protocol. `--vision cached` uses a private visual scope, primes both images outside timing **after** each restart and asks about them in reverse order during the burst. The image rows are **not persisted**. Text lookups use separate salts; only their prefixes come from the disk tier.
+
+| Eight 8K lookups + one image pair + active decoder | Median text first visible | Median image first token | Median time to final first token | Worst decoder SSE gap |
+|---|---:|---:|---:|---:|
+| Default 0.7.5, no caches | 9,951 ms | 1,826 ms | 12,480 ms | 1,261 ms |
+| Agent 0.7.7, no caches | 8,267 ms | 3,735 ms | 11,123 ms | 1,364 ms |
+| Paired vision cache only | 6,828 ms | 3,801 ms | 10,631 ms | 1,210 ms |
+| Stock 0.7.7 disk restore | 244 ms | 810 ms | 810 ms | 247 ms |
+| Updated disk restore only | 250 ms | 629 ms | 710 ms | 218 ms |
+| Updated restore + paired vision cache | 282 ms | 748 ms | 751 ms | 190 ms |
+
+Medians cover three bursts; the final-first-token column includes the image. Across all nine combined restoration bursts we confirmed 39 host hits, all 319,488 text tokens restored, 18 visual hits, 39/39 exact text answers and 9/9 exact image answers. Independent namespaces had zero reused text tokens and zero visual hits. One single-lookup cold prime and one isolated repeat did not overlap both arrivals through first token; all nine measured restores did. With the patched reader the decoder-only native p99 bucket at eight lookups was ≤200 ms without vision caching versus ≤100 ms with it. These few bursts show a tradeoff rather than evidence that caching both always wins: the longest observed gap fell, but the image and text requests both waited longer than with the updated disk reader alone.
+
+### Temporal frame pairs versus labelled stills
+
+Using the same signed core, we compared the everyday video client with the optional [native temporal runtime and client](README.md#experimental-native-builds). The benchmark matched every clip hash, seed, duration and all eight sampled frame timestamps. It includes local decoding and preparation. Each video panel has three seeds for five checks: motion, a brief event, a held scene, a return to a previous scene and transition time.
+
+| Video path | Exact / 15 | Median visual / prompt tokens | Median first token | Median elapsed | Slowest first token |
+|---|---:|---:|---:|---:|---:|
+| 0.7.5 labelled stills, default | 15 | 960 / 1,177 | 528 ms | 595 ms | 556 ms |
+| 0.7.7 labelled stills | 15 | 960 / 1,177 | 528 ms | 601 ms | 563 ms |
+| 0.7.7 native frame pairs | 15 | 480 / 586 | 344 ms | 416 ms | 369 ms |
+
+All 15 video requests reached their first token sooner with pairs. All three arms also passed 12/12 ordinary images and 3/3 text controls. Native pairs changed the visual representation, timestamps and wire format. This checks short synthetic clips, not accuracy on arbitrary videos, GPU video decoding, or cross-request reuse of temporal features. The ordinary client still works with unmodified servers. See [how to run both panels](README.md#experimental-native-builds).
+
+### Real draft activations and verification cost
+
+The [Dari pilot](#can-we-adapt-dari-to-unbound) produced 56 synthetic post-normalization rows before training, using the MXFP8 teacher. We measured captured CUDA operations with fixed inputs. These are **microseconds per component**, medians of five blocks of 20 iterations. They are not time per output token. The selector and verifier each use the ordinary rounded head, so the interventions are independent.
+
+| Lanes | Rounded / MSE projection | Usual / ID-sorted selector | Stock sparse verification | Expanded → compact direct verification |
+|---:|---:|---:|---:|---:|
+| 1 | 1,175 / 1,145 | 20.9 / 27.0 | 50 | 888 → 616 |
+| 4 | 1,314 / 1,343 | 21.7 / 26.8 | 94 | 3,110 → 2,016 |
+| 8 | 1,441 / 1,473 | 21.5 / 26.7 | 110 | 6,204 → 2,946 |
+
+- Choosing NVFP4 scales by reconstruction error at export improved top-1 agreement with the BF16 projection from **52/56 to 56/56**, logit RMSE from 0.260 to 0.226 and mean KL from 0.0202 to 0.0137 nats. Packing took 3.55 s rather than 0.20 s. The one-lane KL went the other way (0.0182 → 0.0237 on just seven rows). The improvement was in projection fidelity, not a faster projection.
+- Sorting the 16 candidate IDs before scoring preserved the fused walk's output, including support probabilities, but added work.
+- Direct chain verification matched the expanded FlashInfer reference on emitted tokens, counts and RNG advancement, without mutating probabilities. It does not use the same draw sequence as the deployed sparse verifier. With 36 active rows of 64 the compact target probability array occupied 35,758,080 bytes instead of 63,569,920. The default sparse array used only **8,192 bytes**. Beating the expanded reference is not enough to replace sparse verification.
+
+### Draft kernels on signed servers
+
+We also measured the full server. Besides the existing default, we built its original packed recipe again, then built the expanded checkpoint-support recipe (`NEXT`) **without** experimental kernels. The three kernel variants below each use that latter recipe with just one change. Every core reported the same flags, 106 graphs and 26,981,957,632 device bytes. These are reported core allocations, not peak system memory. The new stock export and NEXT both recorded 37,052 programmatic dependencies versus 37,983 in the older core. Equal preparation flags do not guarantee identical binaries.
+
+| One cold run | 90 requests | Output tok/s | P95 first delta | Grade / 60 | Required / 32 | Edits / 32 | Xhigh solved / 24 · s per solve | Time/token vs NEXT, paired 95% interval |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Existing default | 76.63 s | 216.26 | 1.60 s | 48 | 32 | 9 | 24 · 3.47 | +4.40% [+0.31, +8.80] |
+| Fresh default recipe | 76.56 s | 219.18 | 1.48 s | 48 | 32 | 6 | 24 · 3.68 | +3.01% [−1.41, +9.04] |
+| NEXT, no changes | 73.40 s | 225.77 | 1.58 s | 50 | 31 | 12 | 23 · 3.43 | — |
+| MSE draft head | 74.04 s | 224.52 | 1.88 s | 48 | 32 | 11 | 24 · 3.64 | +0.56% [−3.59, +4.54] |
+| Compact verification | 75.33 s | 219.91 | 1.58 s | 47 | 32 | 11 | 24 · 3.96 | +2.67% [−1.05, +6.29] |
+| ID-sorted scoring | 73.48 s | 226.10 | 1.58 s | 47 | 32 | 8 | 24 · 3.67 | −0.14% [−3.03, +2.71] |
+
+Re-exporting the original recipe alone changed time/token by −1.33% [−6.58, +4.78] against the existing default. That does not establish a reproducible gain from rebuilding. The MSE, compact and sorted runs all scored 80/80 on the separate media screen, but **none** showed a clear speedup over its own recipe. Improved projection fidelity did not reduce total work on the repair loop.
+
+The compact build initially failed because the compiled graph for eight lanes, width eight and 48 packed rows waited for grammar masks before publishing proposals. We ordered the wait after publication and recaptured all shapes with the normal validation checks enabled. The signed model contained 32 direct prefix and 64 residual kernel entries, and the independent automatic tool run also scored 32/32. The sorted core had five distinct compiled selectors, not the original selector binaries.
+
+### Grouped QSA scoring and parallel selection
+
+We compared the pinned B12X compressed-index kernels with [request-aligned scoring and parallel radix selection](patches/flashinfer-grouped-qsa.patch). The scorer reads a tile of compressed BF16 keys for multiple rows of the **same** request. The selector parallelizes the histogram and scatter, preserving lower-ID ties and the canonical output order. It does not change downstream FP8 attention. The first 65,536 groups are eligible in a large plan, with later chunks using B12X's normal top-k carry.
+
+All **108 CUDA comparisons** matched exactly: 1/4/8 lanes × 4/8 verification rows × four context sizes × ordinary, tied, short and ragged/padded inputs, plus 3/5/7 rows at one lane and 1M. We checked causal counts, merge lengths, scores, IDs and values, including four consecutive chunks at 1M. The table shows one full index pass for eight verification rows per lane, in microseconds (median of five blocks, alternating order).
+
+| Context **per lane** | 1 lane, stock → both | 4 lanes, stock → both | 8 lanes, stock → both |
+|---:|---:|---:|---:|
+| 32,768 | 32.8 → 28.7 | 39.0 → 43.1 | 63.4 → 73.9 |
+| 131,072 | 94.2 → 51.2 | 196.4 → 171.4 | 426.4 → 401.0 |
+| 262,144 | 167.9 → 79.9 | 469.3 → 407.7 | 966.2 → 921.2 |
+| 1,048,576 | 870.6 → 830.5 | 1,944.8 → 1,889.1 | 3,653.7 → 3,611.9 |
+
+The improvement came mainly from selection. For example, at one lane and 262,144 tokens the scorer ratio was 1.00× and selection was 2.79×. At four lanes and 32,768 tokens both were slower (0.81× and 0.99×). These tests allocate only the index. Eight independent 256K contexts **do not** fit the default 256K aggregate KV pool, and a short live prompt inside a 1M-capable graph need not cost the same as a graph planned for a short context.
+
+Separate GPU allocations hid an alignment problem in the first build. At 35 packed rows with 129 blocks per row, two arrays of counts leave the result addresses eight bytes off a 16-byte boundary. The compiler had assumed 16-byte alignment. The new kernels avoid that assumption for packed views. These measurements use the native scratch offsets. A [prepared-kernel regression](tools/test_bench_qsa_grouped.py) also replays the compile-only program on those live views, checking exact IDs and scores for empty, short and long rows together.
+
+### Does the faster index reduce application wait?
+
+We signed separate cores for grouped scoring, parallel selection and both. Reading the actual graph nodes confirmed **all 69 speculative graphs** used the requested kernel(s), and neither control did. The grouped build added 2 MiB to the reported core allocation. The parallel and combined builds each added 14 MiB. The remaining 37 graphs did not run the new kernels. The index changes do not accelerate bulk prompt ingestion.
+
+`tools/bench_locality.py --reps 2 --seed 19649` used `--extra-notes` of 24,576, 122,880 and 245,760. Each length puts the same two definitions far from the question and then nearby, reversing order for the second seed. No prefix hits. Each arm answered **12/12** precisely, generating 1,146 tokens per length. Columns 2–4 are total seconds for four edits, including reading the prompt. The last two columns isolate median server decode at the longest length.
+
+| Signed server | ~33K | ~132K | ~255K | Longest median first text | Distant tok/s | Nearby tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Existing default | 27.72 | 89.43 | 176.48 | 42.18 s | 120.0 | 189.1 |
+| NEXT, stock index | 28.72 | 93.51 | 183.26 | 43.89 s | 127.3 | 183.3 |
+| Grouped scores | 28.34 | 91.71 | 182.78 | 43.77 s | 124.5 | 187.7 |
+| Parallel top-k | 28.07 | 90.11 | 177.95 | 42.62 s | 131.8 | 186.6 |
+| Both | 27.65 | 89.38 | 177.64 | 42.52 s | 126.2 | 195.0 |
+
+The combination took 294.67 seconds across all 12 edits, versus 305.48 for NEXT and 293.63 for the deployed core. At 254K the different source positions affected decode more than any kernel choice. The faster isolated selector did **not** make the cold edits faster overall than the default.
+
+| Same server order | Cold mix, s | Cold grade / 60 | P95 first delta | 1-client follow-up | 2-client follow-up | 8-client follow-up · cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Existing default | 73.41 | 48 | 1.40 s | 1.69 s | 2.07 s | 20.74 s · 106,680 |
+| NEXT, stock index | 74.15 | 49 | 1.44 s | 1.66 s | 2.22 s | 13.35 s · 160,038 |
+| Grouped scores | 78.06 | 48 | 1.92 s | 1.78 s | 2.40 s | 21.48 s · 106,680 |
+| Parallel top-k | 73.59 | 48 | 1.57 s | 1.61 s | 2.11 s | 21.17 s · 133,350 |
+| Both | 74.99 | 49 | 1.81 s | 1.66 s | 2.04 s | 21.70 s · 133,362 |
+
+We also primed independent salted histories with about 213K total tokens per burst, then issued simultaneous Python dictionary rewrites at 1/2/4/8 clients. Setup is excluded. All arms matched the same **15/15** outputs (857,935 input and 3,853 generated tokens), plus 80/80 on the media screen. At one and two clients, nearly all history was reused. Four-client time ranged from 11.54 to 20.79 seconds with two or three histories retained. At eight clients, there were **zero eight-lane speculative launches** in every run: some histories needed new prefill. Those times measure user wait, not eight-way kernel efficiency. Do not credit differences in cache survival to selection speed.
+
+### Programmatic dependent launch
+
+`QWEN4_EXPERIMENT=pdl` needs a newly compiled core, the [static launcher backport](patches/hyperflare-pdl.patch) and `--preset agent`. The [recipe](patches/hyperflare-qwen4-pdl.patch) sets `triton.enable_pdl` only on the experimental build. Reading the signed execution graphs found 43,464 programmatic edges versus 37,052 on the otherwise unmodified NEXT build. There were **6,412 additional edges** across all 91 computation graphs, 5,103 of them in speculative graphs. No extra core allocation was reported. These counts confirm activation, not actual hardware overlap.
+
+We ran the following four arms top to bottom and then bottom to top, each on a fresh server. These are separate runs from the scale sweep. Totals cover 180 cold requests and 48 xhigh repair attempts per arm; first delta is the 95th percentile for the cold mix.
+
+| Configuration | Cold wall | Output tok/s | First delta | Exact / 120 | Tools / 64 | Replay edits / 64 | Xhigh / 48 · s per solve |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Existing default, 0.7.5 | 150.10 s | 220.94 | 1.56 s | 99 | 64 | 20 | 47 · 3.39 |
+| Same core, 0.7.7 | 157.90 s | 210.17 | 2.10 s | 99 | 63 | 21 | 47 · 4.00 |
+| NEXT, 0.7.7 | 146.28 s | 226.61 | 1.56 s | 99 | 64 | 15 | 45 · 3.84 |
+| NEXT + PDL, 0.7.7 | 143.02 s | 232.06 | 1.54 s | 95 | 64 | 20 | 48 · 3.50 |
+
+PDL reduced time per token by 4.79% [2.10%, 7.53%] against the deployed configuration and **2.35% [0.15%, 4.69%] against NEXT on the same runtime**. The latter comparison was 4.46% faster on the way in and only 0.18% faster on the way back. Throughput at eight clients increased in both runs (325 → 343 and 335 → 341 tok/s); at one client it fell (98 → 93 and 97 → 93). Each arm scored 160/160 on the mixed screens. The cold grade losses were all replayed edits. Although the PDL arm completed all repairs, the default used fewer seconds per solve.
+
+The original core on 0.7.7 took 85.55 and 72.35 seconds for the same cold panel. We kept both results. As with the scale sweep, paired workload intervals cannot account for all process variation.
+
+### Retrieving distant pages for Dari
+
+The [HiDraft experiment](tools/bench_hidraft.py) keeps the full target context intact and replaces part of the drafter's 2,048-token ring. It keeps 512 recent tokens plus 24 selected 64-token pages, in chronological order with the original rotary positions. We compared dense attention mass at target layer 19 (zero-based) with votes from that layer's actual QSA selections. Both need an extra FP8 archive: 10.16 MiB per request at 4K, 40.16 MiB at 16K with the 64-step output budget.
+
+| Workload | Native ring | Dense retrieval | Reused QSA selections |
+|---|---:|---:|---:|
+| 4,096-token edit | 5.05 | 2.63 | 2.91 |
+| 16,384-token edit | 5.49 | 3.84 | 3.84 |
+| 4,096-token copy | 1.85 | 1.52 | 1.57 |
+| 16,384-token copy | 1.83 | 1.55 | 1.52 |
+
+Values are **verified output tokens per proposal round**, pooled across three matched seeds, including replacements and bonuses but not the initial target token. All 36 output prefixes matched their references and were identical across methods. These are prefixes, not full-file solves. The QSA variant found 95% of the source region on the 16K edit, with about 7.7 KiB of selector input per round instead of 8.0 MiB and 0.46 ms median selection/staging time instead of 0.79 ms. Yet both needed 50 proposal rounds versus 35 without retrieval. Useful source coverage alone did not improve Dari.
+
+Increasing the recent region to 1,536 tokens (`--recent 1536`) left eight pages for retrieval. On the identical 16K edits it reduced dense and QSA rounds to 39 and 38, respectively, still above 35. Both copy variants needed 121 rounds versus 105 for local. All 18 additional greedy prefixes matched the original runs.
+
+This is a **single-request eager verifier**, not the signed serving path. It consumes target tokens serially, commits no rejected proposals and checks every generated token. We used deterministic dynamic MoE reductions and rotated arm order. A lower proposal count here is desirable; serial wall time is not a projection of packed server throughput.
+
+### Checkpoints and coding adapters under matched workloads
+
+All seven [targets](README.md#alternative-checkpoints-and-prefill) used the 0.7.5 runtime, Dari, eight lanes, FP8 tables and the sampling settings above. `qwen`, `unbound-bf16` and the three adapters all start from BF16 checkpoints but use W4A16 routed experts at inference. Pi, Kaio and the merged r32 SuperAdapter use **official Qwen** as their base. No adapter is applied to Unbound. Kaio was trained on a GGUF base, so this tests transferring its update, not the original stack.
+
+For the adapter conversions we independently checked the first four rows of each changed projection against `BF16(base + scale × B × A)` computed in FP64. All 2,211,840 sampled values matched (40 Pi, 130 Kaio and 40 SuperAdapter matrices) and the 128 embedding planes in each matched the base. We checked all four pinned NVIDIA shards and used that checkpoint's own NVFP4 experts and FP8 table.
+
+| Target | 90 requests, s | Graded / 60 | Required tools / 32 | Exact replay edits / 32 | Media screen / 80 |
+|---|---:|---:|---:|---:|---:|
+| Default Unbound NVFP4 | 76.63 | 48 | 32 | 9 | 80 |
+| Official Qwen | 80.96* | 45 | 29 | 7 | 79 |
+| Unbound from BF16 | 71.95 | 48 | 32 | 5 | 80 |
+| Qwen + Pi | 78.54 | 46 | 30 | 3 | 80 |
+| Qwen + Kaio | 69.55 | 49 | 32 | 8 | 80 |
+| Qwen + SuperAdapter | 74.20 | 47 | 30 | 5 | 80 |
+| NVIDIA NVFP4 | 76.88 | 45 | 30 | 5 | 80 |
+
+\* Official Qwen had one incomplete mandatory tool call in the mix. The time includes the attempt, the grade counts it as a miss, and we report **no aggregate throughput** for that run. In the separate two-seed required-tool runs, the server also rejected incomplete required calls once for Qwen and Pi, twice for SuperAdapter and NVIDIA, and never for the other three targets. There were no retries. Each model got 32/32 on the independent `--auto-tools` run without mandatory selection or a strict grammar. The fixture is too easy to rank them in that mode. Replay edits grade a specified expression and outputs after fixed tool results, not live task success.
+
+**Multi-turn repair cost.** Each cell gives solves and total model seconds per solve, charging unsuccessful attempts too. There are 12 cases per tier and a second seed at xhigh (24 attempts). The last column counts all generated tokens, not just visible answers.
+
+| Target | Off / 12 | Low / 12 | High / 12 | Xhigh / 24 | Xhigh output |
+|---|---:|---:|---:|---:|---:|
+| Default Unbound NVFP4 | 8 · 1.09 s | 10 · 1.82 s | 10 · 2.55 s | 24 · 3.47 s | 7,094 |
+| Official Qwen | 9 · 1.54 s | 11 · 2.36 s | 11 · 3.32 s | 24 · 8.22 s | 18,547 |
+| Unbound from BF16 | 8 · 1.20 s | 11 · 1.38 s | 12 · 2.60 s | 24 · 3.12 s | 6,527 |
+| Qwen + Pi | 9 · 1.18 s | 11 · 2.05 s | 12 · 2.71 s | 24 · 7.00 s | 15,636 |
+| Qwen + Kaio | 7 · 1.27 s | 10 · 1.36 s | 12 · 1.82 s | 21 · 4.54 s | 10,299 |
+| Qwen + SuperAdapter | 10 · 2.08 s | 10 · 1.88 s | 11 · 3.05 s | 23 · 7.84 s | 16,727 |
+| NVIDIA NVFP4 | 8 · 3.46 s | 10 · 2.54 s | 11 · 3.20 s | 24 · 9.09 s | 20,927 |
+
+Pi saved 18.5%, 19.2% and 15.7% of output tokens versus **its own base** on their 10 low, 11 high and 24 xhigh common solves. At xhigh it still cost twice as much per solve as the default. Kaio did well at high, but missed three xhigh repairs and solved just 6/12 separate one-shot repairs with thinking off (default 10/12). SuperAdapter solved more off-mode loops, but took longer per solve. The converted Unbound target was promising on this small repair panel, not a general quality upgrade.
+
+**Independent public questions.** We matched the same 36 verified cases at each effort: eight GSM8K, eight integer MATH-500 cases and 20 single-instruction IFEval cases. The 1,536-token cap includes up to 1,024 thinking tokens at high. Each score below includes its truncations as misses. The number after the separator is total time across all 36 attempts.
+
+| Target | Off / 36 · seconds | High / 36 · seconds | Truncated off / high |
+|---|---:|---:|---:|
+| Default Unbound NVFP4 | 34 · 220.1 | 27 · 344.5 | 1 / 7 |
+| Official Qwen | 30 · 245.5 | 27 · 379.5 | 3 / 7 |
+| Unbound from BF16 | 32 · 204.6 | 28 · 338.8 | 0 / 6 |
+| Qwen + Pi | 30 · 224.4 | 26 · 375.2 | 2 / 7 |
+| Qwen + Kaio | 31 · 119.2 | 31 · 253.0 | 1 / 2 |
+| Qwen + SuperAdapter | 29 · 229.2 | 28 · 359.5 | 2 / 6 |
+| NVIDIA NVFP4 | 32 · 231.3 | 26 · 354.5 | 1 / 7 |
+
+Every target scored 8/8 and 7/8 on the two math subsets at both efforts. The variation was in instruction following under the response cap. These results are neither official benchmark scores nor evidence that more reasoning generally hurts. No model won on all of latency, function calls, edit accuracy and independent answers.
+
+### Does Dari lose acceptance specifically on Unbound?
+
+We prepared [official Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) and [Unbound v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound/tree/51d1db697eb4613ba5aa478d485f0df0feb06190) **from BF16**, then applied the same FP8 table conversion, W4A16 expert conversion, online MXFP8 policy, seven Dari proposals and NVFP4 draft head. These are not BF16 inference runs. The existing `unbound` default starts from a different, already-quantized ModelOpt checkpoint, so it cannot by itself isolate a target mismatch.
+
+Of 1,466 source tensors, 331 differed by content, including the vocabulary head. The normalized configuration, tokenizer and tensor header layouts matched. The two signed controls had matching export arguments apart from model identity, device bytes and graph geometry. We used 0.7.5 on both.
+
+| Work shared by both models | Qwen accepted / offered | Unbound accepted / offered |
+|---|---:|---:|
+| 30 Python and config rewrites with identical output fingerprints | 6,001 / 6,246 (96.08%) | 5,987 / 6,210 (96.41%) |
+| 29 exact required-tool selections | 1,995 / 2,473 (80.67%) | 1,882 / 2,084 (90.31%) |
+| 32 exact automatic-tool selections | 2,379 / 3,174 (74.95%) | 2,067 / 2,230 (92.69%) |
+
+The rewrites covered **all eight** corresponding bursts and 7,094 output tokens in each arm. We compared whole bursts, not a subset of lanes that shared the same counters. Completion lengths, answer and reasoning hashes, and truncation status matched. For tool rows, "exact" means the same names and typed arguments passed the grader; formatting, token sequences and reasoning can differ. The automatic cases used 4.69 versus 5.69 accepted proposals per speculative round. On free generation the difference was small and changed direction: code 42.85% versus 42.06%, prose 22.22% versus 23.35%. These are on-policy comparisons, not teacher forcing.
+
+**No consistent Unbound-specific deficit emerged.** The source changes also change the hidden states, head and trajectories. In particular, the higher tool-call percentages do not prove that changing the target alone improves a fixed draft distribution. We would not commission a full drafter training run on this evidence.
+
+### Can we adapt Dari to Unbound?
+
+We ran an in-memory [distillation pilot](tools/bench_draft_training.py) using the frozen Unbound teacher. It captures mixed inputs from layers 19/23/27/31/35 and seven greedy next-token distributions per synthetic anchor. We updated 49,305,856 of 395,158,784 parameters (last Dari decoder layer and final norm), not the selector or shared BF16 vocabulary head. Three different examples supplied one AdamW step each at `1e-5`. Five other examples were held out. No trained weights were saved or served.
+
+| Teacher projections | Training KL, nats | Held-out KL, nats | Held-out accepted prefix tokens / 35 |
+|---|---:|---:|---:|
+| Online MXFP8 as in the default | 2.4861 → 2.4637 | 2.2841 → 2.2847 | 20 → 20 |
+| No online MXFP8 | 1.9729 → 1.9665 | 1.5472 → 1.5416 | 22 → 22 |
+
+The two teachers can generate different continuations, so compare before/after **within** each row. The MXFP8 teacher took 35.9 s to prepare and 6.8 s to capture eight blocks. Peak PyTorch allocation was 22.97 GiB for the teacher and 3.54 GiB for the subsequent training phase. The steps took 108, 37 and 35 ms. These are not total system RAM readings. Storing a million positions of BF16 taps plus dense BF16 targets would take about **481 GiB**; taps and top-32 labels (int32 IDs, BF16 values) would take about **19 GiB**, but the latter cannot reproduce the dense loss exactly. The small update fits. We have no evidence that a full training run would improve deployment speed or quality.
+
+### Reproducing the component tests
+
+Stop the server first. Set `view` to the verified flattened Unbound checkpoint directory, `dari` to the pinned Dari Agent snapshot and `QWEN4_TOOLS` to the managed tool root. Use new output paths. These commands use local weights; the setup commands install the separate pinned preparation environments.
+
+```bash
+python3 -EBs tools/qwen4_setup.py exporter-next-layer-pacing
+python3 -EBs tools/qwen4_setup.py exporter-next-hidraft
+python3 -EBs tools/qwen4_setup.py exporter-next
+export CUDA_VISIBLE_DEVICES=0
+"$QWEN4_TOOLS/exporter-next-layer-pacing/venv/bin/python" -B tools/bench_draft_training.py \
+  --snapshot "$view" --draft "$dari" --steps 3 --receipt work/pilot.json --probe-output work/probes.safetensors
+"$QWEN4_TOOLS/exporter-next/venv/bin/python" -B tools/bench_draft_kernels.py \
+  --model "$view" --draft "$dari" --hidden work/probes.safetensors --batch 8 --iters 20 --repeats 5
+"$QWEN4_TOOLS/exporter-next-hidraft/venv/bin/python" -B tools/bench_hidraft.py \
+  --snapshot "$view" --draft "$dari" --task edit --tokens 16384 --steps 64 --repeats 3 --vary-seed \
+  --output work/edit-16k.json
+"$QWEN4_TOOLS/exporter-next/venv/bin/python" -B tools/bench_qsa_grouped.py \
+  --contexts 32768 131072 262144 1048576 --verify 4 8 --iterations 30 --repeats 5
+```
+
+For the second teacher omit `--probe-output` and add `--no-target-mxfp8`. For the retrieval matrix repeat with `--tokens 4096` and/or `--task copy`. The 1M selector check used 15 iterations per block. No external method's reported throughput is used as the denominator.
+
 ## New experiments on the eight-lane control
 
 All comparisons here use one DGX Spark (GB10), verified signed cores, 4,096-row prefill, two image slots, eight lanes and a 262,144-token FP8 KV pool unless stated otherwise. Unbound + Dari, `dflash2-mxfp8` and packed prefill remain the baseline. We disabled saved scheduler timings. **Server startup is separate from request latency.** Fresh-process comparisons are not cold-machine benchmarks.
@@ -156,6 +605,20 @@ CUDA_VISIBLE_DEVICES=0 "$QWEN4_TOOLS/exporter-next-layer-pacing/venv/bin/python"
   tools/bench_layers.py --snapshot "$view" --layers-per-slice 4 --prefill-tokens 4096 \
   --decode-streams 3 --decode-steps 48 --rounds 3
 ```
+
+### Event-driven prefill with a second arrival
+
+We added a short, 128-token request **320 ms after** the 4,096-token arrival. The three background decoders stayed live for 48 greedy steps. On the same eager MXFP8 target, we rotated three schedules over three rounds. All nine trials matched the unsliced token sequences for both arrivals and every background decoder. Timings include synchronization. The event variant checks for the short request at each layer boundary and estimates when one more layer plus pending work and a decode round would exceed 250 ms.
+
+| Median across three runs, except miss counts | Whole prefill | Every four layers | Event-driven |
+|---|---:|---:|---:|
+| Worst overlapping decode gap | 1,049 ms | 273 ms | 255 ms |
+| Gaps over 250 ms / total | 3/3 | 3/30 | 2/21 |
+| Long arrival first token | 974 ms | 1,751 ms | 1,486 ms |
+| Short arrival first token from release | 838 ms | 182 ms | 190 ms |
+| Aggregate background tok/s | 32.12 | 31.98 | 32.35 |
+
+The short request waited 648 ms less than under whole prefill, but the long request waited 512 ms more. Pacing reduced the longest stall; it did **not** guarantee the deadline. This is a latency tradeoff, not a production throughput result. To reproduce, add `--event-gap-ms 250 --request-at-ms 320` to the preceding `bench_layers.py` command. The short request uses its own live state even though it has the same one-row tuning layout as the long request.
 
 ### Recurrent state: isolated GPU comparison
 

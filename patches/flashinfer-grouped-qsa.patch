@@ -19,7 +19,7 @@
 +    # replay must request the same retained programs for every batch size.
 +    decode = (
 +        work_rows == max_q_rows <= 64
-+        and num_score_chunks == 1 and caps.dcp_size == 1
++        and rows == work_rows and caps.dcp_size == 1
 +        and index_heads == 4 and index_head_dim == 128
 +        and compress_ratio == 4 and group_budget == 512
 +    )
@@ -30,10 +30,10 @@
                      reuse_eligible=bool(group_offset),
                      skip_empty_merge=bool(group_offset),
                      sm_count=sm_count,
-+                    query_start_loc=query_start_loc if decode and GROUPED_QSA else None,
++                    query_start_loc=query_start_loc if decode and not group_offset and GROUPED_QSA else None,
                      _prepared=None if programs is None else programs.support,
                  )
-+                if decode and PARALLEL_TOPK and group_count >= 8192:
++                if decode and not group_offset and PARALLEL_TOPK and group_count >= 8192:
 +                    launch_parallel_topk(
 +                        chunk_scores, chunk_merge_lengths,
 +                        hist_a=chunk_topk_ids_b, prefix=chunk_thresholds,
@@ -113,8 +113,8 @@
      resolved_sm_count = (
 --- /dev/null
 +++ b/b12x/attention/qsa/_grouped.py
-@@ -0,0 +1,171 @@
-+"""Opt-in single-chunk Qwen4 decode. All workspaces belong to the QSA plan."""
+@@ -0,0 +1,177 @@
++"""Opt-in first-chunk Qwen4 scoring. Later chunks merge through the native carry path."""
 +import math
 +import os
 +
@@ -142,9 +142,9 @@
 +            tl.store(counts + pad, 0, mask=inactive)
 +            tl.store(merge + pad, 0, mask=inactive)
 +        return
-+    end = tl.load(starts + request + 1)
++    end = tl.minimum(tl.load(starts + request + 1), rows)
 +    seq = tl.load(lengths + request)
-+    if begin >= end or (block > 0 and block * 64 >= seq // 4):
++    if begin < 0 or begin >= end or (block > 0 and block * 64 >= seq // 4):
 +        return
 +    groups = block * 64 + tl.arange(0, 64)
 +    dims = tl.arange(0, 128)
@@ -158,9 +158,12 @@
 +    for base in range(begin, end, 8):
 +        r = base + tl.arange(0, 8)
 +        position = tl.load(positions + r, mask=r < end, other=-1)
-+        n = tl.minimum((position + 1) // 4, limit)
++        # 1M-token graphs have several chunks even with a 256K live KV pool.
++        # Retain the entire causal extent for subsequent stock carry merges.
++        eligible = tl.minimum((position + 1) // 4, seq // 4)
++        n = tl.minimum(eligible, GROUPS)
 +        if block == 0:
-+            tl.store(counts + r, n, mask=r < end)
++            tl.store(counts + r, eligible, mask=r < end)
 +            tl.store(merge + r, n, mask=r < end)
 +        heads = base * 4 + tl.arange(0, 32)
 +        q = tl.load(query + heads[None, :] * 128 + dims[:, None],
@@ -181,7 +184,10 @@
 +           query.shape[0], GROUPS=groups, PAGE=page, num_warps=4)
 +
 +
-+@triton.jit
++# Compile-only preparation loses the packed scratch offsets. At odd row
++# capacities with a carry column the two count arrays can leave the stable
++# values and IDs 8-byte aligned, not 16-byte aligned as mock pointers imply.
++@triton.jit(do_not_specialize_on_alignment=['prefix', 'hist_b'])
 +def _histogram(scores, lengths, prefix, hist_a, hist_b, stride, SHIFT: tl.constexpr):
 +    row = tl.program_id(0)
 +    part = tl.program_id(1)
@@ -209,7 +215,7 @@
 +        tl.store(hist_b + dst, hist)
 +
 +
-+@triton.jit
++@triton.jit(do_not_specialize_on_alignment=['prefix', 'rank', 'hist_b'])
 +def _refine(lengths, prefix, rank, hist_a, hist_b, SHIFT: tl.constexpr):
 +    row = tl.program_id(0)
 +    if tl.load(lengths + row) <= 512:
@@ -230,7 +236,7 @@
 +    tl.store(rank + row, k - tl.sum(tl.where(b > digit, hist, 0), axis=0))
 +
 +
-+@triton.jit
++@triton.jit(do_not_specialize_on_alignment=['prefix', 'rank', 'greater', 'values', 'ids'])
 +def _compact(scores, lengths, prefix, rank, greater, ties, values, ids, stride,
 +             BLOCKS: tl.constexpr, SCATTER: tl.constexpr):
 +    row = tl.program_id(0)

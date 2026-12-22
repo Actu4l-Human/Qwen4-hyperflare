@@ -29,7 +29,8 @@ if a[0] == 'inspect':
     if os.getenv('REVIEW'):
         core['publisher'] = {'fingerprint': 'a' * 64, 'namespace': 'fixture'}
     model = {'max_active': int(os.getenv('CAPACITY', '1')), 'model_id': os.getenv('CORE_ID', 'fixture')}
-    print(json.dumps({'model': model, 'engram_tables': 1, 'core': core}))
+    print(json.dumps({'model': model, 'engram_tables': 1, 'core': core,
+                      'preparation': {'reproduction_args': json.loads(os.getenv('PREP_FLAGS', 'null'))}}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert 'HF_TOKEN' not in os.environ
 version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
@@ -55,7 +56,9 @@ if a[-1] == '--help':
             print('      --prefix-cache-' + suffix + ' <VALUE>')
     if os.getenv('SHARED_CUTS'):
         print('      --shared-prefix-checkpoints')
-    if os.getenv('VISION_ROWS'):
+    if os.getenv('VISION_ROWS') == 'multi':
+        print('      --vision-attachment-cache-entries <N>')
+    elif os.getenv('VISION_ROWS'):
         print('      --vision-embedding-cache-entries <N>')
     if os.getenv('COALESCE_SUPPORT'):
         print('      --scheduler-prefix-coalesce-max-wait-ms <MS>')
@@ -392,6 +395,59 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 self.assertEqual(self.record.read_bytes(), original)
         self.invoke('restart', **options, CORE_ID=expected)
         self.assertNotEqual(self.record.read_bytes(), original)
+
+    def test_explicit_core_must_match_adapter_revision_and_scale_before_restart(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', SERVED_NAME='local')
+        base = 'Qwen-Qwen4-35B-A3B-c93e56b88723044caa5fb44d752795e41f7a0cc8'
+        for target in ('pi', 'super', 'kaio'):
+            self.invoke('restart', **options, QWEN4_TARGET=target, CORE_ID=base + '-ple-bf16',
+                        ok=False, errors=('QWEN4_TARGET',))
+        for flags in ([], ['--dflash2-draft-scale', '1.10'], ['--dflash2-draft-scale']):
+            self.invoke('restart', **options, DFLASH_DRAFT_SCALE='1.15', PREP_FLAGS=json.dumps(flags),
+                        ok=False, errors=('--dflash2-draft-scale',))
+        self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', **options, DFLASH_DRAFT_SCALE='1.15',
+                    PREP_FLAGS=json.dumps(['--dflash2-draft-scale', '1.15']))
+        self.assertNotEqual(self.record.read_bytes(), original)
+
+    def test_incompatible_vision_binary_or_core_keeps_current_service(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.7',
+                       VISION_EMBEDDING_CACHE_ENTRIES='8')
+        old, new = '--vision-embedding-cache-entries', '--vision-attachment-cache-entries'
+        for enabled, binary, core, required in (
+                ('1', 'single', new, new), ('0', 'multi', old, old),
+                ('1', 'multi', old, new), ('0', 'single', new, old)):
+            self.invoke('restart', **options, VISION_MULTI_IMAGE=enabled, VISION_ROWS=binary,
+                        PREP_FLAGS=json.dumps([core, '8']), ok=False, errors=(required,))
+            self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi',
+                    PREP_FLAGS=json.dumps([new, '8']))
+        self.assertIn(new, json.loads(self.record.read_text())['command'])
+
+    def test_patched_kernel_build_cannot_be_selected_with_a_stock_override(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        for kind in ('grouped-qsa', 'mse-head', 'compact-verify', 'sorted-head'):
+            self.invoke('restart', QWEN4_EXPERIMENT=kind, FLARE_PROFILE='dflash2-mxfp8',
+                        ok=False, errors=('FLARE_CORE',))
+        self.assertEqual(self.record.read_bytes(), original)
+
+    def test_pdl_requires_dependency_readback_before_replacing_a_server(self):
+        self.addCleanup(self.invoke, stop=True)
+        self.invoke()
+        original = self.record.read_bytes()
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='pdl')
+        self.invoke('restart', **options, PREP_FLAGS='["--qwen4-pdl"]', ok=False, errors=('0.7.7',))
+        self.invoke('restart', **options, FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.7',
+                    PREP_FLAGS='[]', ok=False, errors=('--qwen4-pdl',))
+        self.assertEqual(self.record.read_bytes(), original)
 
     def test_dflash_batch_cold_launch_checks_capacity_before_replacing_single_core(self):
         self.state.mkdir(mode=0o700)

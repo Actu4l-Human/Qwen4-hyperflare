@@ -1,10 +1,41 @@
+--- a/helios/src/cache/lifecycle_tests.rs
++++ b/helios/src/cache/lifecycle_tests.rs
+@@ -78,6 +78,8 @@
+                                 accessed: node.accessed,
+                                 role: node.role,
+                                 preserve_boundary: node.preserve_boundary,
++                                turn_fallback_until: node.turn_fallback_until,
++                                branched: node.branched,
+                                 reused: node.reused,
+                                 prefill_ns: node.prefill_ns,
+                                 snapshot_backing_pages: node.snapshot_backing_pages,
 diff -r a/helios/src/cache/tests.rs b/helios/src/cache/tests.rs
 --- a/helios/src/cache/tests.rs
 +++ b/helios/src/cache/tests.rs
-@@ -2093,6 +2093,47 @@
+@@ -2093,6 +2093,67 @@
  }
  
  #[test]
++fn stripped_turn_does_not_cross_an_evicted_fork() {
++    let mut c = cache();
++    let past = history(4, 0);
++    let mut other = history(1, 0);
++    other.append(&(800..864).collect::<Vec<_>>(), &[]).unwrap();
++    let root = created(&mut c, &past, &proposal(None, 64, &[0], 0, 0));
++    let old = created(&mut c, &other, &proposal(Some(root), 128, &[4], 4, 0));
++    let anchor = created(&mut c, &past, &proposal(Some(root), 128, &[1], 1, 0));
++    let tool = created(&mut c, &past, &proposal(Some(anchor), 192, &[2], 2, 0));
++    let reply = created(&mut c, &past, &proposal(Some(tool), 256, &[3], 3, 0));
++    for id in [root, anchor] {
++        c.preserve_boundary(id).unwrap();
++    }
++    c.retire_leaf(old);
++    assert!(c.prefer_turn_fallback(reply, &[64, 128, 192], 192, 2).unwrap());
++    assert_eq!(c.checkpoint(anchor).unwrap().turn_fallback_until, Some(18));
++    assert_eq!(c.checkpoint(root).unwrap().turn_fallback_until, None);
++}
++
++#[test]
 +fn stripped_turn_survives_pressure_only_on_a_reachable_salted_branch() {
 +    let salted = |salt: &str, tail: u32| {
 +        let mut hist = PrefixHistory::with_core_parameters_and_salt(
@@ -52,15 +83,16 @@ diff -r a/helios/src/cache/tests.rs b/helios/src/cache/tests.rs
 diff -r a/helios/src/cache.rs b/helios/src/cache.rs
 --- a/helios/src/cache.rs
 +++ b/helios/src/cache.rs
-@@ -98,6 +98,7 @@
+@@ -98,6 +98,8 @@
      accessed: u64,
      role: RetentionRole,
      preserve_boundary: bool,
 +    turn_fallback_until: Option<u64>,
++    branched: bool,
      reused: bool,
      prefill_ns: u64,
      snapshot_backing_pages: usize,
-@@ -446,11 +447,14 @@
+@@ -446,11 +448,14 @@
          if miss == 0 {
              return 0;
          }
@@ -76,7 +108,7 @@ diff -r a/helios/src/cache.rs b/helios/src/cache.rs
          let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
          let density = u128::from(miss).saturating_mul(mult) / freed;
          node.clock_base_l.saturating_add(density)
-@@ -520,6 +524,47 @@
+@@ -520,6 +525,49 @@
          Ok(())
      }
  
@@ -90,14 +122,16 @@ diff -r a/helios/src/cache.rs b/helios/src/cache.rs
 +        boundaries: &[usize],
 +        reused: u64,
 +        epoch: u64,
-+    ) -> Result<()> {
++    ) -> Result<bool> {
 +        let parent = self.checkpoint(completed)?.parent;
 +        let mut cursor = Some(completed);
-+        let mut later_boundary = false;
++        let last = boundaries.last().copied().unwrap_or(0) as u64;
 +        let mut fallback = None;
 +        while let Some(id) = cursor {
 +            let node = self.checkpoint(id)?;
-+            if node.child_count > 1 {
++            // The other branch may already have been evicted under pressure.
++            // `reused` alone is not evidence of a fork: children inherit it.
++            if node.branched {
 +                break;
 +            }
 +            let end = node.prefix.consumed_tokens;
@@ -105,10 +139,10 @@ diff -r a/helios/src/cache.rs b/helios/src/cache.rs
 +                // The completion path already refreshes the last checkpoint
 +                // and its parent. A hit ending at the boundary itself is not
 +                // evidence of continued replay through a reasoning block.
-+                if later_boundary && Some(id) != parent && end < reused {
++                // The newer tool boundary need not itself be preserved.
++                if end < last && Some(id) != parent && end < reused {
 +                    fallback = Some(id);
 +                }
-+                later_boundary = true;
 +            }
 +            cursor = node.parent;
 +        }
@@ -118,40 +152,103 @@ diff -r a/helios/src/cache.rs b/helios/src/cache.rs
 +            // a pin nor a reuse hit, and never bypasses mandatory reclamation.
 +            self.nodes.get_mut(&id).unwrap().turn_fallback_until = Some(epoch.saturating_add(16));
 +        }
-+        Ok(())
++        Ok(fallback.is_some())
 +    }
 +
      pub fn publish_with_retention(
          &mut self,
          history: &PrefixHistory,
-@@ -657,6 +702,7 @@
+@@ -657,6 +705,8 @@
              accessed: use_epoch,
              role,
              preserve_boundary: false,
 +            turn_fallback_until: None,
++            branched: false,
              reused: inherited_reuse,
              prefill_ns: cost.prefill_ns,
              snapshot_backing_pages: cost.snapshot_backing_pages,
+@@ -669,6 +719,7 @@
+         if let Some(parent) = proposal.parent {
+             let parent_node = self.nodes.get_mut(&parent).unwrap();
+             parent_node.child_count += 1;
++            parent_node.branched |= parent_node.child_count > 1;
+             parent_node.only_child = if parent_node.child_count == 1 {
+                 Some(id)
+             } else {
 diff -r a/helios/src/scheduler.rs b/helios/src/scheduler.rs
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -5217,6 +5217,19 @@
+@@ -170,6 +170,7 @@
+     pub reused_tokens: u64,
+     pub snapshot_publications: u64,
+     pub snapshot_evictions: u64,
++    pub checkpoint_turn_fallbacks: u64,
+     pub message_checkpoints: u64,
+     pub prompt_checkpoints: u64,
+     pub active_requests: usize,
+@@ -5217,6 +5218,20 @@
              if let Some(parent) = parent {
                  self.cache.touch(parent, epoch)?;
              }
 +            let completed = self.slots[handle.slot as usize].request.as_ref().unwrap();
-+            if publish && completed.preserve_message_anchor
++            if publish
 +                && !completed.defer_uneconomical_anchor
 +                && completed.admission_reused_tokens > 0
 +                && completed.message_boundaries.len() >= 2
-+            {
-+                self.cache.prefer_turn_fallback(
++                && self.cache.prefer_turn_fallback(
 +                    id,
 +                    &completed.message_boundaries,
 +                    completed.admission_reused_tokens,
 +                    epoch,
-+                )?;
++                )?
++            {
++                self.stats.checkpoint_turn_fallbacks += 1;
 +            }
              if self.track_publications {
                  if let Some(parent) = parent {
                      self.reused.push(self.cache.checkpoint(parent)?.prefix());
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -555,6 +555,7 @@
+     reused_tokens: AtomicU64,
+     snapshot_publications: AtomicU64,
+     snapshot_evictions: AtomicU64,
++    checkpoint_turn_fallbacks: AtomicU64,
+     preemptions: AtomicU64,
+     message_checkpoints: AtomicU64,
+     prompt_checkpoints: AtomicU64,
+@@ -1016,6 +1017,7 @@
+             (&self.reused_tokens, stats.reused_tokens),
+             (&self.snapshot_publications, stats.snapshot_publications),
+             (&self.snapshot_evictions, stats.snapshot_evictions),
++            (&self.checkpoint_turn_fallbacks, stats.checkpoint_turn_fallbacks),
+             (&self.preemptions, stats.preemptions),
+             (&self.message_checkpoints, stats.message_checkpoints),
+             (&self.prompt_checkpoints, stats.prompt_checkpoints),
+@@ -1735,6 +1737,11 @@
+                 &self.snapshot_publications,
+             ),
+             (
++                "checkpoint_turn_fallbacks_total",
++                "Completed continuations refreshing a retained pre-reasoning boundary.",
++                &self.checkpoint_turn_fallbacks,
++            ),
++            (
+                 "message_checkpoints_total",
+                 "Exact rendered message endpoints retained after completed snapshot copies.",
+                 &self.message_checkpoints,
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -614,6 +614,12 @@
+             message_boundaries.pop();
+         }
+         true
++    } else if !count_only && !request.tools.is_empty()
++        && normalized.last().is_some_and(|m| m.get("role").and_then(Value::as_str) == Some("user"))
++    {
++        // A prefix-invariant generation header does not mean the following
++        // assistant reasoning will survive the next user turn.
++        true
+     } else if !starts_reasoning || count_only {
+         false
+     } else {

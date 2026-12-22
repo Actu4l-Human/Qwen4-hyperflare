@@ -44,7 +44,11 @@ EXPORTERS = {
     'exporter-nvfp4-kv': ('nvfp4-kv',),
     'exporter-next': NEXT,
     **{f'exporter-next-{name}': (*NEXT, name) for name in
-       ('agent-merge', 'hybrid-experts', 'replay', 'hybrid-draft', 'vision-embeddings', 'layer-pacing')},
+       ('agent-merge', 'hybrid-experts', 'replay', 'hybrid-draft', 'vision-embeddings', 'layer-pacing',
+        'hidraft', 'mse-head', 'sorted-head', 'compact-verify', 'pdl')},
+    'exporter-next-adaptive-draft': (*NEXT, 'hybrid-draft', 'adaptive-draft'),
+    'exporter-next-multi-vision': (*NEXT, 'vision-embeddings', 'multi-vision'),
+    'exporter-next-qsa-index': NEXT,
     'exporter-next-hc': NEXT,
     'exporter-next-accurate': (*NEXT, 'accuracy'),
     'exporter-next-accurate-hc': (*NEXT, 'accuracy'),
@@ -65,6 +69,15 @@ INPUTS = {
     'patches/hyperflare-qwen4-hybrid-draft.patch': '936c7dbbea51aa51ef9a4d3c8a4b162285492b9f74a6e6f3058ccc4033571a93',
     'patches/hyperflare-qwen4-vision-embeddings.patch': '83a8a39ea6a68f2ae35ace2235dcd87680ccb9095649785e68d234e63a342403',
     'patches/hyperflare-qwen4-layer-pacing.patch': '5abba04b55af324d022c00360179df665e80a5d5e0e34e55ee142afe2c3db212',
+    'patches/hyperflare-qwen4-hidraft.patch': '18705348d9d7b592a0eef7d1716bd55ddc05a4c042963ebe10fa6541f058e72b',
+    'patches/hyperflare-qwen4-adaptive-draft.patch': '541dd1183bed3f83ba58ba864d290d1a1c46c66527e769083e92e5b54c48831e',
+    'patches/hyperflare-qwen4-multi-vision.patch': '8c781c79ff1c85d2f9a2a7f3cd10b3a80795b994535f48fc8c23d6477629cf78',
+    'patches/hyperflare-qwen4-mse-head.patch': '77cf7ba653a3e089c251670be711a2af7c9c92830b138969a1a43c4940aa24e5',
+    'patches/hyperflare-qwen4-sorted-head.patch': '453d75d985e244f0abac358c9bc6b86383ebdafa32105f6b4eaf0dd60be317a2',
+    'patches/hyperflare-qwen4-compact-verify.patch': '44b583fe6743e2b68ff0a57085e3f911caa341f361dc986b8568b85f59b4834d',
+    'patches/hyperflare-pdl.patch': '56dce5217784db66e33fb23d8e05b7d85b9cb605fd2cfaead6477df13724dc74',
+    'patches/hyperflare-qwen4-pdl.patch': '566aecd80c234fc12636da4a208f44818272776aef8643baf94b8cd3ba51962c',
+    'patches/flashinfer-grouped-qsa.patch': '5c68be91f79a60c2e478c6d76f2f12a0048df4ef701c9a3de5da8237b22f8f19',
     'patches/hyperflare-qwen4-native.patch': 'edd16443569dc9863d448a38e7feb69ba86372ca9a52299dfc304fd003d8c037',
     'patches/hyperflare-qwen4-accuracy.patch': 'da3bcd82630782ce0efa390d9422b8e8d29fdad3173acb48da07906fe32ff549',
     'patches/flashinfer-qwen4-four-warps.patch': '6acd2f387e858c260e183544739c5d27c89ae5cb84049cb9a0c087232c208e47',
@@ -146,6 +159,8 @@ def build_exporter(stage, lock_fd, component):
         run('git', '-C', directory, 'fetch', '--no-tags', '--depth=1', f'https://github.com/{repo}.git', revision)
         run('git', '-C', directory, 'checkout', '-q', '--detach', revision)
     run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-prepare-deps.patch')
+    if component == 'exporter-next-pdl':
+        run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-pdl.patch')
     run('git', '-C', 'recipes', 'apply', PROJECT / 'patches/hyperflare-qwen4-ple.patch',
         PROJECT / 'patches/hyperflare-qwen4-kv-tail.patch')
     for patch in EXPORTERS[component]:
@@ -166,6 +181,18 @@ def build_exporter(stage, lock_fd, component):
     run(uv, 'sync', '--locked', '--require-build-hashes', '--project', 'hyperflare',
         '--python', '/usr/bin/python3.12', '--no-python-downloads', '--extra', 'prepare')
     run(uv, 'pip', 'install', '--python', venv / 'bin/python', '--no-deps', '--no-build-isolation', './recipes')
+    if component == 'exporter-next-qsa-index':
+        # Patch copies, never uv's hardlinked files or another exporter.
+        relative = Path('b12x/attention/qsa')
+        installed = venv / 'lib/python3.12/site-packages/flashinfer/experimental' / relative
+        patched = stage / 'recipes' / relative
+        patched.mkdir(parents=True)
+        for name in ('_contract.py', '_kernels.py'):
+            shutil.copyfile(installed / name, patched / name)
+        run('git', '-C', 'recipes', 'apply', PROJECT / 'patches/flashinfer-grouped-qsa.patch')
+        for name in ('_contract.py', '_kernels.py', '_grouped.py'):
+            (patched / name).replace(installed / name)
+        run(venv / 'bin/python', '-I', '-c', 'import b12x.attention.qsa._grouped')
     if 'accuracy' in EXPORTERS[component]:
         # uv can hardlink files to its cache. Patch a separate copy under the
         # private source tree and atomically replace only this venv's file.

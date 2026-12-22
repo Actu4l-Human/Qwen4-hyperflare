@@ -1,0 +1,54 @@
+Compiled Qwen4 same-stream PDL, adapted from hyperflare-recipes #572 (Apache-2.0),
+with an explicit parameter and separate prepared identity for the pinned exporter.
+
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -419,6 +419,8 @@
+             **({"language_model_only": True} if config.image_concurrency == 0 else {}),
+             **({} if config.target_head_quantization is None else {
+                 "target_head_quantization": config.target_head_quantization}))
++        if getattr(config.parameters, "qwen4_pdl", False):
++            value["arithmetic"]["qwen4_pdl"] = True
+         if config.tiered_moe_offload.enabled:
+             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+ 
+@@ -765,6 +767,9 @@
+         raise ValueError("tensor parallel preparation requires an established control group")
+     device = torch.device("cuda", config.device if config.devices is None else config.devices[rank])
+     torch.cuda.set_device(device)
++    pdl = getattr(config.parameters, "qwen4_pdl", False)
++    if pdl and (torch.version.hip or torch.cuda.get_device_capability(device)[0] < 9 or not compile_decoder):
++        raise ValueError("--qwen4-pdl requires compiled forwards on CUDA compute capability >= 9.0")
+     with phase(progress, "Inspect checkpoint"):
+         manifest = inspect_qwen38_checkpoint(snapshot)
+     tether_nvfp4 = tether_nvfp4_head(config.speculative_method, config.draft_head_quantization)
+@@ -1315,6 +1320,7 @@
+             captured, compiled = capture_forwards(functions, signatures, session=session, device=device,
+                 stream=stream, pool=graph_pool, compile_decoder=compile_decoder, materialize=materialize,
+                 progress=progress, label=label, cache_root=config.kernel_cache,
++                compile_options={"triton.enable_pdl": True} if pdl else None,
+                 collective=collective, coordinator=coordinator, retain_graphs=config.retain_graphs,
+                 warmup_storage=core_storage)
+             graphs.update(captured)
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -636,6 +636,10 @@
+ class Qwen4Parameters(Qwen38Parameters):
+     """Tether reads full, unsharded target KV and recurrent state on Qwen4."""
+ 
++    qwen4_pdl: bool = param(
++        False, flag="--qwen4-pdl", group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        help="enable same-stream programmatic dependencies for compiled Qwen4 CUDA graphs (Helios 0.7.7)",
++    )
+     dflash2_drafter: str | None = param(
+         None, flag="--dflash2-drafter", choices=tuple(DRAFTERS),
+         group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+@@ -679,6 +683,8 @@
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        if self.qwen4_pdl and any(gpu.capability < (9, 0) for gpu in context.gpus):
++            raise UsageError("--qwen4-pdl requires compute capability 9.0 or newer")
+         if self.dflash2_drafter is not None and (self.speculation is None or self.speculation.method != "dflash2"):
+             raise UsageError("--dflash2-drafter requires --speculative-method dflash2")
+         if self.speculation is None or self.speculation.method != "tether":

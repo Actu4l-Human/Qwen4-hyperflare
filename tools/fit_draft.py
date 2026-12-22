@@ -2,7 +2,7 @@
 """Fit a causal Qwen4 DFlash2 verification cutoff from opt-in Helios logs."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import math
 import re
@@ -31,7 +31,10 @@ def read_trace(path):
                 row = json.loads(fields)
             except ValueError as exc:
                 raise ValueError(f"line {number}: malformed draft trace JSON") from exc
-            if not isinstance(row, dict) or row.keys() != (_FIELDS_V2 if v2 else _FIELDS) or not all(
+            fields = _FIELDS_V2 if v2 else _FIELDS
+            if v2 and isinstance(row, dict) and "program" in row:
+                fields = fields | {"program"}
+            if not isinstance(row, dict) or row.keys() != fields or not all(
                 isinstance(row[k], str) and _RUN.fullmatch(row[k]) for k in ("run", "request")
             ) or type(row["copy"]) is not bool or any(
                 type(row[k]) is not int for k in ("offered", "scheduled", "accepted", "emitted")
@@ -43,6 +46,13 @@ def read_trace(path):
                 and type(row["context_log2"]) is int and 0 <= row["context_log2"] <= 63
             ):
                 raise ValueError(f"line {number}: invalid v2 draft trace schema")
+            if "program" in row:
+                p = row["program"]
+                if not (isinstance(p, dict) and p.keys() == {"batch", "packed", "gpu_ns", "emitted"}
+                        and all(type(v) is int for v in p.values())
+                        and row["active"] <= p["batch"] <= 64 and p["batch"] <= p["packed"] <= p["batch"] * 8
+                        and 0 < p["gpu_ns"] < 2**64 and row["active"] <= p["emitted"] <= p["packed"]):
+                    raise ValueError(f"line {number}: invalid program geometry or cost")
             offered, scheduled, accepted, emitted = (row[k] for k in ("offered", "scheduled", "accepted", "emitted"))
             peaks = row["peaks"]
             if not (0 <= accepted <= offered <= scheduled <= 7 and accepted <= emitted <= accepted + 1
@@ -152,6 +162,46 @@ def lane_groups(rows):
     return groups
 
 
+def measured_costs(rows):
+    """Estimate cost of a packed row in emitted tokens from calibration only.
+
+    Fit GPU time against packed capacity, with separate intercepts per active
+    count, captured batch and first-lane context bin. An observational slope
+    is not proof that the scheduler can skip a graph or reclaim its padding.
+    """
+    if any("active" not in row for row in rows):
+        raise ValueError("measured costs require v2 traces")
+    evidence = {}
+    for band, group in lane_groups(rows).items():
+        strata = defaultdict(list)
+        for row in group:
+            if p := row.get("program"):
+                strata[row["active"], p["batch"], row["context_log2"]].append(p)
+        n = tokens = ns = 0
+        xx = xy = 0.
+        for programs in strata.values():
+            if len({p["packed"] for p in programs}) < 2:
+                continue
+            size = len(programs)
+            time = sum(p["gpu_ns"] for p in programs)
+            mean_x = sum(p["packed"] for p in programs) / size
+            for p in programs:
+                dx = p["packed"] - mean_x
+                xx += dx * dx
+                xy += dx * (p["gpu_ns"] - time / size)
+            n += size
+            tokens += sum(p["emitted"] for p in programs)
+            ns += time
+        if n < 20 or xx <= 0:
+            raise ValueError(f"insufficient packed-width variation at {band} active lanes")
+        slope = xy / xx
+        price = slope * tokens / ns
+        if not 0 < price < 1:
+            raise ValueError(f"no usable marginal slot cost at {band} active lanes")
+        evidence[band] = dict(launches=n, ns_per_slot=slope, ns_per_token=ns / tokens, slot_cost=price)
+    return tuple(info["slot_cost"] for info in evidence.values()), evidence
+
+
 def fit(train, calibration, test, *, slot_cost=.15, by_lanes=False, lane_slot_costs=None):
     if lane_slot_costs is not None and (not by_lanes or len(lane_slot_costs) != 3):
         raise ValueError("three lane slot costs require --by-lanes")
@@ -227,9 +277,15 @@ def main():
                        help="minimum accepted draft value per additional verifier slot (default .15)")
     costs.add_argument("--lane-slot-costs", type=float, nargs=3, metavar=("C1", "C4", "C8"),
                        help="measured marginal verifier slot costs in accepted tokens for --by-lanes")
+    costs.add_argument("--measure-slot-costs", action="store_true",
+                       help="with --by-lanes, estimate slot costs from packed GPU time on calibration data")
     args = parser.parse_args()
     try:
         splits = [read_trace(path) for path in (args.train, args.calibration, args.test)]
+        if args.measure_slot_costs:
+            if not args.by_lanes:
+                raise ValueError("--measure-slot-costs requires --by-lanes")
+            args.lane_slot_costs, evidence = measured_costs(splits[1])
         model, metrics = fit(*splits, slot_cost=args.slot_cost, by_lanes=args.by_lanes,
                              lane_slot_costs=args.lane_slot_costs)
         if not any(model[4:]):
@@ -241,6 +297,8 @@ def main():
         version = "v2:" if args.by_lanes else "v1:"
         artifact = dict(model=version + ",".join(map(str, model)), metrics=metrics,
                         slot_cost=args.lane_slot_costs or args.slot_cost)
+        if args.measure_slot_costs:
+            artifact["cost_fit"] = evidence
         if "scale" in splits[0][0]:
             artifact["draft_scale"] = f"{splits[0][0]['scale'] / 100:.2f}"
         with args.output.open("x", encoding="utf-8") as output:

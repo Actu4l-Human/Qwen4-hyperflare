@@ -107,9 +107,42 @@ def source_counts(text):
     return totals
 
 
+_PROGRAMS = ('rounds', 'gpu_nanoseconds', 'emitted_tokens')
+
+
+def program_counts(text):
+    """CUDA time includes proposal + verification. Batch/width are graph capacities, not active counts."""
+    if any(f'# TYPE flare_speculative_{name}_total counter' not in text for name in _PROGRAMS):
+        return None
+    programs = {}
+    pattern = (r'^flare_speculative_(rounds|gpu_nanoseconds|emitted_tokens)_total'
+               r'\{batch="(\d+)",width="(\d+)"\} (\d+)$')
+    for metric, batch, width, value in re.findall(pattern, text, re.M):
+        key = int(batch), int(width)
+        programs.setdefault(key, {})[metric] = int(value)
+    return programs
+
+
+def program_delta(before, after):
+    # Native metrics omit all widths for a batch until its first launch.
+    if before is None or after is None or not before.keys() <= after.keys():
+        return None
+    rows = []
+    for key, counts in sorted(after.items()):
+        prior = before.get(key)
+        if len(counts) != len(_PROGRAMS) or (prior is not None and prior.keys() != counts.keys()):
+            return None
+        rounds, ns, emitted = (counts[k] - (prior[k] if prior else 0) for k in _PROGRAMS)
+        if min(rounds, ns, emitted) < 0 or not rounds and (ns or emitted):
+            return None
+        if rounds:
+            rows.append(dict(batch=key[0], width=key[1], rounds=rounds, gpu_ns=ns or None, emitted=emitted))
+    return rows
+
+
 def counts():
     text = bp.server_call(client.response_bytes, '/metrics?format=prometheus', timeout=10).decode()
-    return source_counts(text)
+    return source_counts(text) | {'programs': program_counts(text)}
 
 
 def cache_scope(split):
@@ -145,16 +178,19 @@ def wave(pool, kind, jobs, split):
         row = agents.timing(reply)
         if not row['valid'] or row['cached_tokens'] != 0 or row['completion_tokens'] > job.limit:
             raise client.ApiError('missing timing, invalid output budget, or non-cold prompt')
+        answer = [reply.content, reply.reasoning, [(c.get('name'), c.get('arguments')) for c in reply.tool_calls]]
         row.update(correct=job.grade(reply), request_sha256=job.digest, elapsed_s=elapsed, seed=job.seed,
-                   truncated=reply.finish_reason == 'length')
+                   answer_sha256=bp.digest(answer), truncated=reply.finish_reason == 'length')
         return row
 
     before = counts()
     rows = list(pool.map(send, jobs))
     bp.require_idle(previous_burst=True)
     after = counts()
+    programs = program_delta(before.pop('programs', None), after.pop('programs', None))
     delta = {k: after[k] - before[k] for k in before if k in after and after[k] >= before[k]}
-    return dict(kind=kind, clients=len(jobs), wall_s=max(r['elapsed_s'] for r in rows), counters=delta, rows=rows)
+    return dict(kind=kind, clients=len(jobs), wall_s=max(r['elapsed_s'] for r in rows),
+                counters=delta, programs=programs, rows=rows)
 
 
 def summarize(waves):

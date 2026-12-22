@@ -3,8 +3,10 @@
 
 Use the managed Ignition Python, the private layer-pacing recipe from bench_layers
 and an already verified Unbound FP8 PLE view. Only the final Dari decoder layer
-and output RMSNorm are updated. This is an eager BF16 one-block pilot, NOT a
-serving benchmark or a reproduction of the full Dari training run.
+and output RMSNorm are updated. The quantized eager teacher uses the same
+MXFP8 projection policy as serving by default. Training uses the frozen BF16
+head with BF16 draft activations, not the serving NVFP4 draft projection.
+This is a one-block pilot, NOT a reproduction of the full Dari training run.
 """
 
 import argparse
@@ -24,6 +26,8 @@ FIXTURES = (
     ('code', 'Write a JavaScript function to double an array.', 'function double(values) {\n  return values.'),
     ('edit', 'Fix the fencepost error in read.c.', '```diff\n-  for (int i = 0; i <= n; i++) {\n+  for ('),
     ('agent', 'Read the first ten lines of settings.toml. Return tool JSON.', '{"name":"read","arguments":{"path":"settings'),
+    ('code', 'Write Rust code to count nonempty lines.', 'fn count(text: &str) -> usize {\n    text.lines()'),
+    ('edit', 'Change the service port to 8010 in config.toml.', '```diff\n [service]\n-port = 8000\n+port = '),
 )
 
 
@@ -202,9 +206,9 @@ def run(args):
     config = draft_config.load(args.draft, geometry=QWEN4_35B_GEOMETRY)
     options = SimpleNamespace(snapshot=args.snapshot, prefill_tokens=128, arrival_decode_steps=7,
                               decode_prompt_tokens=64, decode_steps=7, decode_streams=2,
-                              target_mxfp8=False, autotune='off', event_gap_ms=0)
+                              target_mxfp8=args.target_mxfp8, autotune='off', event_gap_ms=0)
     start = perf_counter()
-    with prepared_roles(torch, options) as (role, background, request, geometry, session):
+    with prepared_roles(torch, options, keep_bf16_head=True) as (role, background, request, geometry, session):
         tokenizer = Tokenizer.from_file(str(args.snapshot / 'tokenizer.json'))
         prompts = [(kind, tokenizer.encode(f'<|im_start|>user\n{task}<|im_end|>\n<|im_start|>assistant\n{prefix}',
                                           add_special_tokens=False).ids) for kind, task, prefix in FIXTURES]
@@ -214,7 +218,7 @@ def run(args):
             gate = getattr(decoder.layers[layer + 1][0], 'gate', None)
             if hasattr(gate, 'enable_bf16_output'):
                 gate.enable_bf16_output()
-        head = decoder.weights.target_lm_head[:geometry.valid_vocab_size].detach()
+        head = decoder.weights.tree.lm_head.weight[:geometry.valid_vocab_size].detach()
         embedding = decoder.weights.tree.model.language_model.embed_tokens.weight.detach()
         torch.cuda.synchronize()
         capture_start = perf_counter()
@@ -243,6 +247,13 @@ def run(args):
             return {split: [evaluate_block(torch, config, weights, embedding, head, row) for row in rows]
                     for split, rows in [('train', training), ('heldout', heldout)]}
 
+    if args.probe_output:
+        from safetensors.torch import save
+        with torch.no_grad():
+            probes = torch.cat([draft_rows(torch, config, weights, embedding, row) for row in training + heldout])
+        with args.probe_output.open('xb') as output:
+            output.write(save({'hidden': probes.cpu()}))
+        del probes
     before = score()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -264,7 +275,8 @@ def run(args):
     peak_bytes = torch.cuda.max_memory_allocated()
     after = score()
     return {
-        'teacher': 'Unbound native eager, FP8 PLE, BF16 shared head, no online MXFP8',
+        'teacher': 'Unbound native eager, FP8 PLE, ' + ('online MXFP8' if args.target_mxfp8 else 'no online MXFP8'),
+        'draft_head': 'frozen BF16 checkpoint head',
         'draft': f'{spec.repository}@{spec.revision}', 'torch': torch.__version__,
         'device': torch.cuda.get_device_name(), 'tap_layers': config.target_layers,
         'objective': 'mean teacher-to-draft dense unary KL; selector frozen, evaluated on greedy prefix',
@@ -287,13 +299,20 @@ def main(argv=None):
     parser.add_argument('--snapshot', required=True, type=Path)
     parser.add_argument('--draft', required=True, type=Path)
     parser.add_argument('--receipt', required=True, type=Path)
+    parser.add_argument('--probe-output', type=Path,
+                        help='save pre-update synthetic post-norm rows for bench_draft_kernels.py --hidden')
+    parser.add_argument('--target-mxfp8', action=argparse.BooleanOptionalAction, default=True,
+                        help='use the default serving projection precision for the frozen teacher')
     parser.add_argument('--steps', default=3, type=int)
     parser.add_argument('--lr', default=1e-5, type=float)
     args = parser.parse_args(argv)
     if not 1 <= args.steps <= 100 or not 0 < args.lr <= 0.01:
         parser.error('use 1–100 steps and a learning rate in (0, 0.01]')
-    if args.receipt.exists():
+    if args.receipt.exists() or args.receipt.is_symlink():
         parser.error('choose a new receipt path')
+    if args.probe_output and (args.probe_output.exists() or args.probe_output.is_symlink()
+                              or args.probe_output.resolve() == args.receipt.resolve()):
+        parser.error('choose a new, distinct probe path')
     result = json.dumps(run(args), allow_nan=False, indent=2)
     with args.receipt.open('x') as output:
         print(result, file=output)

@@ -3,13 +3,23 @@ diff -r a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recip
 +++ b/hyperflare_recipes/recipes/qwen38/recipe.py
 @@ -639,7 +639,7 @@
      vision_embedding_cache_entries: int = param(
-         0, flag="--vision-embedding-cache-entries", metavar="N",
+-        0, flag="--vision-embedding-cache-entries", metavar="N",
++        0, flag="--vision-attachment-cache-entries", metavar="N",
          group="advanced options", scope=ParameterScope.DEPLOYMENT,
 -        help="reserve N GPU vision embedding rows (0–32), for salted single-image Qwen4 requests on one GPU",
 +        help="reserve N GPU vision embedding rows (0–32), for salted Qwen4 attachments on one GPU",
      )
      dflash2_drafter: str | None = param(
          None, flag="--dflash2-drafter", choices=tuple(DRAFTERS),
+@@ -687,7 +687,7 @@
+         super().validate(context)
+         entries = self.vision_embedding_cache_entries
+         if type(entries) is not int or not 0 <= entries <= 32:
+-            raise UsageError("--vision-embedding-cache-entries must be in [0, 32]")
++            raise UsageError("--vision-attachment-cache-entries must be in [0, 32]")
+         if entries and (context.world_size not in (None, 1) or self.vision is None
+                         or self.vision.effective_image_concurrency(self.max_concurrency) == 0):
+             raise UsageError("vision embedding caching requires a single GPU and image support")
 diff -r a/hyperflare_recipes/recipes/qwen38/vision_state.py b/hyperflare_recipes/recipes/qwen38/vision_state.py
 --- a/hyperflare_recipes/recipes/qwen38/vision_state.py
 +++ b/hyperflare_recipes/recipes/qwen38/vision_state.py
@@ -251,3 +261,65 @@ diff -r a/tests/recipes/test_qwen38_vision_state.py b/tests/recipes/test_qwen38_
  def _device():
      assert os.environ.get("CUDA_VISIBLE_DEVICES")
      return torch.device("cuda", 0)
+--- a/tests/recipes/test_qwen38_vision.py
++++ b/tests/recipes/test_qwen38_vision.py
+@@ -519,6 +519,59 @@
+ 
++@CUDA
++@pytest.mark.parametrize("capacity,a,b", [(256, 10, 12), (1024, 20, 24), (4096, 36, 48), (16384, 66, 80)])
++@torch.no_grad()
++def test_qwen4_paired_encoder_matches_each_independent_image(capacity, a, b):
++    """Require bitwise independent segments in every eligible capture bucket."""
++    from b12x.preparation import PreparationSession
++    from transformers.vision_utils import get_vision_position_ids, get_vision_interpolation_indices_and_weights
++
++    root = os.environ.get("FLARE_QWEN4_SNAPSHOT")
++    if not root:
++        pytest.skip("requires the verified Unbound Qwen4 view")
++    manifest = inspect_qwen38_checkpoint(Path(root))
++    device = torch.device("cuda", 0)
++    module = _module(manifest)
++    with QwenWeightLoader(manifest, device, prefixes=("model.visual.",), online_mxfp8=True) as loader:
++        weights = VisionWeights.load(module, loader)
++    metadata = VisionMetadata.allocate(capacity, 2, device)
++    scratch = VisionScratch.allocate(capacity, device, 2048)
++    pixels = torch.zeros((capacity, 1536), dtype=torch.float32, device=device)
++    generator = torch.Generator(device=device).manual_seed(559170)
++
++    def image(side):
++        grid = torch.tensor([[1, side, side]])
++        ids, alpha = get_vision_interpolation_indices_and_weights(
++            grid, num_grid_per_side=48, mode="bilinear", align_corners=True, spatial_merge_size=2)
++        values = torch.randn((side * side, 1536), device=device, generator=generator)
++        return values, ids, alpha, get_vision_position_ids(grid, 2)
++
++    with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
++        encoder = PreparedVision(module, scratch, metadata, weights, session=session)
++        encoder.functional(session=session)
++        session.freeze()
++
++        def run(*parts):
++            end = 0
++            for values, ids, alpha, pos in parts:
++                dst = slice(end, end + len(values))
++                pixels[dst].copy_(values)
++                metadata.interpolation_indices[dst].copy_(ids)
++                metadata.interpolation_weights[dst].copy_(alpha)
++                metadata.position_ids[dst].copy_(pos)
++                end += len(values)
++            metadata.num_patches.fill_(end)
++            metadata.cu_seqlens.copy_(torch.tensor([0, len(parts[0][0]), end], dtype=torch.int32))
++            return encoder(pixels, metadata)[:end // 4].clone()
++
++        first, second = image(a), image(b)
++        x, y = run(first), run(second)
++        assert x.isfinite().all() and y.isfinite().all() and x.any() and y.any()
++        assert torch.equal(run(first, second).view(torch.int16), torch.cat((x, y)).view(torch.int16))
++        assert torch.equal(run(second, first).view(torch.int16), torch.cat((y, x)).view(torch.int16))
++
++
+ @CUDA
+ @torch.no_grad()
+ def test_actual_vision_encoder_cuda_graph_agreement(manifest, record_property):
+     _run_flash_vision_qualification(manifest, use_native_worker=False, record_property=record_property)
+ 

@@ -166,7 +166,7 @@ class Dari:
 class Request:
     """Own this generation's selector evidence, KV archive and target cursor."""
 
-    def __init__(self, role, dari, arm, recent, tokens, steps):
+    def __init__(self, role, dari, arm, recent, tokens, steps, source_end):
         self.role, self.dari, self.arm, self.recent = role, dari, arm, recent
         self.torch = role.torch
         self.n = self.generated = self.staged = self.distant = self.score_bytes = 0
@@ -176,6 +176,7 @@ class Request:
         self.evidence = None
         self.group_rows = self.token_rows = 0
         self.guided_mass = 0
+        self.source_end, self.source_hits = source_end, 0
         role.reset((tokens,), decode_steps=steps)
         self.events = []
 
@@ -261,6 +262,7 @@ class Request:
         stage(torch, self.ring, self.archive, positions, n)
         self.staged += 1
         self.distant += (positions < n - WINDOW).sum()
+        self.source_hits += (positions < self.source_end).sum()
 
     def trial(self, tokens, steps):
         torch = self.torch
@@ -300,6 +302,7 @@ class Request:
             archive_bytes=self.archive.nbytes if self.archive is not None else 0,
             staged_bytes=self.staged * self.ring.nbytes, selector_input_bytes=self.score_bytes,
             outside_native_window_tokens=int(self.distant), guided_rounds=self.staged,
+            mean_source_coverage=int(self.source_hits) / (self.staged * self.source_end) if self.staged else None,
             mean_far_mass_or_votes=float(self.guided_mass) / self.staged if self.staged else None,
             qsa_group_rows=self.group_rows, qsa_token_rows=self.token_rows)
 
@@ -398,26 +401,34 @@ def prepared(torch, args, manifest):
         yield role, dari, spec.revision
 
 
-def copy_prompt(tokenizer, size, seed):
-    """Place a checkable sequence outside the local window and fill with distractors."""
+def benchmark_prompt(tokenizer, size, seed, task):
+    """Place the record (or source file) up front, outside the native local window."""
     rng = Random(seed)
     words = 'red blue tan pink gold green black white orange brown gray purple yellow'.split()
-    expected = ' '.join(rng.choice(words) for _ in range(256))
 
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False).ids
 
-    prefix = encode('<|im_start|>user\nHere is the record to copy.\nKEY: ' + expected + '\nEND KEY\n')
-    suffix = encode('\nCopy all words in the KEY record from the beginning, in order and exactly as written.'
-                    ' Respond only with the space-separated words after KEY: without the label.'
-                    '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n')
+    if task == 'edit':
+        from bench_locality import fixture
+        _, _, source, replacement, expected = fixture(seed)
+        prefix = encode('<|im_start|>user\nOriginal file registry.py:\n' + source + '\nEnd of file.\n')
+        instruction = ('Ignore the other records. Replace only the matching line of registry.py with:\n'
+                       + replacement + '\nReturn the entire updated REGISTRY dictionary exactly. Preserve all '
+                       'other characters including indentation and line breaks. No comments or Markdown.')
+    else:
+        expected = ' '.join(rng.choice(words) for _ in range(256))
+        prefix = encode('<|im_start|>user\nHere is the record to copy.\nKEY: ' + expected + '\nEND KEY\n')
+        instruction = ('Copy all words in the KEY record from the beginning, in order and exactly as written.'
+                       ' Respond only with the space-separated words after KEY: without the label.')
+    suffix = encode('\n' + instruction + '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n')
     padding = size - len(prefix) - len(suffix)
     if padding < 0:
         raise ValueError('prompt does not fit')
     filler = []
     while len(filler) < padding:
         filler.extend(encode('Other record: ' + ' '.join(rng.choice(words) for _ in range(24)) + '\n'))
-    return tuple(prefix + filler[:padding] + suffix), expected
+    return tuple(prefix + filler[:padding] + suffix), expected, len(prefix)
 
 
 def main(argv=None):
@@ -430,6 +441,8 @@ def main(argv=None):
     parser.add_argument('--recent', type=int, default=512)
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--seed', type=int, default=57142)
+    parser.add_argument('--task', choices=('copy', 'edit'), default='copy')
+    parser.add_argument('--vary-seed', action='store_true', help='use a new matched source for each rotation')
     parser.add_argument('--autotune', choices=('off', 'default'), default='off')
     args = parser.parse_args(argv)
     if args.tokens < WINDOW or args.tokens % WINDOW or args.tokens + args.steps + 8 > 262144:
@@ -438,39 +451,46 @@ def main(argv=None):
         parser.error('steps must be in [1,192] and repeats in [1,20]')
     if not 0 < args.recent < WINDOW or args.recent % PAGE:
         parser.error('recent must be a positive multiple of 64 below 2048')
+    if args.output.exists() or args.output.is_symlink():
+        parser.error('choose a new output path')
     os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] = '1'
     import torch
     from tokenizers import Tokenizer
 
     manifest = pinned_manifest(args.snapshot)
     tokenizer = Tokenizer.from_file(str(args.snapshot / 'tokenizer.json'))
-    tokens, expected = copy_prompt(tokenizer, args.tokens, args.seed)
+    tokens, expected, source_end = benchmark_prompt(tokenizer, args.tokens, args.seed, args.task)
     results = []
     with prepared(torch, args, manifest) as (role, dari, revision):
         # Warm every target/draft shape, selection and non-aligned ring wrap.
         for arm in ARMS:
-            Request(role, dari, arm, args.recent, tokens, min(args.steps, 9)).trial(tokens, min(args.steps, 9))
+            Request(role, dari, arm, args.recent, tokens, min(args.steps, 9), source_end).trial(tokens, min(args.steps, 9))
         reference = None
         for repeat in range(args.repeats):
+            seed = args.seed + repeat if args.vary_seed else args.seed
+            if repeat and args.vary_seed:
+                tokens, expected, source_end = benchmark_prompt(tokenizer, args.tokens, seed, args.task)
+                reference = None
+            prompt_sha = hashlib.sha256(json.dumps(tokens).encode()).hexdigest()
             order = ARMS[repeat % len(ARMS):] + ARMS[:repeat % len(ARMS)]
             for arm in order:
-                output, row = Request(role, dari, arm, args.recent, tokens, args.steps).trial(tokens, args.steps)
+                output, row = Request(role, dari, arm, args.recent, tokens, args.steps, source_end).trial(tokens, args.steps)
                 if reference is None:
                     reference = output
-                text = tokenizer.decode(output, skip_special_tokens=False).strip()
-                row.update(repeat=repeat, exact_target_parity=output == reference,
-                           copy_prefix_correct=bool(text) and expected.startswith(text),
-                           output_tokens=output, answer=text)
+                text = tokenizer.decode(output, skip_special_tokens=False)
+                row.update(repeat=repeat, seed=seed, exact_target_parity=output == reference,
+                           prefix_correct=bool(text) and expected.startswith(text),
+                           prompt_sha256=prompt_sha, source_tokens=source_end,
+                           output_sha256=hashlib.sha256(json.dumps(output).encode()).hexdigest())
                 results.append(row)
-                print(json.dumps({k: v for k, v in row.items()
-                                  if k not in ('answer', 'output_tokens', 'round_ms')}), flush=True)
+                print(json.dumps({k: v for k, v in row.items() if k != 'round_ms'}), flush=True)
     report = dict(experiment='eager_serial_greedy_hidraft', target='unbound', draft_revision=revision,
-                  prompt_tokens=args.tokens, steps=args.steps, seed=args.seed, expected=expected,
-                  prompt_sha256=hashlib.sha256(json.dumps(tokens).encode()).hexdigest(),
+                  task=args.task, prompt_tokens=args.tokens, steps=args.steps, seed=args.seed, vary_seed=args.vary_seed,
                   window=WINDOW, recent=args.recent, page_tokens=PAGE, target_layer=TAP,
                   prefill_chunk=role.decoders['prefill'].tokens, results=results)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + '\n')
+    with args.output.open('x') as file:
+        print(json.dumps(report, indent=2, allow_nan=False), file=file)
     if not all(row['exact_target_parity'] for row in results):
         raise RuntimeError('target output divergence; do not compare timings')
     return 0

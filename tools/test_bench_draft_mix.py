@@ -86,6 +86,24 @@ class MixTest(unittest.TestCase):
         summary = mix.summarize([wave])
         self.assertEqual((summary['failed_requests'], summary['graded']), (1, 0))
 
+    def test_timing_separates_graph_capacity_from_requests_and_rejects_resets(self):
+        def scrape(rows):
+            lines = []
+            for i, name in enumerate(('rounds', 'gpu_nanoseconds', 'emitted_tokens')):
+                key = f'flare_speculative_{name}_total'
+                lines.append(f'# TYPE {key} counter')
+                for (b, w), counts in rows.items():
+                    lines.append(f'{key}{{batch="{b}",width="{w}"}} {counts[i]}')
+            return mix.program_counts('\n'.join(lines))
+
+        start = scrape({(1, 8): (100, 5000, 400)})
+        end = scrape({(1, 8): (102, 5100, 405), (4, 3): (2, 0, 11)})
+        self.assertEqual(mix.program_delta(start, end), [
+            dict(batch=1, width=8, rounds=2, gpu_ns=100, emitted=5),
+            dict(batch=4, width=3, rounds=2, gpu_ns=None, emitted=11)])
+        self.assertIsNone(mix.program_delta(end, start))
+        self.assertIsNone(mix.program_delta(mix.program_counts(''), end))
+
     def test_counters_keep_copy_distinct_from_neural_and_missing_from_zero(self):
         raw = ('flare_speculative_drafts_total{depth="2",source="copy",outcome="accepted"} 2\n'
                'flare_speculative_drafts_total{depth="1",source="copy",outcome="accepted"} 12\n'

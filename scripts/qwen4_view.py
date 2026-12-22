@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate a Qwen4 A3B ModelOpt snapshot and link a local Hyperflare export view.
 
-Usage: qwen4_view.py [--target NAME] [--adapter DIR] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
+Usage: qwen4_view.py [--checkpoint NAME] [--adapter DIR] [--state DIR] [--check|--snapshot-only] SNAPSHOT [VIEW]
 For omp, pi, kaio and super, SNAPSHOT is the official Qwen BF16 snapshot
 and DIR contains the two pinned adapter files (the r32/ directory for super).
 Alternate sources are normalized into separate directories; their n-gram
@@ -111,6 +111,8 @@ NORMALIZED_MANIFESTS = {
     ("mako-speed", "fp8"): "eb4bc2b615c57105b6cd50605345e36b23f65177882b6a0e9db5ad14ceef6c69",
     ("qwen", "bf16"): "ae39f26692946178429dc0b1499e6f843ff989f1bcf5467b6dce04d13d122cc4",
     ("qwen", "fp8"): "dc3b96fe2d470eed4473faa2d2e71b5b149581a7ee7cc5868b19334c8a7d6129",
+    ("unbound-bf16", "bf16"): "5693429a84cc63f2932deb5f6176c19403aa67b694e9fb80b9480c2a791af065",
+    ("unbound-bf16", "fp8"): "297011eb3ba7d6eaf5881b01fb5025f07856561489cb9a429c7bd7338b93674e",
     ("omp", "bf16"): "ee5ed0e303aa0ad9a7bdaaa9dfe856011b7a1901bed94ae0d83387c310b148b1",
     ("omp", "fp8"): "60caaccfda43fe44b5d27249af9392eb9a6d60be233262bcde1036fe29e5dfaf",
     # The adapter merge changes only projection shards. Other file digests
@@ -375,8 +377,8 @@ def prepare_view(snapshot, view, *, pins, check=False, state=None):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="qwen4_view.py")
-    parser.add_argument("--checkpoint", "--target", choices=(*MANIFESTS, "chiseled", "swift", "qwen", "omp",
-                                                             "pi", "kaio", "super", "mako-pro", "mako-speed"),
+    parser.add_argument("--checkpoint", choices=(*MANIFESTS, "chiseled", "swift", "qwen", "unbound-bf16",
+                                                 "omp", "pi", "kaio", "super", "mako-pro", "mako-speed"),
                         default=DEFAULT_CHECKPOINT)
     parser.add_argument("--adapter", type=Path, help="pinned adapter directory (use r32/ for super)")
     parser.add_argument("--ple-dtype", choices=("bf16", "fp8"))
@@ -405,14 +407,15 @@ def main(argv):
         if args.checkpoint in ("chiseled", "swift"):
             source = CHISELED if args.checkpoint == "chiseled" else SWIFT
         else:
-            from qwen4_bf16 import ADAPTERS, MAKO_PRO, MAKO_SPEED, QWEN, adapter_source
+            from qwen4_bf16 import ADAPTERS, MAKO_PRO, MAKO_SPEED, QWEN, UNBOUND_BF16, adapter_source
             if args.checkpoint in ADAPTERS:
                 if not args.list_files and not args.adapter:
-                    parser.error(f"--target {args.checkpoint} requires --adapter")
+                    parser.error(f"--checkpoint {args.checkpoint} requires --adapter")
                 adapter_pins = ADAPTERS[args.checkpoint].pins
                 source = adapter_source(args.checkpoint, args.adapter)
             else:
-                source = {"qwen": QWEN, "mako-pro": MAKO_PRO, "mako-speed": MAKO_SPEED}[args.checkpoint]
+                source = {"qwen": QWEN, "unbound-bf16": UNBOUND_BF16,
+                          "mako-pro": MAKO_PRO, "mako-speed": MAKO_SPEED}[args.checkpoint]
         pins = Pins(source.shards, source.assets)
     if args.adapter and adapter_pins is None:
         parser.error("--adapter is only valid for omp, pi, kaio and super")
