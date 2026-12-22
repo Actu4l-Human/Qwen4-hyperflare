@@ -2,21 +2,21 @@
 
 ## Draft, serving and model experiments on GB10
 
-**Recommendation: keep Unbound + Dari, eight lanes and two image slots as the general default.** The December 20–22 trials found different winners depending on what repeats:
+**Managed loopback default: Unbound + Dari, eight lanes, two image slots and an eight-entry per-attachment cache, without pair packing.** The December 20–22 trials found different winners depending on what repeats:
 
-- **Repeated screenshots or scans in one trusted session:** [cache individual attachments](#independent-attachment-replay-and-eligible-pairs). With packing disabled, 1,008 mixed requests took 7.24% less time than the default and p95 first-token latency fell from 4.33 to 3.74 seconds. It needs a new core and runtime.
-- **Coding-agent sessions:** try the [agent preset](README.md#opt-in-agent-runtime) on the existing core first. It saved 6.76% on the three repository traces but was effectively tied across the entire [fixed-output replay](#fixed-output-agent-replay). A separately calibrated 1.10 draft scale was promising for the full replay, not the cold mix.
+- **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
+- **Coding-agent sessions:** on the previous uncached core, the [agent preset](README.md#opt-in-agent-runtime) saved 6.76% on the repository turns but was effectively tied across the full [fixed-output replay](#fixed-output-agent-replay). The separately calibrated 1.10 draft scale and PDL remain exploratory, not default changes.
 - **Short videos:** [native temporal pairs](#temporal-frame-pairs-versus-labelled-stills) halved visual tokens on the tested clips. They use a different representation; this is not a transparent image-cache optimization.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
-The control is the existing signed default core at `971abc1`: Unbound v1.4 NVFP4, Dari Agent, seven proposals, MXFP8 projections, FP8 KV, packed 4,096-token prefill, eight lanes, two image slots and 262,144 tokens of total KV capacity. Serving comparisons use Flare 0.7.5 unless marked otherwise. We turned off saved scheduler timings on all arms. Runtime-only patches use Flare 0.7.7 and a separate unmodified 0.7.7 comparison. We measured startup separately, used one GPU exclusively, and did not combine the changes unless explicitly indicated.
+Unless stated otherwise, the historical control is the signed uncached core from `971abc1` on stock Flare 0.7.5: Unbound v1.4 NVFP4, Dari Agent, seven proposals, MXFP8 projections, FP8 KV, packed 4,096-token prefill, eight lanes, two image slots and 262,144 tokens of total KV capacity. In earlier tables, “default” denotes the configuration at the time of the measurement, not the new cached deployment. We turned off saved scheduler timings on all arms. Runtime-only patches use Flare 0.7.7 and a separate unmodified 0.7.7 comparison. We measured startup separately, used one GPU exclusively, and did not combine the changes unless explicitly indicated.
 
 The cold mixture is `tools/bench_draft_mix.py --split benchmark --receipt FILE`. It has 24 synchronized bursts at 1/2/4/8 clients, with 15 requests each for Python rewrites, configuration rewrites, tool calls, replayed edits, code and prose. Only the first four workloads have exact grades. Separate salts prevent prompt reuse. **A rate increase does not necessarily mean less waiting.** `tools/compare_draft_mix.py` checks matched prompts, token counts, ordering, seeds, sampling and cache use. Its interval for time per output token resamples paired bursts 2,000 times, not correlated requests within a burst. It cannot account for run-order drift. Lengths vary with sampled outputs, and the original dynamic MoE kernels are not a deterministic reference.
 
 ### Running a signed comparison
 
-Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), the same two image slots, and `SCHEDULER_COST_CACHE=0`. Change only one export experiment at a time. Use a new receipt directory for each arm. The workload, case order and sampling seeds stay fixed; server startup and the model export are outside the measured intervals.
+Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), the same two image slots, and `SCHEDULER_COST_CACHE=0` for all arms. Clear manual runtime/core paths and multi-image or pairing overrides before switching controls. To reproduce the uncached runtimes, set `VISION_EMBEDDING_CACHE_ENTRIES=0` and use `FLARE_VERSION=0.7.5 ./start.sh --preset default` for stock 0.7.5, or `./start.sh --preset agent` for unpatched 0.7.7 with `FLARE_VERSION` and `DFLASH_ALPHA` unset. Leave the cache overrides unset for the managed cache-only arm. Change only one export experiment at a time. Use a fresh server and receipt directory for each arm. The workload, case order and sampling seeds stay fixed; server startup and the model export are outside the measured intervals.
 
 ```bash
 run=$(mktemp -d work/comparison.XXXXXXXX)
@@ -131,10 +131,10 @@ python3 -B tools/bench_agentperf.py --port 8888 --seed 4321 --output-token-polic
 
 The table follows the first pass order; the second ran in reverse. Times are sums of request wall times, excluding startup. The repository column averages the 108 Django and Sphinx turns only. P95 is first streamed token including the role header, not first visible text. Sampling can change the generated content even with identical budgets. **This is a serving replay, not a task-quality score or a canonical AgentPerf result.** No tools were executed.
 
-| Configuration | Pass A / B, s | Mean s | vs default | Repository mean s | P95 first token A / B, ms |
+| Configuration | Pass A / B, s | Mean s | vs 0.7.5 control | Repository mean s | P95 first token A / B, ms |
 |---|---:|---:|---:|---:|---:|
-| Existing default | 373.28 / 316.99 | 345.13 | — | 134.92 | 833 / 790 |
-| Fresh default recipe | 367.69 / 320.88 | 344.28 | −0.25% | 132.60 | 854 / 832 |
+| Previous stock 0.7.5 default | 373.28 / 316.99 | 345.13 | — | 134.92 | 833 / 790 |
+| Fresh uncached 0.7.5 recipe | 367.69 / 320.88 | 344.28 | −0.25% | 132.60 | 854 / 832 |
 | NEXT, no changes | 366.39 / 327.25 | 346.82 | +0.49% | 136.94 | 842 / 836 |
 | 1.00 | 360.58 / 361.98 | 361.28 | +4.68% | 136.76 | 881 / 820 |
 | 1.00 + measured cutoff | 338.40 / 357.50 | 347.95 | +0.82% | 135.17 | 816 / 828 |
@@ -152,11 +152,11 @@ The table follows the first pass order; the second ran in reverse. Times are sum
 | NEXT, agent preset | 312.17 / 333.87 | 323.02 | −6.41% | 127.14 | 808 / 803 |
 | NEXT + PDL, agent preset | 361.27 / 320.27 | 340.77 | −1.27% | 126.48 | 768 / 800 |
 
-**The most consistent draft candidate was 1.10 with its own measured-price cutoff.** It reduced total wait versus default by 8.01% and 2.19%, and versus uncut 1.10 by 5.95% and 12.01%. Its two-pass time/token change on the fixed budget was −5.34% [−8.23, −0.44] versus default and −8.93% [−12.99, −3.92] versus uncut 1.10. Repository time improved 3.27% versus default. First visible p95 did not consistently improve: 1.374 / 1.256 s versus 1.321 / 1.276 s, with 149–155 visible observations per pass across the study. On the [cold mixture](#refitting-the-lane-policy-at-each-draft-scale), the same cutoff took slightly longer per token than uncut 1.10.
+**1.10 with its own measured-price cutoff is an exploratory replay result.** It reduced total wait versus the stock 0.7.5 control by 8.01% and 2.19%, and versus uncut 1.10 by 5.95% and 12.01%. Its two-pass time/token change on the fixed budget was −5.34% [−8.23, −0.44] versus the control and −8.93% [−12.99, −3.92] versus uncut 1.10. Repository time improved 3.27% versus the control. First visible p95 did not consistently improve: 1.374 / 1.256 s versus 1.321 / 1.276 s, with 149–155 visible observations per pass across the study. On the [cold mixture](#refitting-the-lane-policy-at-each-draft-scale), the same cutoff took slightly longer per token than uncut 1.10.
 
-The lowest mean across all eight traces was unmodified NEXT on 0.7.7. Its advantage over default was uncertain [−15.46%, +1.87%]. On that same runtime and recipe, [PDL](#programmatic-dependent-launch) added 5.49% to mean replay time [−4.39%, +17.89%]. For just the repository turns, the existing core with `--preset agent` was quickest in the table, improving on default by 7.56% and 5.89% in the two passes without a re-export.
+The lowest mean across all eight traces was unmodified NEXT on 0.7.7. Its advantage over the stock 0.7.5 control was uncertain [−15.46%, +1.87%]. On that same runtime and recipe, [PDL](#programmatic-dependent-launch) added 5.49% to mean replay time [−4.39%, +17.89%]. For just the repository turns, the previous uncached core with `--preset agent` was quickest in the table, improving on the control by 7.56% and 5.89% in the two passes without a re-export.
 
-Intervals resample the eight whole tasks with both passes kept together (4,000 draws, seed 9308). They do not adjust for choosing among many candidates or eliminate run-order drift. The default alone varied by 56 seconds. The apparent 1.15 cutoff benefit reversed from −8.54% to +8.30% versus the same scale uncut. None of these timings establishes fewer mistakes, successful tool use or a general throughput improvement.
+Intervals resample just eight whole tasks with both passes kept together (4,000 draws, seed 9308). They do not adjust for comparing 18 configurations or eliminate substantial run-order drift: the stock 0.7.5 control alone varied by 56 seconds, and the apparent 1.15 cutoff benefit reversed from −8.54% to +8.30% versus the same scale uncut. The 1.10 result needs independent replication before it can justify a default change. None of these timings establishes fewer mistakes, successful tool use or a general throughput improvement.
 
 ### Which checkpoint survives reasoning removal?
 
@@ -179,20 +179,20 @@ Prior traffic means the cold draft mixture, two sets of tools and replayed edits
 
 ### Independent attachment replay and eligible pairs
 
-The [multi-image experiment](README.md#experimental-native-builds) caches individual embeddings, not answers. The signed eight-entry core has 107 graphs instead of 106 and adds 140 MiB to the reported device footprint. We ran both modes on this **same** core and runtime. `FLARE_VISION_PACK_PAIRS=0` disables only packing. Each process first ran the attachment probes, then `tools/bench_mixed.py --panel screen --shared-namespace`, then `--panel full --shared-namespace`. Each panel used its own fresh, private salt and receipt.
+The [per-attachment cache](README.md#reuse-images-in-a-private-session) stores individual image embeddings, not answers. The signed eight-entry core has 107 graphs instead of 106 and adds 140 MiB to the reported device footprint. Both cache arms used the **same** core and patched runtime. Only the `FLARE_VISION_PACK_PAIRS=0` arm became the managed default. Each process first ran the attachment probes, then `tools/bench_mixed.py --panel screen --shared-namespace`, then `--panel full --shared-namespace`. Each panel used its own fresh, private salt and receipt.
 
-| 1,008 requests / 168 bursts | First → reverse run | Summed wall | Time vs default | Exact / 720 | P95 first token | Embedding hits / 1,440 |
+| 1,008 requests / 168 bursts | First → reverse run | Summed wall | Time vs stock 0.7.5 | Exact / 720 | P95 first token | Embedding hits / 1,440 |
 |---|---:|---:|---:|---:|---:|---:|
-| Default 0.7.5 | 357.03 → 346.77 s | 703.80 s | — | 715 | 4.33 s | Disabled |
-| Agent 0.7.7 | 348.21 → 344.62 s | 692.83 s | −1.56% | 718 | 4.38 s | Disabled |
-| Per-attachment cache | 324.20 → 328.63 s | 652.84 s | −7.24% | 716 | 3.74 s | 540 |
+| Previous default, stock 0.7.5 | 357.03 → 346.77 s | 703.80 s | — | 715 | 4.33 s | Disabled |
+| Unpatched agent 0.7.7 | 348.21 → 344.62 s | 692.83 s | −1.56% | 718 | 4.38 s | Disabled |
+| Per-attachment cache (selected) | 324.20 → 328.63 s | 652.84 s | −7.24% | 716 | 3.74 s | 540 |
 | Cache + eligible pairs | 324.76 → 330.92 s | 655.68 s | −6.84% | 713 | 3.86 s | 550 |
 
-We repeated all four arms in reverse order. Each 504-request run had the same seeds, source hashes, 518,000 prompt tokens, 250,755 visual tokens and zero reported text-prefix reuse. Cache alone reduced total wait by **7.24% versus the default** (paired 95% interval 5.74–8.86%) and **5.77% versus unmodified 0.7.7** (4.34–7.36%). Packing added 0.43% versus cache alone (−0.47% to +1.29%). Intervals resample 84 matched burst groups with their repeats together, 4,000 draws with seed 9308. The cache-only misses were three PDF tables and one OCR label; the packed misses were seven PDF tables. These are repeated fixtures, not proof of general accuracy equivalence.
+We repeated all four arms in reverse order. Each 504-request run had the same seeds, source hashes, 518,000 prompt tokens, 250,755 visual tokens and zero reported text-prefix reuse. Cache alone reduced total wait by **7.24% versus the stock 0.7.5 control** (paired 95% interval 5.74–8.86%) and **5.77% versus unmodified 0.7.7** (4.34–7.36%). Packing added 0.43% versus cache alone (−0.47% to +1.29%). Intervals resample 84 matched burst groups with their repeats together, 4,000 draws with seed 9308. The cache-only misses were three PDF tables and one OCR label; the packed misses were seven PDF tables. These are repeated fixtures, not proof of general accuracy equivalence or the same speedup for cold or unsalted requests.
 
 The reverse pass also measured encoder calls. Cache alone ran 449 encodes for 449 misses. With packing, 441 misses took 279 launches, including 162 two-attachment launches. **Fewer launches did not reduce end-to-end time** compared with cache alone. CPU decoding, prompt processing and generation remain.
 
-| Eight-client workload, sums in seconds | Default | 0.7.7 | Cache | Cache + pairs |
+| Eight-client workload, sums in seconds | Stock 0.7.5 | Unpatched 0.7.7 | Cache | Cache + pairs |
 |---|---:|---:|---:|---:|
 | Still images | 36.59 | 35.37 | 27.98 | 28.19 |
 | Scans | 47.13 | 45.62 | 37.60 | 37.60 |
@@ -453,10 +453,10 @@ For the second teacher omit `--probe-output` and add `--no-target-mxfp8`. For th
 
 All comparisons here use one DGX Spark (GB10), verified signed cores, 4,096-row prefill, two image slots, eight lanes and a 262,144-token FP8 KV pool unless stated otherwise. Unbound + Dari, `dflash2-mxfp8` and packed prefill remain the baseline. We disabled saved scheduler timings. **Server startup is separate from request latency.** Fresh-process comparisons are not cold-machine benchmarks.
 
-**Keep Unbound + Dari and the two image slots as the general default.** The most useful options depend on what repeats:
+In these earlier trials on the uncached eight-lane control, the most useful options depended on what repeated:
 
 - Long prompts across restarts: [private NVMe storage](#returning-to-a-long-prefix). A new namespace stays cold. Account for start time and sensitive cached data.
-- Repeated images within one trusted session: [vision embedding reuse](#reusing-vision-embeddings). It saved 6% across the mixed panel, with larger gains on stills and scans.
+- Repeated images within one trusted session: the [original 16-entry single-image experiment](#reusing-vision-embeddings) saved 6% across the mixed panel, with larger gains on stills and scans. It is not the [eight-entry per-attachment default](#independent-attachment-replay-and-eligible-pairs).
 - Different suffixes on a long common message: [learned checkpoint locations](#learning-where-a-long-prompt-branches). Not every fork survived pressure.
 - Long-form generation: [calibrated verification without copying](#copy-proposals-and-calibrated-verification). The measured gain on repository replays alone was negligible.
 - Comparing checkpoints: use [cost per correct answer](#model-and-adapter-comparisons) and [tool-loop cost](#does-the-omp-adapter-reduce-work), not just tokens per second.
@@ -794,7 +794,7 @@ We measured the optional [agent preset](README.md#opt-in-agent-runtime), [append
 
 ### Agent preset versus default
 
-We ran the managed launcher in default → agent → agent → default order. The `agent` preset selected Flare 0.7.7, balanced scheduling and no persistent scheduler timings. To match the previous runs the 0.7.5 control also used `SCHEDULER_COST_CACHE=0`; normal 0.7.5 launches still save timings. We verified the executable, core and other launch options, checked reuse, rejected a conflicting alpha before restarting, and returned to the original runtime. The previous column is the [earlier direct version comparison](#runtime-on-the-same-signed-core), not a second speedup to add.
+We ran the then-default stock 0.7.5 launcher and uncached agent preset in default → agent → agent → default order. The `agent` preset selected Flare 0.7.7, balanced scheduling and no persistent scheduler timings. To match the previous runs the 0.7.5 control also used `SCHEDULER_COST_CACHE=0`; normal 0.7.5 launches still save timings. We verified the executable, core and other launch options, checked reuse, rejected a conflicting alpha before restarting, and returned to the original runtime. The previous column is the [earlier direct version comparison](#runtime-on-the-same-signed-core), not a second speedup to add.
 
 | 168-turn agent replay | Previous wall | New wall | Median first token | Median first visible | Prompt reuse |
 |---|---:|---:|---:|---:|---:|
@@ -808,7 +808,7 @@ All 672 requests completed. Each run matched the same eight tasks, 2,538,856 inp
 
 The [full media control](#concurrent-image-and-text-control) matched all 84 bursts on source, seed, lane, task, repetition, rendered length and visual token count. Exact grades cover the 360 requests with a known answer; the other 144 are throughput probes. The last three rows are specifically for eight clients.
 
-| Mixed panel | Prior 0.7.5 | Prior 0.7.7 | Default now | Agent now |
+| Mixed panel | Prior 0.7.5 | Prior 0.7.7 | Stock 0.7.5 retest | Uncached agent retest |
 |---|---:|---:|---:|---:|
 | All 504 requests | 332.91 s | 325.07 s | 340.76 s | 348.24 s |
 | Exact / 360 | 358 | 359 | 357 | 358 |
@@ -816,11 +816,11 @@ The [full media control](#concurrent-image-and-text-control) matched all 84 burs
 | Alternating text/media, p95 first token | 2.862 s | 2.660 s | 2.731 s | 2.753 s |
 | Rotating media, median requests/s | 2.84 | 2.89 | 2.79 | 2.74 |
 
-This time the agent preset took **2.2% longer** (paired 95% bootstrap over bursts: +0.8% to +3.5%). Both runs missed an image label and a PDF table; default missed one additional PDF table. With eight clients alone the score went from 239/240 to 240/240, but time grew from 208.37 s to 214.27 s. The earlier 2.35% speedup did not repeat. **Keep the default for concurrent images.**
+This time the uncached agent preset took **2.2% longer** (paired 95% bootstrap over bursts: +0.8% to +3.5%). Both runs missed an image label and a PDF table; the stock 0.7.5 control missed one additional PDF table. With eight clients alone the score went from 239/240 to 240/240, but time grew from 208.37 s to 214.27 s. The earlier 2.35% speedup did not repeat. This comparison did not test the [later per-attachment cache](#independent-attachment-replay-and-eligible-pairs).
 
 For [functional repairs](#functional-edits-and-time-to-a-correct-answer) we matched all 12 functions × three seeds × two effort levels by prompt hash, token count, seed and budget. Each cell shows **correct out of 36, then seconds per correct** including the cost of misses. There were no transport errors, cache hits or truncated answers.
 
-| Reasoning | Prior 0.7.5 | Prior 0.7.7 | Default now | Agent now |
+| Reasoning | Prior 0.7.5 | Prior 0.7.7 | Stock 0.7.5 retest | Uncached agent retest |
 |---|---:|---:|---:|---:|
 | Off | 30 · 0.419 s | 31 · 0.409 s | 29 · 0.472 s | 27 · 0.475 s |
 | High, 1,024-token allowance | 34 · 2.781 s | 35 · 2.383 s | 35 · 2.640 s | 36 · 2.485 s |
@@ -1468,7 +1468,7 @@ The comparison point is the [December 16 Hyperflare 0.7.5 release run](README.md
 
 ### Which settings to use
 
-We verified 27 new signed cores (23 single-lane, four batch) in addition to the previous installation. The [two-slot scheduled Dari + packed profile](#two-vision-slots-matched-to-the-previous-mixed-release-run) is now the default on stock Flare. The other experiments remain selectable. The clearest wins depend on **what the caller is waiting for**:
+We verified 27 new signed cores (23 single-lane, four batch) in addition to the previous installation. The [two-slot scheduled Dari + packed profile](#two-vision-slots-matched-to-the-previous-mixed-release-run) became the default on stock Flare 0.7.5 at the time. It remains available as the uncached control. The clearest wins depend on **what the caller is waiting for**:
 
 - [Tool calls](#combined-single-lane-results): use Dari Agent. It also works [without converting the target](#is-target-conversion-necessary-to-speed-up-tool-calls). The gain was much greater for structured function arguments than for free-form edits.
 - [Short independent text](#packed-short-text): pack prefill on a batch core. [For identical prompts](#one-prompt-or-several), use `--choices` on stock Flare. For **different questions sharing a large prefix**, the separate runtime patch needed useful scheduler timing data.
@@ -2299,3 +2299,4 @@ The [local tail-mask patch](patches/hyperflare-qwen4-kv-tail.patch) bounds the a
 - **10:54 — export and access checks.** Exported separate MXFP8 draft-head candidates at original target precision and with full eligible target conversion. Both signatures verified. On a disposable keyed Flare instance, absent and incorrect credentials each returned HTTP 401 for model listing and invalid media before conversion. With the correct key, 27/27 answers matched in three nine-turn histories. Even with substantial GPU prefix reuse, median follow-up first tokens took 153/163/157 ms for still, PDF and clip. `auth-uncached.jsonl`.
 - **10:55–10:56 — graph boundaries.** Direct native images, five cold trials per dimension in alternating order, 75/75 numeric labels. Median first token: 512×512 (256 visual tokens) 152 ms vs 544×512 (272) 209 ms. A 896×1152 input (1,008 tokens) took 457 ms vs 896×1184 (1,036) 710 ms. This motivates sizing **before** page rendering and frame conversion, accounting for nearest-grid rounding rather than area alone. `image-cost-model.jsonl`.
 - **10:58–11:04 — decoder checks.** 47,538 generated sizes satisfied both pixel and grid ceilings. Verified that direct conversion of grayscale PNG samples 999, 1,000 and 32,768 with Pillow 13 could turn them all white. The worker now scales 16-bit grayscale, including exact transparency keys. Also verified that a 720×480 clip with 32:27 sample aspect must display at 16:9; correct before rotating. All 88 focused media and client tests passed, including a revoked key on a cached follow-up.
+- **December 22 — default selection.** Adopted the [eight-entry per-attachment cache without pair packing](#independent-attachment-replay-and-eligible-pairs) for the managed loopback batch profile. The previous uncached stock 0.7.5 control remains selectable. No draft-scale, cutoff or PDL experiment was promoted.
