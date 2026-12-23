@@ -18,7 +18,7 @@ install -m 600 .env.example .env
 ./start.sh
 ```
 
-The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 262,144-token KV budget is shared. The managed Flare 0.7.9 build uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9) and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
+The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 393,216-token KV budget is shared by all requests. It leaves room to resume a 256K prompt after its reasoning budget closes, which halved that request's time in [five paired runs](BENCHMARKS.md#shared-kv-capacity). The managed Flare 0.7.9 build uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9) and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
 
 Flare can now reuse earlier turns when a client omits prior reasoning. In [one GB10 comparison](BENCHMARKS.md#hyperflare-079-on-gb10), the new default processed 26,255 prefill tokens instead of 46,097 on 0.7.7. Three cold runs per configuration showed no clear throughput gain. [Upgrading an existing core?](#already-have-a-signed-qwen4-core)
 
@@ -634,7 +634,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `PREFILL_KERNELS` | `stock` (default), `hc`, `accurate` or `accurate-hc`. Managed export only for the three alternatives. |
 | `PARALLEL`, `--parallel` | 8 on `dflash2-mxfp8`, 1 otherwise. Range 1–8. To increase beyond the prepared capacity, stop and re-export with the larger value. |
 | `DFLASH_IMAGE_SLOTS` | 2 on MXFP8 DFlash2 batches, 1 on other batches. Range 1 through `PARALLEL`. Selects an export, not a runtime override. |
-| `CONTEXT`, `--context` | 262144 **shared** KV tokens (`--kv-cache-limit`), not a per-request allocation. Actual capacity depends on the prepared core and free memory. |
+| `CONTEXT`, `--context` | 393216 **shared** KV tokens (`--kv-cache-limit`), not a per-request allocation. Actual capacity depends on the prepared core and free memory. Set 262144 to free about 1.3 GiB; see the [capacity trade-off](BENCHMARKS.md#shared-kv-capacity). |
 | `FLARE_CORE`, `--core` | Explicit primary `.safetensors` path instead of the local export record. |
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
 | `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |

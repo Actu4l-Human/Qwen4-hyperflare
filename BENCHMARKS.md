@@ -2,12 +2,13 @@
 
 ## Draft, serving and model experiments on GB10
 
-The managed loopback default uses Flare 0.7.9 with Unbound and Dari, eight lanes, two image slots and eight attachment cache entries. Pair packing stays off. The December trials found different winners depending on what repeats:
+The managed loopback default uses Flare 0.7.9 with Unbound and Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
 
 - **Multi-turn reasoning:** the [0.7.9 default](#hyperflare-079-on-gb10) reused 99.96% of the prefix after removing prior reasoning, versus 0% on the 0.7.7 control. This was one run per configuration. Repeated cold requests showed no clear overall speedup.
 - **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched 0.7.9 runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
 - **Coding-agent sessions:** on the previous uncached core, the [agent preset](README.md#opt-in-agent-runtime) saved 6.76% on the repository turns but was effectively tied across the full [fixed-output replay](#fixed-output-agent-replay). The separately calibrated 1.10 draft scale, PDL and BF12 target head remain opt-in or un-promoted.
 - **Short videos:** [native temporal pairs](#temporal-frame-pairs-versus-labelled-stills) halved visual tokens on the tested clips. They use a different representation; this is not a transparent image-cache optimization.
+- **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
@@ -98,6 +99,44 @@ python3 -B tools/bench_draft_mix.py --split benchmark --receipt "$run/mix.json"
 python3 -B tools/bench_turn_retention.py --pressure 8 --receipt "$run/retention.json"
 python3 -B tools/bench_agents.py --url "$API_URL" --metrics --receipt "$run/agents.json"
 work/media/bin/python -B tools/bench_image_replay.py --mode cache --reps 3 --receipt "$run/replay.json"
+```
+
+### Shared KV capacity
+
+The default `CONTEXT` is now 393,216 shared KV tokens instead of 262,144. With the smaller budget, a 256K prompt whose reasoning budget closed had no room for its checkpoint, so Flare read the whole prompt a second time.
+
+We compared four capacities on December 23 with the signed 0.7.9 default core: Unbound with Dari, `dflash2-mxfp8`, eight lanes, two image slots, eight attachment cache entries, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Each capacity started a fresh server for each of five rounds, and the capacity order rotated between rounds. A round sends ten cold waves with fresh cache salts: one 256K prompt, 32K + 4K, two 64K + two 4K, four 64K + four 8K, and eight 16K prompts. Each wave ran once with a 64-token reasoning budget and once without one. Every prompt asks for three six-digit shelf numbers placed at 5%, 50% and 95% of a synthetic inventory. Sampling was temperature 0.7, top-p 0.95, top-k 20.
+
+| Shared KV tokens | 262,144 | 294,912 | 327,680 | **393,216** |
+|---|---:|---:|---:|---:|
+| KV cache, GiB | 3.2 | 3.5 | 3.9 | 4.5 |
+| Snapshot slots | 36 | 40 | 45 | 54 |
+| Round time, s, median [range] | 380.05 [370.70, 400.50] | 334.57 [323.47, 335.85] | 314.28 [309.54, 342.01] | **304.59 [299.87, 321.21]** |
+| Paired change, rounds faster | | −12.2%, 5/5 | −15.5%, 5/5 | **−19.8%, 5/5** |
+| One 256K prompt, budget closed, s | 92.83 [92.41, 93.04] | 47.15 [46.89, 47.27] | 46.95 [46.89, 47.02] | 46.95 [46.74, 47.20] |
+| Four 64K + four 8K, budget closed, s | 82.41 [73.63, 95.48] | 83.67 [74.59, 85.65] | 64.18 [61.59, 90.13] | **54.45 [52.94, 71.81]** |
+| Waves without a budget, s | 149.89 | 148.91 | 148.82 | 148.97 |
+| Prompt tokens read again, five rounds | 2,418,692 | 1,020,747 | 698,003 | 330,211 |
+| Ordered answers / 230 | 229 | 227 | 227 | 229 |
+| Exact answers / 230 | 224 | 221 | 223 | 223 |
+
+No run preempted KV pages or cancelled a request. The lowest `MemAvailable` fell from 65.62 to 64.25 GiB. Waves of one to four clients finished within 0.5% of the 262,144-token time; only the large prompts gained.
+
+The larger budget has a cost when several long prompts arrive with short ones. At 262,144 tokens the four 64K + four 8K wave ran at most six or seven requests at once and queued the rest, so the 8K requests finished sooner. At 393,216 all eight ran together:
+
+| Four 64K + four 8K, 8K requests | 262,144: p50 / p95, s | 393,216: p50 / p95, s |
+|---|---|---|
+| No reasoning budget | 10.38 / 12.44 | 12.99 / 16.18 |
+| 64-token budget | 18.24 / 26.72 | 22.64 / 31.28 |
+
+Set `CONTEXT=262144` if short replies during heavy long-prompt bursts matter more than finishing the burst, or if the 1.3 GiB is needed elsewhere. Exact-answer counts include sampled replies that added text after the correct numbers; the panel does not distinguish accuracy between capacities.
+
+To repeat one round, start a fresh server for each capacity and use the same seed. Rounds above used seeds 86200 through 86600:
+
+```bash
+./start.sh --context 393216
+python3 -B tools/bench_kv_capacity.py --seed 86200 --receipt work/kv-393216-86200.json
+./stop.sh
 ```
 
 ### Sharpening the proposals

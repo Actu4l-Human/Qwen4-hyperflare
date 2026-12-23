@@ -199,6 +199,12 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertNotIn('--dangerously-approve-key', cmd)
         self.assertFalse(self.state.exists())
 
+    def test_default_shared_kv_leaves_checkpoint_room_for_a_256k_prompt(self):
+        cmd = shlex.split(self.invoke(DRY_RUN='1').splitlines()[-1])
+        self.assertEqual(cmd[cmd.index('--kv-cache-limit') + 1], '393216')
+        cmd = shlex.split(self.invoke('--context', '262144', DRY_RUN='1').splitlines()[-1])
+        self.assertEqual(cmd[cmd.index('--kv-cache-limit') + 1], '262144')
+
     def test_nvme_prefix_cache_is_private_bounded_reusable_and_opt_in(self):
         self.addCleanup(self.invoke, stop=True)
         config = self.root / '.env'

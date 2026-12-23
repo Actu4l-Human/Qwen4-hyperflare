@@ -89,7 +89,7 @@ def options():
                             help='agent uses 0.7.9 and balanced scheduling, as does the default image cache')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
         parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
-        parser.add_argument('--context', default=env.get('CONTEXT', '262144'), help='shared KV token limit')
+        parser.add_argument('--context', default=env.get('CONTEXT', '393216'), help='shared KV token limit')
         parser.add_argument('--foreground', action='store_true', help='show Flare prompts and stay attached')
     parser.add_argument('--dry-run', action='store_true', help='print the plan without writing or starting anything')
     args = parser.parse_args(sys.argv[2:])
