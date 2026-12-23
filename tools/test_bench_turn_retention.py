@@ -49,6 +49,44 @@ class TurnRetentionTests(unittest.TestCase):
         self.assertEqual(row['counters']['snapshot_evictions'], 1)
         self.assertNotIn('private', json.dumps(row))
 
+    def test_final_follow_up_changes_only_the_last_request_and_its_isolated_replay(self):
+        from types import SimpleNamespace
+        calls = []
+        def sample(model, messages, salt, seed, grade, phase, turn, step, **kwargs):
+            calls.append((messages, salt, seed, grade, kwargs))
+            return {'cached_tokens': 0}, [1, 2, turn, step]
+        args = SimpleNamespace(tokens=8192, seed=7, steps=2, turns=2, pressure=0,
+                               final_question=True, thinking_budget=12)
+        fixture = [{'role': 'system', 'content': 'ledger'}, {'role': 'user', 'content': 'Which code?'}]
+        with patch.object(turns, 'fixture', return_value=(fixture, '1234567')), \
+                patch.object(turns, 'sample', side_effect=sample):
+            turns.collect(args, 'model')
+        base = [prompt for _, _, prompt in turns.history('ledger', 2, 2, 7)]
+        self.assertEqual([c[0] for c in calls[:-2]], base[:-1])
+        final, isolated = calls[-2:]
+        self.assertEqual(final[0], base[-1] + [{'role': 'user', 'content': 'Which code?'}])
+        self.assertEqual(final[0], isolated[0])
+        self.assertNotEqual(final[1], isolated[1])
+        self.assertEqual(final[2:], isolated[2:])
+        self.assertNotIn('1234567', str(final[0]))
+
+    def test_exact_answers_cannot_mask_missing_or_excess_reasoning_usage(self):
+        import io
+        import sys
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        for used, status in ((None, client.UNCHECKED), (17, client.PASS), (18, client.FAIL)):
+            rows = [dict(phase='stripped', cached_tokens=1, missed_shared_tokens=0, shared_with_previous=1,
+                         wall_s=1, counters=dict(snapshot_evictions=1, prefill_tokens=1), correct=True,
+                         reasoning_tokens=used, completion_tokens=20, has_answer=True) for _ in range(4)]
+            with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+                    patch.object(sys, 'argv', ['bench', '--receipt', str(Path(tmp) / 'out.json')]), \
+                    patch.object(client, 'endpoint', return_value='http://127.0.0.1:1'), \
+                    patch.object(turns.bp, 'preflight', return_value=('m', 8)), \
+                    patch.object(turns, 'collect', return_value=rows):
+                self.assertEqual(turns.main(), status)
+
     def test_reachable_tokens_stop_at_first_divergence(self):
         self.assertEqual(turns.reachable([1, 3, 2, 4], [1, 2, 2, 4]), 1)
         self.assertEqual(turns.reachable([1, 2], [1, 2, 3]), 2)

@@ -75,7 +75,7 @@ class RequestPolicyTest(unittest.TestCase):
             settings = send.call_args.kwargs
             self.assertEqual(settings['priority'], 'background')
             self.assertEqual((settings['max_tokens'], settings['thinking_token_budget'], settings['reasoning_effort']),
-                             (592, 512, 'low'))
+                             (593, 512, 'low'))
             self.assertNotIn('thinking_budget', settings)
 
     def test_explicit_profile_controls_the_request_not_the_prompt(self):
@@ -230,11 +230,11 @@ class RequestPolicyTest(unittest.TestCase):
     def test_effort_levels_send_the_helios_fields_and_keep_the_budget_apart_from_the_answer(self):
         for kwargs, want in (
                 (dict(effort='off'), dict(thinking=False, max_tokens=400)),
-                (dict(effort='low'), dict(thinking=True, reasoning_effort='low', thinking_token_budget=512, max_tokens=912)),
+                (dict(effort='low'), dict(thinking=True, reasoning_effort='low', thinking_token_budget=512, max_tokens=913)),
                 (dict(effort='high', thinking_budget=1500),
-                 dict(thinking=True, reasoning_effort='high', thinking_token_budget=1500, max_tokens=1900)),
+                 dict(thinking=True, reasoning_effort='high', thinking_token_budget=1500, max_tokens=1901)),
                 (dict(effort='xhigh'), dict(thinking=True, reasoning_effort='xhigh', thinking_token_budget=16384,
-                                            max_tokens=16784)),
+                                            max_tokens=16785)),
                 (dict(effort='high', thinking_budget=1500, reserve=1501),
                  dict(thinking=True, reasoning_effort='high', thinking_token_budget=1500, max_tokens=400))):
             with self.subTest(kwargs=kwargs), patch.object(client, 'chat', return_value=client.Reply()) as send:
@@ -242,6 +242,14 @@ class RequestPolicyTest(unittest.TestCase):
                 sent = send.call_args.kwargs
                 controls = {'thinking', 'reasoning_effort', 'thinking_budget', 'thinking_token_budget', 'max_tokens'}
                 self.assertEqual({k: v for k, v in sent.items() if k in controls}, want)
+
+    def test_one_answer_slot_remains_after_a_forced_close_and_overflow_fails_locally(self):
+        with patch.object(client, 'chat', return_value=client.Reply()) as send:
+            smart_client.Session(effort='low', thinking_budget=8).ask([], max_tokens=1)
+            self.assertEqual(send.call_args.kwargs['max_tokens'], 10)
+            with self.assertRaises(client.ApiError):
+                smart_client.Session(effort='low', thinking_budget=2**31 - 2).ask([], max_tokens=1)
+            self.assertEqual(send.call_count, 1)
 
     def test_invalid_effort_budget_and_reserve_are_refused_before_any_request(self):
         for kwargs in (dict(effort='medium'), dict(thinking_budget=100), dict(effort='off', thinking_budget=100),
@@ -308,7 +316,7 @@ class RequestPolicyTest(unittest.TestCase):
         with patch.object(client, 'chat', side_effect=replies) as send:
             out = smart_client.Session(effort='low', escalate=2).ask([{'role': 'user', 'content': 'q'}], max_tokens=64)
         self.assertEqual([(c.kwargs['reasoning_effort'], c.kwargs['thinking_token_budget'], c.kwargs['max_tokens'])
-                          for c in send.call_args_list], [('low', 512, 576), ('high', 2048, 2112), ('xhigh', 16384, 16448)])
+                          for c in send.call_args_list], [('low', 512, 577), ('high', 2048, 2113), ('xhigh', 16384, 16449)])
         self.assertEqual(out.content, 'done')
         self.assertEqual([(a['effort'], a['reason']) for a in out.attempts],
                          [('low', 'truncated-before-answer'), ('high', 'empty'), ('xhigh', None)])
@@ -376,8 +384,8 @@ class RequestPolicyTest(unittest.TestCase):
             out = smart_client.Session(effort='low', escalate=1, stream=True).ask([], max_tokens=16)
         self.assertEqual([(b['stream'], b['reasoning_effort'], b['thinking_token_budget'], b['max_tokens'],
                            b['chat_template_kwargs']) for b in bodies],
-                         [(True, 'low', 512, 528, {'enable_thinking': True}),
-                          (True, 'high', 2048, 2064, {'enable_thinking': True})])
+                         [(True, 'low', 512, 529, {'enable_thinking': True}),
+                          (True, 'high', 2048, 2065, {'enable_thinking': True})])
         self.assertTrue(all('thinking_budget' not in b for b in bodies))
         self.assertEqual((out.content, out.reasoning_tokens, out.non_reasoning_tokens), ('\nHi', 4, 5))
         self.assertTrue(0 < out.first_reasoning_s < out.first_visible_s <= out.last_token_s <= out.seconds)
@@ -394,9 +402,9 @@ class RequestPolicyTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), 'fine\n')
         first, second = (c.kwargs for c in send.call_args_list)
         self.assertEqual((first['reasoning_effort'], first['thinking_token_budget'], first['max_tokens'], first['stream']),
-                         ('low', 300, 340, True))
+                         ('low', 300, 341, True))
         self.assertEqual((second['reasoning_effort'], second['thinking_token_budget'], second['max_tokens']),
-                         ('high', 300, 340))
+                         ('high', 300, 341))
         self.assertIn('total requests 2', err.getvalue())
         self.assertIn('reason truncated-before-answer', err.getvalue())
         for argv in (['--effort', 'low', '--profile', 'balanced'], ['--thinking-budget', '5'],

@@ -215,6 +215,7 @@ class ReceiptTests(unittest.TestCase):
             receipt = Path(directory) / 'never-written.json'
             for extra in (['--url', 'http://127.0.0.1.example'], ['--url', 'http://127.0.0.2@127.0.0.1'],
                           ['--url', 'http://127.0.0.1', '--max-tokens', '2048'],
+                          ['--url', 'http://127.0.0.1', '--max-tokens', '2049'],
                           ['--url', 'http://127.0.0.1', '--effort', 'off', '--thinking-budget', '2048']):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit) as failure:
                     loop.main(['--receipt', str(receipt), *extra])

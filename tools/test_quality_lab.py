@@ -14,7 +14,7 @@ class ReasoningTest(unittest.TestCase):
         for name, (effort, limit) in lab.PROFILES.items():
             for seed in (None, 107):
                 opts = lab.options(name, seed, 512)
-                self.assertEqual(opts['max_tokens'], 512 + limit)
+                self.assertEqual(opts['max_tokens'], 513 + limit if limit else 512)
                 self.assertEqual(opts['thinking'], bool(limit))
                 self.assertEqual(opts.get('thinking_token_budget', 0), limit)
                 self.assertEqual(opts.get('reasoning_effort'), effort)

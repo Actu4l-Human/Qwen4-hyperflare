@@ -290,7 +290,7 @@ def main(argv=None):
     p.add_argument('--profile', choices=[*ROUTERS, *PROFILES], help='default: auto')
     p.add_argument('--effort', choices=EFFORTS, help='fixed reasoning effort instead of a profile')
     p.add_argument('--thinking-budget', type=int, metavar='TOKENS',
-                   help='reasoning cap for --effort low, high or xhigh; the answer allowance is added to it')
+                   help='reasoning cap; Helios also gets one slot for the close plus the answer allowance')
     p.add_argument('--escalate', type=int, choices=range(MAX_ESCALATIONS + 1), default=0,
                    help='extra attempts at higher effort after an empty or reasoning-only reply; explicit cap is kept')
     p.add_argument('--stream', action='store_true', help='measure first reasoning/answer times; print the buffered reply')

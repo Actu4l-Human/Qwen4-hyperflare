@@ -1135,8 +1135,7 @@ def _cli() -> int:
     p.add_argument("--think", action="store_true", help="enable thinking (the template's default effort)")
     p.add_argument("--effort", choices=EFFORTS, help="reasoning effort; off disables thinking, others enable it")
     p.add_argument("--thinking-budget", type=int, metavar="TOKENS",
-                   help="cap the reasoning at this many tokens (sent as thinking_token_budget); separate from, and "
-                        "below, --max-tokens, which counts reasoning and answer together")
+                   help="cap reasoning; leave at least two slots in --max-tokens for the close and answer")
     p.add_argument("--max-tokens", type=int, default=512, help="total generation limit, including all reasoning and controls")
     add_sampling_arguments(p)
     p.add_argument("--cache-session", metavar="FILE", help="reuse a private prefix namespace, not a transcript")
@@ -1156,8 +1155,8 @@ def _cli() -> int:
         p.error(str(exc))
     if not a.effort:
         reasoning.pop("reasoning_effort", None)   # --think alone leaves the effort to the template
-    if a.thinking_budget is not None and a.thinking_budget >= a.max_tokens:
-        p.error("--thinking-budget must be below --max-tokens, which counts reasoning and answer together")
+    if a.thinking_budget is not None and a.thinking_budget + 1 >= a.max_tokens:
+        p.error("--max-tokens must leave room after --thinking-budget for both the reasoning close and an answer")
     reasoning.pop("thinking")
     content = media_input.local_content(a, a.message)
     messages = [{"role": "user", "content": content}]

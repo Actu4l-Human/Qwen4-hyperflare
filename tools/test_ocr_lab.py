@@ -289,7 +289,7 @@ class Receipt(unittest.TestCase):
             self.assertEqual(settings['thinking_token_budget'], 512)
             self.assertEqual(settings['response_format']['json_schema']['schema'],
                              {'type': 'array', 'items': {'type': 'string'}})
-        self.assertEqual(self.doc()['settings']['max_tokens'], 1024 + 512)
+        self.assertEqual(self.doc()['settings']['max_tokens'], 1024 + 512 + 1)
 
     def test_local_misread_does_not_fail_a_perfect_model(self):
         status = self.run_tool(['--receipt', str(self.receipt), '--methods', 'whole', '--tesseract'],

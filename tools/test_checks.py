@@ -373,6 +373,23 @@ class ThinkCheckTest(unittest.TestCase):
                 self.assertEqual(code, client.UNCHECKED if field.startswith("no_") else client.FAIL, out)
                 self.assertNotIn("thinkcheck: PASS", out)
 
+    def test_large_unchecked_budget_does_not_hide_a_smaller_ignored_budget(self):
+        code, out = self.verdict(['--budgets', '8,512'], budget_ignored=True)
+        self.assertEqual(code, client.FAIL, out)
+        self.assertIn('FAIL budget 8', out)
+        self.assertIn('UNCHECKED budget 512', out)
+
+    def test_independent_budget_checks_do_not_require_deterministic_sampling(self):
+        args = ['--budget-only', '--budgets', '8']
+        code, out = self.verdict(args, no_hash=True, reasoning_changed=True)
+        self.assertEqual(code, client.PASS, out)
+        self.assertNotIn('replies match', out)
+        for error in ('truncated', 'negative_count', 'budget_ignored', 'empty_answer'):
+            code, out = self.verdict(args, **{error: True})
+            self.assertEqual(code, client.FAIL, out)
+        code, out = self.verdict(args, no_count=True)
+        self.assertEqual(code, client.UNCHECKED, out)
+
     def test_a_model_that_never_thinks_past_the_budget_is_unchecked(self):
         code, out = self.verdict(never_thinks=True)
         self.assertEqual(code, client.UNCHECKED, out)

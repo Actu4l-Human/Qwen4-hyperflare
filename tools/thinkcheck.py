@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
 """thinking_token_budget: the reply stops thinking at the budget and still answers.
 
-Usage: tools/thinkcheck.py [--budgets 8,32,128]
-API_URL / PORT / MODEL / API_KEY as in client.py. Greedy, thinking on, one fixed arithmetic question.
+Usage: tools/thinkcheck.py [--budgets 8,32,128] [--budget-only]
+API_URL / PORT / MODEL / API_KEY as in client.py. One fixed arithmetic question.
+Use --budget-only on sampled servers to check both response formats without requiring identical tokens.
 
 The server cuts the thinking at the budget's token with a closing sequence and decodes the answer on from there, so a
 budgeted reply may report up to one reasoning token more than the budget (the cut itself).
 Checks:
-  1. free:    without a budget the model thinks longer than the largest budget. If it does not, no budget below can
-              be shown to bind, and the result is UNCHECKED.
+  1. free:    a budget that the uncapped reply did not exceed (including the close) is UNCHECKED.
   2. budget:  for each budget, usage.completion_tokens_details.reasoning_tokens is at most budget + 1, the reply has
               an answer after the thinking, and it stopped by itself.
-  3. stream:  the same request streamed returns the same tokens, text, reasoning text, finish reason and token counts.
+  3. stream:  repeat the budget check on SSE. By default also require exact token and text parity.
   4. off:     with thinking off, a budget leaves the reply without reasoning.
-The evidence is each reply's reasoning and completion token counts and, for the whole and the streamed reply, its
-token hash. A count or hash the server does not report leaves that comparison UNCHECKED, never passed. What cannot be
-right is a FAIL whatever else is missing: a count that is not a non-negative whole number, reasoning tokens outside
-the completion tokens, text in a reply that counts no tokens for it, and a streamed reply that disagrees with the whole
-one.
+The evidence is each reply's reasoning and completion token counts and, in parity mode, its token hash.
+Missing evidence leaves that comparison UNCHECKED. Invalid counts, empty answers and (in parity mode)
+a mismatch between whole and streamed replies fail the check.
 Exit 0 all pass, 1 any fails, 2 could not run, 3 unchecked.
 """
 import argparse
@@ -68,13 +66,14 @@ def count_problem(r: client.Reply):
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--budgets", default="8,32,128", help="thinking budgets to try, in tokens")
+    p.add_argument("--budget-only", action="store_true", help="check JSON and SSE independently, without token parity")
     a = p.parse_args()
     try:
         budgets = sorted({int(b) for b in a.budgets.split(",")})
     except ValueError:
         raise client.ApiError(f"--budgets takes whole numbers separated by commas, not {a.budgets!r}") from None
-    if not budgets or budgets[0] < 1:
-        raise client.ApiError("--budgets needs positive numbers")
+    if not budgets or budgets[0] < 1 or budgets[-1] > client.MAX_OUTPUT_TOKENS // 4:
+        raise client.ApiError("--budgets needs positive numbers that fit the uncapped comparison limit")
     failed, unchecked = [], []
 
     def fail(why):
@@ -85,7 +84,25 @@ def main() -> int:
         unchecked.append(why)
         print("UNCHECKED " + why, flush=True)
 
-    free = client.chat(ASK, max_tokens=max(1024, 4 * budgets[-1]), thinking=True)
+    def check_reply(label, reply, budget):
+        problem = count_problem(reply)
+        n = reply.reasoning_tokens
+        if problem:
+            fail(f"{label}: {problem}")
+        elif n is not None and n > budget + 1:
+            fail(f"{label}: {n} reasoning tokens, more than the budget allows")
+        elif not reply.content.strip() or reply.tool_calls:
+            fail(f"{label}: no answer after the thinking (finish {reply.finish_reason})")
+        elif reply.finish_reason != "stop":
+            fail(f"{label}: finish {reply.finish_reason!r}, not 'stop'")
+        elif missing(reply):
+            uncheck(f"{label}: the reply reports no {missing(reply)}")
+        else:
+            print(f"  {label}: {n} reasoning tokens, {reply.completion_tokens} total, visible answer")
+
+    sampling = dict(seed=4321, temperature=0.7, top_p=0.95, top_k=20) if a.budget_only else {}
+    total = max(1024, 4 * budgets[-1])
+    free = client.chat(ASK, max_tokens=total, thinking=True, **sampling)
     problem, used = count_problem(free), number(counts(free)[1])
     if problem:
         fail(f"free: {problem}")
@@ -93,35 +110,22 @@ def main() -> int:
         print(f"UNCHECKED free: the reply reports no {missing(free)}, so no budget can be shown to bind")
         print("thinkcheck: UNCHECKED", flush=True)
         return client.UNCHECKED
-    elif used <= budgets[-1] + 1:
-        print(f"UNCHECKED free: without a budget the model thought for {used} tokens, not more than the largest budget "
-              f"{budgets[-1]}; no budget can be shown to bind")
-        print("thinkcheck: UNCHECKED", flush=True)
-        return client.UNCHECKED
     else:
         print(f"  free: {used} reasoning tokens without a budget")
 
     for budget in budgets:
-        settings = dict(max_tokens=1024, thinking=True, thinking_token_budget=budget)
+        if used is None or used <= budget + 1:
+            uncheck(f"budget {budget}: uncapped reasoning ({used}) did not exceed the budget plus close")
+            continue
+        settings = dict(max_tokens=total, thinking=True, thinking_token_budget=budget, **sampling)
         whole = client.chat(ASK, **settings)
-        completion, reasoning = counts(whole)
-        n = number(reasoning)
-        problem = count_problem(whole)
-        if problem:
-            fail(f"budget {budget}: {problem}")
-        elif n is None or number(completion) is None:
-            uncheck(f"budget {budget}: the reply reports no {missing(whole)}, so the budget cannot be judged")
-        elif n > budget + 1:
-            fail(f"budget {budget}: {n} reasoning tokens, more than the budget allows")
-        elif not whole.content.strip():
-            fail(f"budget {budget}: no answer after the thinking (finish {whole.finish_reason}, {n} reasoning tokens)")
-        elif whole.finish_reason != "stop":
-            fail(f"budget {budget}: finish {whole.finish_reason!r}, not 'stop'")
-        else:
-            print(f"  budget {budget}: {n} reasoning tokens, then an answer of {number(completion) - n} tokens")
+        check_reply(f"budget {budget}", whole, budget)
         streamed = client.chat(ASK, stream=True, **settings)
+        check_reply(f"budget {budget} streamed", streamed, budget)
+        if a.budget_only:
+            continue
+        completion, reasoning = counts(whole)
         s_completion, s_reasoning = counts(streamed)
-        problem = count_problem(streamed)
         differ = []
         if whole.token_sha and streamed.token_sha and whole.token_sha != streamed.token_sha:
             differ.append("tokens")
@@ -135,17 +139,12 @@ def main() -> int:
             differ.append(f"{s_reasoning} against {reasoning} reasoning tokens")
         if s_completion is not None and completion is not None and s_completion != completion:
             differ.append(f"{s_completion} against {completion} completion tokens")
-        if problem:
-            fail(f"budget {budget}: the streamed reply {problem}")
-        elif differ:
+        if differ:
             fail(f"budget {budget}: the streamed reply differs from the whole one ({'; '.join(differ)})")
         elif not (whole.token_sha and streamed.token_sha):
             uncheck(f"budget {budget}: missing whole or streamed token hash")
-        elif s_reasoning is None or s_completion is None:
-            uncheck(f"budget {budget}: the replies agree, but the streamed reply reports no {missing(streamed)}, "
-                    "so the counts are not compared")
 
-    off = client.chat(ASK, max_tokens=64, thinking=False, thinking_token_budget=budgets[0])
+    off = client.chat(ASK, max_tokens=64, thinking=False, thinking_token_budget=budgets[0], **sampling)
     problem = count_problem(off)
     if problem:
         fail(f"off: {problem}")
@@ -162,8 +161,9 @@ def main() -> int:
     if unchecked:
         print(f"thinkcheck: UNCHECKED ({len(unchecked)})", flush=True)
         return client.UNCHECKED
-    print(f"thinkcheck: PASS: budgets {', '.join(map(str, budgets))} bind (free thinking used {used} tokens); "
-          "whole and streamed replies match", flush=True)
+    evidence = 'JSON and SSE stayed within limits' if a.budget_only else 'whole and streamed replies match'
+    print(f"thinkcheck: PASS: budgets {', '.join(map(str, budgets))} (free thinking used {used} tokens); "
+          f"{evidence}", flush=True)
     return client.PASS
 
 

@@ -77,11 +77,13 @@ class Conversation:
                                                           excerpt_only=excerpt_only, budget=budget, embed=embed)
         return self.ask(messages[0]['content'], **options), selection
 
-    def submit_tools(self, results, **options):
-        """Continue with caller-supplied text keyed by every outstanding tool call ID."""
+    def submit_tools(self, results, *, follow_up=None, **options):
+        """Send all outstanding results and an optional user question in a single request."""
         if not isinstance(results, dict):
             raise client.ApiError('tool results must map call IDs to text')
-        return self._turn(None, results, options)
+        if follow_up is not None and (not isinstance(follow_up, str) or not follow_up.strip()):
+            raise client.ApiError('follow_up must be nonempty text')
+        return self._turn(follow_up, results, options)
 
     def _assistant(self, reply):
         if not reply.tool_calls:
@@ -115,7 +117,9 @@ class Conversation:
             elif results is not None:
                 raise client.ApiError('no tool calls pending')
             else:
-                turns = [{'role': 'user', 'content': content}]
+                turns = []
+            if content is not None:
+                turns.append({'role': 'user', 'content': content})
             if self._tools is not None:
                 options['tools'] = self._tools
             history = [*self._messages, *turns]

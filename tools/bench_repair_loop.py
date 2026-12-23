@@ -221,8 +221,8 @@ def main(argv=None):
     budget = args.thinking_budget
     if budget is None and args.effort != 'off':
         budget = 2048
-    if not 1 <= args.max_tokens <= MAX_OUTPUT_TOKENS or (budget is not None and not 0 < budget < args.max_tokens):
-        parser.error('--max-tokens must be positive and greater than the selected thinking budget')
+    if not 1 <= args.max_tokens <= MAX_OUTPUT_TOKENS or (budget is not None and not 0 < budget < args.max_tokens - 1):
+        parser.error('--max-tokens must be positive and leave room for the reasoning close and an answer')
     try:
         reasoning = wire_reasoning(args.effort, budget)
     except ValueError as error:

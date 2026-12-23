@@ -117,7 +117,8 @@ def reasoning(profile, answer_tokens, *, reserve=0, effort=None, budget=None):
     cap = settings.get('thinking_token_budget', 0)
     if reserve and cap and reserve <= cap:
         raise ValueError('legacy reserve must have room for the reasoning close')
-    total = answer_tokens if reserve else answer_tokens + cap
+    # Helios injects one more completion token when it closes reasoning at the cap.
+    total = answer_tokens if reserve or not cap else answer_tokens + cap + 1
     if total > MAX_OUTPUT_TOKENS:
         raise ValueError('combined generation limit cannot exceed 2147483647 tokens')
     settings['max_tokens'] = total

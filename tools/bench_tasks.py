@@ -551,8 +551,8 @@ def main(argv=None):
     budgets = {tier: None if tier == 'off' else getattr(args, tier + '_budget') for tier in TIERS if tier in tiers}
     active = [budget for budget in budgets.values() if budget is not None]
     if (not 1 <= args.max_tokens < (1 << 31) or active != sorted(set(active))
-            or any(not 0 < budget < args.max_tokens for budget in active)):
-        p.error('selected thinking budgets must be positive, strictly ascending, and below --max-tokens')
+            or any(not 0 < budget < args.max_tokens - 1 for budget in active)):
+        p.error('selected thinking budgets must be positive, strictly ascending and leave room for a close and answer')
     if not 0 <= args.seed < (1 << 64) or args.reps < 1 or not math.isfinite(args.timeout) or not 0 < args.timeout <= 86400:
         p.error('--seed must be an unsigned 64-bit integer; --reps and --timeout must be positive (timeout <= 86400 s)')
     if args.suite == 'repairs' and args.public:

@@ -48,7 +48,9 @@ Keep the same account and `STATE_DIR` for all three scripts. Its default is `~/.
 
 ### Reasoning controls
 
-Both clients accept `--effort off|low|high|xhigh`. The plain client's `--max-tokens` is a **total** ceiling. `--thinking-budget` sets the separate positive `thinking_token_budget` inside that ceiling. A cap is not a request to spend that many tokens. In the smart client, `--answer-tokens` is added to the reasoning allowance; leave `--reserve` at zero on Helios.
+Both clients accept `--effort off|low|high|xhigh`. The plain client's `--max-tokens` is a **total** ceiling. With `--thinking-budget`, leave at least two more tokens for the reasoning close and the start of the answer. Allow more for a complete reply. A cap does not force the model to think that long.
+
+On Helios, the smart client adds one slot for the reasoning close to `--thinking-budget` plus `--answer-tokens` when thinking is enabled. Leave `--reserve` at zero. For example, a cap of 32 and an answer allowance of 8 give a total of 41. The answer allowance includes end-of-turn tokens.
 
 ```bash
 python3 tools/client.py --stream --effort high --thinking-budget 512 --max-tokens 1024 'Explain why the tests fail.'
@@ -56,6 +58,8 @@ python3 tools/smart_client.py --stream --effort low --escalate 1 --answer-tokens
 ```
 
 `--stream` measures first visible text separately from reasoning; the clients buffer output. Non-reasoning tokens include control tokens. Escalation is opt-in: the smart client may make up to two additional higher-effort requests if it gets no answer, or a Python caller's `check(reply)` rejects a completed answer. It does not retry a tool call, a partial visible answer stopped at the limit, or a transport error. An explicit cap holds on each attempt. Use `smart_client.spent(reply)` for the cost of the **whole** chain.
+
+Use `python3 tools/thinkcheck.py --budget-only --budgets 8,32` to check reasoning limits in JSON and streaming replies without requiring identical sampled text. A cap too large to test against the uncapped reply is reported as `UNCHECKED` without skipping smaller caps. This checks token counts and a visible answer, not arithmetic accuracy.
 
 ### Check the sampler before timing or grading
 
@@ -419,6 +423,10 @@ print(second.content, second.cached_tokens)
 ```
 
 Unless you [explicitly resume a private namespace](#reuse-a-private-prefix-across-restarts), each conversation has its own cache salt. It rejects a change of endpoint, credential or model after binding. `chat.messages` is a detached snapshot. Only complete visible answers or valid tool proposals are retained, not private reasoning, failed attempts or truncated answers. Supply `tools=[...]` at creation. When `reply.tool_calls` is nonempty, validate and handle the calls yourself, then call `chat.submit_tools({call_id: result_text, ...})` with one result per pending ID. The client never executes tools. Use separate conversations for parallel callers. Discard the object when finished or to start over. `Session.ask(messages, ...)` remains stateless.
+
+If a long tool history encourages the model to repeat a previous status message, supply the final question alongside the last results. For example, `chat.submit_tools(results, follow_up="Which shelf holds the item? Return only the shelf number.")` sends one request. The question is a user message, separate from the tool data. It does not disable further tool calls. Use only caller-supplied instructions here, never a tool's output.
+
+To measure this effect, repeat `tools/bench_turn_retention.py` with the same seed and a new receipt, adding `--final-question`. Only the last graded prompt and its isolated replay gain the question. The default transcript stays unchanged. `--thinking-budget` sets the cap for graded requests within the fixed 96-token total.
 
 ### Locality for code edits
 

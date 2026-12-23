@@ -29,7 +29,7 @@ class WorkflowTests(unittest.TestCase):
                              ('extended', 1024), ('reasoning', 2048)]:
             with self.subTest(profile=profile):
                 self.assertEqual(lab.options(profile, 7, 37, reserve=2050)['max_tokens'], 37)
-                self.assertEqual(lab.options(profile, None, 37)['max_tokens'], cap+37)
+                self.assertEqual(lab.options(profile, None, 37)['max_tokens'], cap + 38 if cap else 37)
                 if cap:
                     with self.assertRaises(ValueError):
                         rp.reasoning(profile, 37, reserve=cap)

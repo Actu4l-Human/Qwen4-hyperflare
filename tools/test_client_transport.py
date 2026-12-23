@@ -362,6 +362,7 @@ class TransportTest(unittest.TestCase):
     def test_cli_rejects_a_budget_without_room_for_an_answer(self):
         for argv in (['--thinking-budget', '1'], ['--think', '--effort', 'off'], ['--think', '--thinking-budget', '0'],
                      ['--effort', 'low', '--thinking-budget', '8', '--max-tokens', '8'],
+                     ['--effort', 'low', '--thinking-budget', '8', '--max-tokens', '9'],
                      ['--max-tokens', '0'], ['--max-tokens', str(2 ** 31)]):
             with self.subTest(argv=argv), patch.object(sys, 'argv', ['client.py', *argv, 'q']), \
                     patch.object(sys, 'stderr', io.StringIO()):

@@ -280,6 +280,14 @@ class CLITests(unittest.TestCase):
             send.assert_not_called()
             self.assertFalse(receipt.exists())
 
+    def test_forced_reasoning_close_cannot_use_the_last_output_slot(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            path = Path(tmp) / 'unused.json'
+            with self.assertRaises(SystemExit):
+                bench.main(['--url', 'http://127.0.0.1:1', '--model', 'local', '--tiers', 'low',
+                            '--low-budget', '8', '--max-tokens', '9', '--receipt', str(path)])
+            self.assertFalse(path.exists())
+
     def test_off_low_high_xhigh_use_matched_inputs_and_redact_server_text(self):
         requests = []
         private = 'RESPONSE_MUST_NOT_APPEAR_IN_RECEIPT'

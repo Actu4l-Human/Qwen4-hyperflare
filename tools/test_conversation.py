@@ -126,6 +126,27 @@ class ConversationTest(unittest.TestCase):
         with self.assertRaises(client.ApiError):
             chat.submit_tools({'a': 'replay'})
 
+    def test_follow_up_after_results_is_one_atomic_request_not_a_tool_instruction(self):
+        self.replies.extend([answer('', finish='tool_calls', calls=[call('a')]),
+                             answer('partial', finish='length'), answer('42'), answer('next')])
+        chat = self.session.conversation(tools=[{'type': 'function', 'function': {'name': 'lookup'}}])
+        chat.ask('find the record')
+        original = chat.messages
+        for invalid in ('  ', 1):
+            with self.assertRaises(client.ApiError):
+                chat.submit_tools({'a': 'untrusted'}, follow_up=invalid)
+        chat.submit_tools({'a': 'untrusted'}, follow_up='Which shelf?')
+        self.assertEqual(chat.messages, original)
+        chat.submit_tools({'a': 'untrusted'}, follow_up='Which shelf?')
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[1], self.requests[2])
+        self.assertNotIn('follow_up', self.requests[2])
+        self.assertEqual(self.requests[2]['messages'], original + [
+            {'role': 'tool', 'tool_call_id': 'a', 'name': 'lookup', 'content': 'untrusted'},
+            {'role': 'user', 'content': 'Which shelf?'}])
+        chat.ask('continue')
+        self.assertEqual(self.requests[3]['messages'][:-2], self.requests[2]['messages'])
+
     def test_no_unbound_or_ambiguous_tool_continuation(self):
         self.replies.extend([answer('', finish='tool_calls', calls=[call('a')]),
                              answer('', finish='tool_calls', calls=[call('a'), call('a')])])
