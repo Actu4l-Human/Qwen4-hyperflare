@@ -509,7 +509,15 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                 self.assertIn(f'{rev}-ple-{dtype}', trial.stdout)
                 self.assertIn(f'core-{target}-{dtype}-dflash2-mxfp8-dari-batch-packed-images2.path', trial.stdout)
                 self.assertNotIn(MODEL, trial.stdout)
+        v2 = self.prepare(**opts, QWEN4_TARGET='unbound-v2')
+        self.assertEqual(v2.returncode, 0, v2.stderr)
+        self.assertIn(f'{MODEL}@95721525dade08e7b8de950ffc2bbf4525b99715', v2.stdout)
+        # Same managed exporter and automatic attachment cache as v1.4, but its own core record.
+        self.assertIn('exporter-0.7.9-multi-vision/', v2.stdout)
+        self.assertIn('core-unbound-v2-fp8-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path', v2.stdout)
+        self.assertNotIn(f'{MODEL}@{REV}', v2.stdout)
         for invalid in (dict(QWEN4_TARGET='latest'), dict(QWEN4_TARGET='chiseled', PLE_DTYPE='auto'),
+                        dict(QWEN4_TARGET='unbound-v2', PLE_DTYPE='bf16'),
                         dict(QWEN4_TARGET='swift', MODEL_REVISION=REV), dict(PLE_DTYPE='bf16')):
             self.assertNotEqual(self.prepare(**opts, **invalid).returncode, 0)
         self.assertNotEqual(self.prepare(DRY_RUN='1', QWEN4_TARGET='swift').returncode, 0)

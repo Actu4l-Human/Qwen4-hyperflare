@@ -32,12 +32,19 @@ _VISION_PATCHES = {
     'hyperflare-vision-embeddings.patch': 'e6734ec308996e111c26b8ca00173d4e220074c9e3ec641f0c8ce9501f5e02e6',
     'hyperflare-multi-vision.patch': '45ca058805577f172a1fa6f7b6667e4e43e4e58302347d5fe85c72b0020c5e72',
     'hyperflare-retention.patch': 'ddc76e4d0614eec2c4f1f0a3a510d2c8461d3603250c4867e09a8c6e95ecc79a',
+    # Upstream PRs #1266, #1288, #1320 and #1270, rebased onto the three local patches above.
+    'hyperflare-pr1266-shared-snapshot-pages.patch': 'ee09c998efcf743a07fae68ae0ee64f1c849fc8f97f305aba3e644426a54b4ba',
+    'hyperflare-pr1288-speculative-occupancy-costs.patch':
+        '1a8d3533ea6b5164c2d651deecab72913ac173f09d56f7ebc8c009770c7a8546',
+    'hyperflare-pr1320-vision-slot-release.patch': 'e5fd0cabcb1d07e8f30339fb1ca37a596a65a8ec76118900e01c205908d5bc17',
+    'hyperflare-pr1270-divergence-checkpoints.patch': 'a8c3ecde7e0d7605c2b50c2b66701864bcb9e06cfc59a41f1367b8c77ed6f8d1',
 }
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
     'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
     'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
-    _VISION_RUNTIME: ('flare-0.7.9-vision', '0.7.9'),
+    # The help text cannot tell patch sets apart; a new patch set needs a new directory.
+    _VISION_RUNTIME: ('flare-0.7.9-vision-2', '0.7.9'),
 }
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
@@ -194,7 +201,8 @@ def build_vision_runtime(stage, lock_fd):
     run('git', '-C', source, 'checkout', '-q', '--detach', _VISION_REVISION)
     for name in _VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
-    print('[setup] Building Flare 0.7.9 with attachment vision cache and turn retention. This can take a while.', flush=True)
+    print('[setup] Building Flare 0.7.9 with attachment vision cache, turn retention and four upstream scheduler '
+          'fixes. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
     return stage / 'target/release/flare'

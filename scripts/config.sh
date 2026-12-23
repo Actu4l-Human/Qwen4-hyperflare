@@ -56,6 +56,11 @@ case $QWEN4_TARGET in
     export PINNED_REVISION=2925ce097da1f7840a408eb57cc64f5460ef07f2
     [[ ${PLE_DTYPE:-fp8} == fp8 ]] || die 'Unbound ships an FP8 embedding table; unset PLE_DTYPE'
     export PLE_DTYPE=fp8 ;;
+  unbound-v2)
+    export PINNED_MODEL=nokeepai/Qwen4-35B-A3B-Unbound-NVFP4
+    export PINNED_REVISION=95721525dade08e7b8de950ffc2bbf4525b99715
+    [[ ${PLE_DTYPE:-fp8} == fp8 ]] || die 'Unbound ships an FP8 embedding table; unset PLE_DTYPE'
+    export PLE_DTYPE=fp8 ;;
   chiseled)
     export PINNED_MODEL=WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4
     export PINNED_REVISION=ade21818ea2487f9bd35a4e44319e41ca0474487 ;;
@@ -101,6 +106,9 @@ case $QWEN4_TARGET in
     esac ;;
   *) die 'unsupported QWEN4_TARGET; see .env.example' ;;
 esac
+# Both Unbound NVFP4 releases share one ModelOpt layout, so they share recipes and the managed exporter.
+unbound_layout=0
+if [[ $QWEN4_TARGET == unbound || $QWEN4_TARGET == unbound-v2 ]]; then unbound_layout=1; fi
 export PLE_DTYPE=${PLE_DTYPE:-bf16}
 [[ $PLE_DTYPE == bf16 || $PLE_DTYPE == fp8 || $QWEN4_TARGET == eidonix ]] || die 'PLE_DTYPE must be bf16 or fp8'
 export PREFILL_KERNELS=${PREFILL_KERNELS:-stock}
@@ -236,7 +244,7 @@ fi
 # resolves --parallel and --core later, so keep the singleton marker intact.
 export QWEN4_AUTO_VISION=0
 if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
-      -z $recipe_variant && $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 &&
+      -z $recipe_variant && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
       $DFLASH_DRAFTER == dari && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
@@ -268,7 +276,7 @@ elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 fi
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
-  [[ $QWEN4_TARGET == unbound && ( $FLARE_PROFILE == dflash2 || $FLARE_PROFILE == dflash2-mxfp8 ) &&
+  [[ $unbound_layout == 1 && ( $FLARE_PROFILE == dflash2 || $FLARE_PROFILE == dflash2-mxfp8 ) &&
      $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned && $PREFILL_KERNELS == stock ]] ||
     die 'TARGET_HEAD_QUANTIZATION=bf12 requires Unbound with dflash2 or dflash2-mxfp8, FP8 KV, pinned b12x and stock prefill'
   [[ -z $recipe_variant || $recipe_variant == multi-vision ]] ||
@@ -279,7 +287,7 @@ if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
   fi
   variant_suffix+="-bf12"
 elif [[ -n $variant_suffix ]]; then
-  [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
+  [[ $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
@@ -288,7 +296,7 @@ elif [[ $recipe_variant == multi-vision ]]; then
   [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
   [[ $PREFILL_KERNELS == stock ]] || die "$recipe_variant requires PREFILL_KERNELS=stock"
   extended_exporter=exporter-0.7.9-multi-vision
-elif [[ $QWEN4_TARGET != unbound || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
+elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
   [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
     die 'extended recipes require DFlash2 with B12X_PROFILE=pinned and FP8 KV'
   extended_exporter=exporter-next

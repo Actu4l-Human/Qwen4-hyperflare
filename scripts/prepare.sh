@@ -149,8 +149,8 @@ download() {
 }
 
 checkpoint_view() {
-  if [[ $QWEN4_TARGET == unbound ]]; then
-    "$launcher_python" -I scripts/qwen4_view.py "$@"
+  if [[ $QWEN4_TARGET == unbound || $QWEN4_TARGET == unbound-v2 ]]; then
+    "$launcher_python" -I scripts/qwen4_view.py --checkpoint "$QWEN4_TARGET" "$@"
   elif [[ $QWEN4_TARGET == eidonix || $QWEN4_TARGET == nvidia ]]; then
     "$launcher_python" -IB "scripts/qwen4_$QWEN4_TARGET.py" "$@"
   else

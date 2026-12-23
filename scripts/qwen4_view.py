@@ -66,6 +66,16 @@ UNBOUND_SHARDS = {
     "model-00010-of-00011.safetensors": ("324ca5876e10a91ceac049c24cd3a65215cc56585dca4e4dff460752accc5c03", 4783456968),
     "model-00011-of-00011.safetensors": ("367f88bb517355a26207ba4414cec3eca215340f5c0816bf7f2e21a9f29dade5", 1620050576),
 }
+# v2.0 republishes shards 6-10 (routed experts and vision); every other file is byte-identical to v1.4:
+# https://huggingface.co/api/models/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/95721525dade08e7b8de950ffc2bbf4525b99715
+UNBOUND_V2_SHARDS = {
+    **UNBOUND_SHARDS,
+    "model-00006-of-00011.safetensors": ("1595598851aaa95da464341dae3a34340a775388f4ddddccdaea2e59a481f825", 5001858756),
+    "model-00007-of-00011.safetensors": ("eb2298bf052f5d806f46d226696b761a40dd1f8f9402183b49c93712c193f3b8", 5003655704),
+    "model-00008-of-00011.safetensors": ("42261820f1add397d57cccbaf6d90c1f59ed19a9b8ae0b6de4e6e929cf8deb5a", 4985053736),
+    "model-00009-of-00011.safetensors": ("807c171947477ebf7ef2a444bfbd480fdb5cbb2b505fbfe8d67f353fcc45e81c", 5003360472),
+    "model-00010-of-00011.safetensors": ("492b3d90b2c493616af9ac3ae2828004dde1a63007e27e755129f56697d3f6f1", 4783456968),
+}
 # Byte-identical at both revisions, including the template's line endings. Never load repository Python.
 COMMON_ASSETS = {
     "preprocessor_config.json": ("87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b", 476),
@@ -98,6 +108,7 @@ MANIFESTS = {
         **COMMON_ASSETS,
     }),
 }
+MANIFESTS["unbound-v2"] = Pins(UNBOUND_V2_SHARDS, MANIFESTS["unbound"].assets)
 # SHA-256 of the complete normalized manifest, measured from the verified
 # source files. Never trust the cache to supply its own weight checksums.
 NORMALIZED_MANIFESTS = {

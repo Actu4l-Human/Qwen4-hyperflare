@@ -162,7 +162,9 @@ def options():
     if args.attachments:
         suffix += '-vision'
     args.runtime_component = f'runtime{suffix}'
-    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / f'flare{suffix}' / 'flare')
+    # Must match qwen4_setup.RUNTIMES: each vision-runtime patch set gets its own directory.
+    install = f'flare{suffix}-2' if args.attachments else f'flare{suffix}'
+    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / install / 'flare')
     args.trust_store = env.get('FLARE_TRUST_STORE')
     if args.managed and not args.trust_store:
         args.trust_store = str(Path(env['STATE_DIR']) / 'trust.toml')
