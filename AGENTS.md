@@ -4,7 +4,7 @@
 
 `Qwen4-hyperflare` prepares, locally signs, serves, and benchmarks **Qwen4-35B-A3B-Unbound-NVFP4** (and pinned alternative Qwen4 checkpoints/adapters) on a single **NVIDIA DGX Spark (GB10 / SM121, Ubuntu `aarch64`, Python 3.12)** using **NVIDIA Hyperflare** (`Ignition` for core export and native Rust `flare` for OpenAI-compatible serving on `127.0.0.1:8888/v1`).
 
-The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and a managed Flare 0.7.7 build supporting an 8-entry scoped per-attachment vision embedding cache.
+The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and a managed Flare 0.7.9 build with stacked turn retention and an 8-entry scoped per-attachment vision embedding cache, exported by Ignition 0.7.9 (`--no-gpu-kv-codec`).
 
 ## Directory & File Map
 
@@ -20,7 +20,8 @@ The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pair
   - `qwen4_view.py`, `qwen4_convert.py`, `qwen4_bf16.py`, `qwen4_merge.py`, `qwen4_nvidia.py`, `qwen4_eidonix.py`, `qwen4_swift.py` — hash-verified checkpoint view builders and format/adapter converters (never execute remote model-repo Python or mutate raw Hugging Face snapshots).
 - `patches/` — pinned unified diffs for `hyperflare-inference`, `hyperflare-recipes`, and `flashinfer` (`hyperflare-qwen4-*.patch`, `hyperflare-vision-embeddings.patch`, `hyperflare-multi-vision.patch`, `flashinfer-*.patch`, etc.).
 - `requirements/`
-  - `uv.lock` — frozen dependency lockfile for the managed Ignition exporter environment.
+  - `uv-079.lock` — frozen dependency lockfile for the default 0.7.9 managed Ignition exporter environment.
+  - `uv.lock` — frozen dependency lockfile for legacy 0.7.5 exporter profiles and experiments.
   - `media.txt` — hash-pinned wheels (`--require-hashes --only-binary :all:`) for the optional local CPU media/PDF/video environment (`work/media`).
 - `tools/`
   - Lifecycle & setup: `qwen4_service.py`, `qwen4_setup.py`, `qwen4_assets.py`, `spark_prereqs.py`, `hyperflare_ready.py`.

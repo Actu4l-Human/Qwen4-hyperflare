@@ -30,7 +30,8 @@ from hyperflare_ready import probe
 
 
 _LEGACY_FLARE = '0.7.5'
-_MODERN_FLARE = '0.7.7'
+_MODERN_FLARE = '0.7.9'
+_MODERN_FLARES = ('0.7.7', '0.7.9')
 _ALPHA_FLAG = '--mtp-adaptive-verification-alpha'
 _MAX_VERIFICATION_FLAG = '--mtp-max-verification-token-budget'
 _COST_CACHE_FLAG = '--no-scheduler-cost-cache'
@@ -85,7 +86,7 @@ def options():
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
         parser.add_argument('--preset', choices=('default', 'agent'), default=env.get('FLARE_PRESET', 'default'),
-                            help='agent uses 0.7.7 and balanced scheduling, as does the default image cache')
+                            help='agent uses 0.7.9 and balanced scheduling, as does the default image cache')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
         parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
         parser.add_argument('--context', default=env.get('CONTEXT', '262144'), help='shared KV token limit')
@@ -112,15 +113,16 @@ def options():
     args.attachments = env.get('VISION_MULTI_IMAGE') == '1'
     agent = args.preset == 'agent' or args.attachments
     args.version = env.get('FLARE_VERSION') or (_MODERN_FLARE if agent else _LEGACY_FLARE)
-    if agent and args.version != _MODERN_FLARE:
-        feature = 'VISION_MULTI_IMAGE' if args.attachments else 'agent preset'
-        raise LaunchError(f'{feature} requires Flare {_MODERN_FLARE}; unset FLARE_VERSION or disable it')
-    if args.version not in (_LEGACY_FLARE, _MODERN_FLARE):
-        raise LaunchError('FLARE_VERSION must be 0.7.5 or 0.7.7')
+    if args.attachments and args.version != _MODERN_FLARE:
+        raise LaunchError(f'VISION_MULTI_IMAGE requires Flare {_MODERN_FLARE}; unset FLARE_VERSION or disable it')
+    if agent and args.version not in _MODERN_FLARES:
+        raise LaunchError(f'agent preset requires Flare {_MODERN_FLARE}; unset FLARE_VERSION or disable it')
+    if args.version not in (_LEGACY_FLARE, *_MODERN_FLARES):
+        raise LaunchError('FLARE_VERSION must be 0.7.5, 0.7.7 or 0.7.9')
     check_retired_tuning(args)
     args.pdl = env.get('QWEN4_EXPERIMENT') == 'pdl'
-    if args.pdl and args.version != _MODERN_FLARE:
-        raise LaunchError('PDL requires Flare 0.7.7 for dependency readback; use --preset agent')
+    if args.pdl and args.version not in _MODERN_FLARES:
+        raise LaunchError('PDL requires Flare 0.7.7+ for dependency readback; use --preset agent')
     # Kernel-only patches have no upstream reproduction flag. A manual path
     # cannot establish which implementation produced it; use its own marker.
     if args.core and env.get('QWEN4_EXPERIMENT', 'stock') not in ('stock', 'pdl'):
@@ -142,8 +144,8 @@ def options():
     for opt, enabled in (('SHARED_PREFIX_CHECKPOINTS', args.shared_cuts == '1'),
                          ('VISION_EMBEDDING_CACHE_ENTRIES', args.vision_rows != '0' and not args.attachments),
                          ('FLARE_QWEN4_DRAFT_TRACE', args.trace)):
-        if enabled and (args.managed or args.version != _MODERN_FLARE):
-            raise LaunchError(f'{opt} requires a compatible patched FLARE_BIN and FLARE_VERSION=0.7.7')
+        if enabled and (args.managed or args.version not in _MODERN_FLARES):
+            raise LaunchError(f'{opt} requires a compatible patched FLARE_BIN and FLARE_VERSION=0.7.7 or 0.7.9')
     args.policy = env.get('FLARE_SCHEDULER_POLICY', 'balanced' if agent else None)
     if args.policy not in (None, 'balanced', 'interactive', 'throughput'):
         raise LaunchError('FLARE_SCHEDULER_POLICY must be balanced, interactive or throughput')
@@ -237,8 +239,8 @@ def prepare_core(args, lock_fd=None):
 
 
 def check_retired_tuning(args):
-    if args.version == _MODERN_FLARE and args.alpha_override is not None:
-        raise LaunchError(f'Flare {_MODERN_FLARE} does not support DFLASH_ALPHA; unset it or use Flare {_LEGACY_FLARE}')
+    if args.version in _MODERN_FLARES and args.alpha_override is not None:
+        raise LaunchError(f'Flare {args.version} does not support DFLASH_ALPHA; unset it or use Flare {_LEGACY_FLARE}')
 
 
 def check_runtime(args, env):
@@ -248,13 +250,13 @@ def check_runtime(args, env):
     reported = probe.stdout.strip() if probe.returncode == 0 else b''
     # Source builds report 0.0.0. Require the modern scheduler and the exact
     # attachment flag below; never accept that version for a release archive.
-    modern_source = ((args.attachments or not args.managed) and args.version == _MODERN_FLARE
+    modern_source = ((args.attachments or not args.managed) and args.version in _MODERN_FLARES
                      and reported == b'flare 0.0.0')
-    if not modern_source and (args.managed or args.version == _MODERN_FLARE):
+    if not modern_source and (args.managed or args.version in _MODERN_FLARES):
         if reported != f'flare {args.version}'.encode():
             raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
-    elif reported == f'flare {_MODERN_FLARE}'.encode():
-        args.version = _MODERN_FLARE
+    elif reported in tuple(f'flare {v}'.encode() for v in _MODERN_FLARES):
+        args.version = reported.decode().split()[1]
     check_retired_tuning(args)
     if args.managed and not args.attachments:
         return
@@ -267,7 +269,7 @@ def check_runtime(args, env):
     if args.disk_gib:
         for suffix in ('disk', 'disk-limit', 'memory', 'max-age'):
             required['--prefix-cache-' + suffix] = 'PREFIX_CACHE_DISK_GIB'
-    if args.parallel_draft and args.version != _MODERN_FLARE:
+    if args.parallel_draft and args.version not in _MODERN_FLARES:
         required[_ALPHA_FLAG] = 'DFLASH_ALPHA' if args.alpha_override is not None else 'DFlash2 verification'
         if args.parallel == 1:
             required[_MAX_VERIFICATION_FLAG] = 'single-lane DFlash2 verification'
@@ -286,7 +288,7 @@ def check_runtime(args, env):
             raise LaunchError('scaled confidence traces require the adaptive-draft runtime patch')
     if modern_source and (_POLICY_FLAG.encode() not in flags or _ALPHA_FLAG.encode() in flags
                           or _MAX_VERIFICATION_FLAG.encode() in flags):
-        raise LaunchError('custom source build does not support the selected FLARE_VERSION=0.7.7 scheduler')
+        raise LaunchError(f'custom source build does not support the selected FLARE_VERSION={args.version} scheduler')
     for flag, setting in required.items():
         if flag.encode() not in flags:
             raise LaunchError(f'FLARE_BIN does not support {setting} ({flag})')
@@ -346,7 +348,7 @@ def commands(args, core):
            '--max-concurrency', str(args.parallel), '--kv-cache-limit', str(args.context)]
     if args.parallel_draft:
         run.extend(['--embedding-table-storage', 'ram'])
-        if args.version != _MODERN_FLARE:
+        if args.version not in _MODERN_FLARES:
             # This is a total row budget, not a per-lane limit. Let the scheduler
             # select from the full packed catalog when batching requests.
             if args.parallel == 1:

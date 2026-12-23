@@ -2,10 +2,11 @@
 
 ## Draft, serving and model experiments on GB10
 
-**Managed loopback default: Unbound + Dari, eight lanes, two image slots and an eight-entry per-attachment cache, without pair packing.** The December 20–22 trials found different winners depending on what repeats:
+The managed loopback default uses Flare 0.7.9 with Unbound and Dari, eight lanes, two image slots and eight attachment cache entries. Pair packing stays off. The December trials found different winners depending on what repeats:
 
-- **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
-- **Coding-agent sessions:** on the previous uncached core, the [agent preset](README.md#opt-in-agent-runtime) saved 6.76% on the repository turns but was effectively tied across the full [fixed-output replay](#fixed-output-agent-replay). The separately calibrated 1.10 draft scale and PDL remain exploratory, not default changes.
+- **Multi-turn reasoning:** the [0.7.9 default](#hyperflare-079-on-gb10) reused 99.96% of the prefix after removing prior reasoning, versus 0% on the 0.7.7 control. This was one run per configuration. Repeated cold requests showed no clear overall speedup.
+- **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched 0.7.9 runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
+- **Coding-agent sessions:** on the previous uncached core, the [agent preset](README.md#opt-in-agent-runtime) saved 6.76% on the repository turns but was effectively tied across the full [fixed-output replay](#fixed-output-agent-replay). The separately calibrated 1.10 draft scale, PDL and BF12 target head remain opt-in or un-promoted.
 - **Short videos:** [native temporal pairs](#temporal-frame-pairs-versus-labelled-stills) halved visual tokens on the tested clips. They use a different representation; this is not a transparent image-cache optimization.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
@@ -16,7 +17,7 @@ The cold mixture is `tools/bench_draft_mix.py --split benchmark --receipt FILE`.
 
 ### Running a signed comparison
 
-Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), the same two image slots, and `SCHEDULER_COST_CACHE=0` for all arms. Clear manual runtime/core paths and multi-image or pairing overrides before switching controls. To reproduce the uncached runtimes, set `VISION_EMBEDDING_CACHE_ENTRIES=0` and use `FLARE_VERSION=0.7.5 ./start.sh --preset default` for stock 0.7.5, or `./start.sh --preset agent` for unpatched 0.7.7 with `FLARE_VERSION` and `DFLASH_ALPHA` unset. Leave the cache overrides unset for the managed cache-only arm. Change only one export experiment at a time. Use a fresh server and receipt directory for each arm. The workload, case order and sampling seeds stay fixed; server startup and the model export are outside the measured intervals.
+Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), two image slots and `SCHEDULER_COST_CACHE=0`. Clear manual runtime, core, pairing and `DFLASH_ALPHA` overrides. For the uncached controls set `VISION_EMBEDDING_CACHE_ENTRIES=0` and run `FLARE_VERSION=0.7.5 ./start.sh --preset default` or `FLARE_VERSION=0.7.7 ./start.sh --preset agent`. Leave version and cache overrides unset for the managed 0.7.9 default. Use a fresh server and receipt directory for each configuration. Keep the workload, case order and sampling seeds fixed. Timing excludes server startup and export.
 
 ```bash
 run=$(mktemp -d work/comparison.XXXXXXXX)
@@ -35,6 +36,69 @@ work/media/bin/python -B tools/bench_mixed.py --panel screen --shared-namespace 
 ```
 
 For models, repeat the `bench_agents` loop with `--auto-tools` and new filenames just before the repairs. After xhigh, repeat the first repair seed at `high`, `low` and `off`; each non-off run uses a 2,048-token thinking cap and every turn has a 3,072-token total limit. Run one-shot `bench_tasks.py --suite repairs --tiers off,high --max-tokens 1536 --high-budget 1024` and `bench_locality.py --assembled --reps 6 --seed 19649` (then with `--cached`) before the screen. After the screen, run `bench_tasks.py --public work/academic --tiers off,high --max-tokens 1536 --high-budget 1024` on the [verified subsets](README.md#verification-and-compatibility). Use `--url "$url" --seed 61937 --reps 1` for both `bench_tasks.py` invocations, a new `--receipt FILE` for each command and the matching `--tokenizer` if re-encoding text. Do not execute any model-produced code. A grade miss is a measured outcome, not grounds for a retry. An incomplete panel is not used to estimate aggregate throughput.
+
+### Hyperflare 0.7.9 on GB10
+
+The December 22 and 23 comparison used one GB10, driver `580.196.07`, balanced scheduling and `SCHEDULER_COST_CACHE=0`. All five configurations used Unbound with Dari, `dflash2-mxfp8`, eight lanes, two image slots, packed prefill and a shared 262,144-token KV budget. All passed `visioncheck.py` and its `--tokens` check with 64 image tokens.
+
+| Configuration | Change |
+|---|---|
+| Control | Flare 0.7.7 with the existing signed core |
+| Runtime only | Patched Flare 0.7.9 with attachment caching and turn retention, same control core |
+| **New default** | Patched runtime with a fresh [Ignition 0.7.9 export](README.md#prepare-from-the-pinned-checkpoint), `--no-gpu-kv-codec`, recipes `92d9f7f3` and FlashInfer `040a51d9` |
+| Adaptive | New default plus recipes PR 641, FlashInfer PR 539, draft scale `1.10` and a `v2` cutoff fitted on 0.7.5 |
+| BF12 | New default with `TARGET_HEAD_QUANTIZATION=bf12` instead of the MXFP8 target head |
+
+#### Multi-turn reuse
+
+Each configuration ran once with eight unrelated cold requests between user turns. Loop time and prefill exclude those requests and the final isolation probe. The p50 covers just two turns with prior reasoning removed. Physical prefill fell 43% with the new default. This sample cannot establish a repeatable latency improvement or equal answer quality.
+
+**All five runs passed isolation but failed the full answer check.** The benchmark returns a failure after writing the receipt unless all three turn answers and the isolated replay are correct. The new default got two right and the control got three.
+
+| Configuration | Prefix reused | Physical prefill tokens | Stripped turn p50, s | Loop, s | Exact / 4 |
+|---|---:|---:|---:|---:|---:|
+| Control | 0.00% | 46,097 | 2.080 | 9.42 | 3 |
+| Runtime only | 99.96% | 26,254 | 0.610 | 6.54 | 3 |
+| **New default** | 99.96% | 26,255 | 0.647 | 7.03 | 2 |
+| Adaptive | 99.96% | 26,272 | 0.655 | 7.30 | 3 |
+| BF12 | 99.96% | 26,254 | 0.648 | 6.80 | 2 |
+
+The new default also confirmed all 42 waves in a separate three-repetition attachment replay. We did not repeat that check for BF12.
+
+#### Cold requests and agent replay
+
+Each cold run completed 90 requests with zero request failures. The control, new default and BF12 had two additional passes. Values are medians with observed ranges where shown. Client columns report aggregate output tokens per second at that concurrency, not per-client rates.
+
+| Configuration | Runs | Wall time, s | Mix tok/s | 1 client, tok/s | 8 clients, tok/s | Exact per run / 60 |
+|---|---:|---|---:|---|---|---|
+| Control | 3 | 70.67 [70.60, 70.83] | 236.34 | 98.85 [98.44, 100.69] | 346.19 [329.39, 354.52] | 47, 48, 51 |
+| Runtime only | 1 | 70.27 | 236.50 | 95.68 | 338.34 | 46 |
+| **New default** | 3 | 69.82 [69.56, 70.93] | 237.87 | 103.35 [97.11, 113.80] | 336.09 [319.10, 336.12] | 47, 48, 49 |
+| Adaptive | 1 | 69.76 | 237.43 | 100.86 | 339.22 | 46 |
+| BF12 | 3 | 73.40 [69.60, 73.83] | 229.01 | 96.33 [89.80, 104.67] | 313.73 [311.55, 333.49] | 48, 49, 48 |
+
+The new default's median eight-client throughput was 2.9% lower than the control's. The ranges overlap for both client counts and overall wall time. These runs do not isolate the scheduler, kernel or codec effects. The adaptive combination had only one run and showed no clear advantage. It is not the default.
+
+| Configuration | Tool decode, tok/s | Tool exact by run | Edit decode, tok/s | Edit exact by run |
+|---|---:|---|---:|---|
+| Control | 194.52 | 16/16 each | 116.63 | 4/16, 4/16, 6/16 |
+| Runtime only | 192.94 | 16/16 | 112.62 | 7/16 |
+| **New default** | 191.87 | 16/16 each | 117.14 | 4/16, 5/16, 6/16 |
+| Adaptive | 191.38 | 16/16 | 116.26 | 4/16 |
+| BF12 | 184.09 | 11/12, 16/16, 16/16 | 112.02 | 3/11, 2/16, 4/16 |
+
+Agent rates are medians of per-run median decode rates. The first BF12 replay stopped early on a required tool call. Its partial results are included. All other replays completed. BF12 stays opt-in because its median cold throughput was lower and it showed no clear quality benefit. This comparison did not test BF12 against the BF16 head on `dflash2`.
+
+To repeat the probes, start a dedicated server for each configuration. For the new default, [prepare a fresh core](README.md#already-have-a-signed-qwen4-core) if you previously used the cached 0.7.7 profile. Run the following commands with a new receipt directory per pass. Run the image probe separately on the new default with the [media dependencies](README.md#images-video-and-pdfs).
+
+```bash
+run=$(mktemp -d work/gb10.XXXXXXXX)
+export API_URL=http://127.0.0.1:8888
+python3 -B tools/bench_draft_mix.py --split benchmark --receipt "$run/mix.json"
+python3 -B tools/bench_turn_retention.py --pressure 8 --receipt "$run/retention.json"
+python3 -B tools/bench_agents.py --url "$API_URL" --metrics --receipt "$run/agents.json"
+work/media/bin/python -B tools/bench_image_replay.py --mode cache --reps 3 --receipt "$run/replay.json"
+```
 
 ### Sharpening the proposals
 
@@ -2300,3 +2364,4 @@ The [local tail-mask patch](patches/hyperflare-qwen4-kv-tail.patch) bounds the a
 - **10:55–10:56 — graph boundaries.** Direct native images, five cold trials per dimension in alternating order, 75/75 numeric labels. Median first token: 512×512 (256 visual tokens) 152 ms vs 544×512 (272) 209 ms. A 896×1152 input (1,008 tokens) took 457 ms vs 896×1184 (1,036) 710 ms. This motivates sizing **before** page rendering and frame conversion, accounting for nearest-grid rounding rather than area alone. `image-cost-model.jsonl`.
 - **10:58–11:04 — decoder checks.** 47,538 generated sizes satisfied both pixel and grid ceilings. Verified that direct conversion of grayscale PNG samples 999, 1,000 and 32,768 with Pillow 13 could turn them all white. The worker now scales 16-bit grayscale, including exact transparency keys. Also verified that a 720×480 clip with 32:27 sample aspect must display at 16:9; correct before rotating. All 88 focused media and client tests passed, including a revoked key on a cached follow-up.
 - **December 22 — default selection.** Adopted the [eight-entry per-attachment cache without pair packing](#independent-attachment-replay-and-eligible-pairs) for the managed loopback batch profile. The previous uncached stock 0.7.5 control remains selectable. No draft-scale, cutoff or PDL experiment was promoted.
+- **December 23.** Adopted [Hyperflare 0.7.9](#hyperflare-079-on-gb10) for cached serving and export. Kept the MXFP8 target head and stock draft policy.

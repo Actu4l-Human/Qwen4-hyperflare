@@ -19,21 +19,25 @@ from spark_prereqs import ensure_prerequisites
 PROJECT = Path(__file__).resolve().parents[1]
 HYPERFLARE = '395a4a2185b16318098862e7cdcdc34799d68de8'
 RECIPES = '8b3f1bccb15081df973e6d62da1f382de5937c57'
+HYPERFLARE_079 = '1eb3ad4557466162a463270542217440d2ac24da'
+RECIPES_079 = '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9'
 # #417 changes just this component in the recipe package; its parent file
 # is byte-identical to RECIPES. Do not pull in unrelated branch changes.
 HC_REVISION = '12bc3ae234af855eca6aba58ba7d6a4379c72c00'
 HC_SOURCE = 'hyperflare_recipes/components/hyperconnection_combine.py'
 HC_SHA256 = 'b701a393fc3352b87b575d2b3dfb37fd1d8ec1cc7b03d6cd9348b5d6ee624a02'
-_VISION_RUNTIME = 'runtime-0.7.7-vision'
-_VISION_REVISION = '7af47681272586bf3d106b432e8cfc7f54444a2a'
+_VISION_RUNTIME = 'runtime-0.7.9-vision'
+_VISION_REVISION = HYPERFLARE_079
 _VISION_PATCHES = {
-    'hyperflare-vision-embeddings.patch': 'a5b3b0166d529e8a647d2c58f4d8d40b6bf3ed425c95ffe5dd40a6f7f2cd06ea',
-    'hyperflare-multi-vision.patch': 'bc6b153855c8990c30c3afff63c0a94b5f3461f1c17ad54d9fb2767bd0d99cfd',
+    'hyperflare-vision-embeddings.patch': 'e6734ec308996e111c26b8ca00173d4e220074c9e3ec641f0c8ce9501f5e02e6',
+    'hyperflare-multi-vision.patch': '45ca058805577f172a1fa6f7b6667e4e43e4e58302347d5fe85c72b0020c5e72',
+    'hyperflare-retention.patch': 'ddc76e4d0614eec2c4f1f0a3a510d2c8461d3603250c4867e09a8c6e95ecc79a',
 }
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
     'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
-    _VISION_RUNTIME: ('flare-0.7.7-vision', '0.7.7'),
+    'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
+    _VISION_RUNTIME: ('flare-0.7.9-vision', '0.7.9'),
 }
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
@@ -48,6 +52,18 @@ KERNELS = {
 }
 # These are independent ports against the patched release, not a moving upstream branch.
 NEXT = ('packed', 'drafters', 'next', 'native')
+EXPORTERS_079 = {
+    'exporter-0.7.9-multi-vision': (
+        'patches/hyperflare-qwen4-079-base.patch',
+        'patches/hyperflare-qwen4-079-multi-vision.patch',
+    ),
+    'exporter-0.7.9-bf12': (
+        'patches/hyperflare-recipes-bf12-csr.patch',
+        'patches/hyperflare-qwen4-079-base.patch',
+        'patches/hyperflare-qwen4-079-multi-vision.patch',
+        'patches/hyperflare-qwen4-079-bf12-head.patch',
+    ),
+}
 EXPORTERS = {
     'exporter': (),
     'exporter-drafters': ('drafters',),
@@ -65,6 +81,7 @@ EXPORTERS = {
     'exporter-next-accurate-hc': (*NEXT, 'accuracy'),
     **{component: ('packed', 'drafters') if component == 'exporter-gb10-dec19' else ('drafters',)
        for component in KERNELS},
+    **EXPORTERS_079,
 }
 COMPONENTS = (*RUNTIMES, *EXPORTERS)
 INPUTS = {
@@ -94,7 +111,13 @@ INPUTS = {
     'patches/flashinfer-qwen4-four-warps.patch': '6acd2f387e858c260e183544739c5d27c89ae5cb84049cb9a0c087232c208e47',
     'patches/hyperflare-qwen4-nvfp4-kv.patch': '399c01609c050f8a65858daa25209fee2766ddf920274b77058cee6ef829b7e9',
     'patches/flashinfer-gb10-tc.patch': '7b64ee7b561ea5699a158fdc6cb3398f8bd352b4f4f7f4e9325a290835a254aa',
+    'patches/hyperflare-no-gpu-kv-codec.patch': 'c26cc35822e6bb7f4a0227f56b178e5524f077e94554b983bd1aa0d7f79700d2',
+    'patches/hyperflare-qwen4-079-base.patch': '76b924a8ef0589e074a76f9b50902d0cccfd65a14aec9a905fb2c55b71154db9',
+    'patches/hyperflare-qwen4-079-multi-vision.patch': 'cf317eca110bece151252c3d573ddc132ecd799cc9077ece88086d8eb51d0fbf',
+    'patches/hyperflare-recipes-bf12-csr.patch': 'db8b564ec478d7e41df78afce69168fdb61fc331a84a6ec015a35a50f78b965e',
+    'patches/hyperflare-qwen4-079-bf12-head.patch': '3d33e92bc9a533151ec741ff990542bd80f8230e7288eea540c8ad60f7ba6cc8',
     'requirements/uv.lock': '999ceb8e401414789fdc9dcbf97055d11c7d333937e6e7ec7a1180e66139aae2',
+    'requirements/uv-079.lock': 'c1d30b2be8253e88e94f728e5d578f8fd504a54773b1d999b94c77041d89b346',
 }
 
 
@@ -164,14 +187,14 @@ def build_vision_runtime(stage, lock_fd):
         subprocess.run(args, cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,))
 
     source = stage / 'hyperflare'
-    print('[setup] Fetching the pinned Flare 0.7.7 source...', flush=True)
+    print('[setup] Fetching the pinned Flare 0.7.9 source...', flush=True)
     run('git', 'init', '-q', source)
     run('git', '-C', source, 'fetch', '--no-tags', '--depth=1',
         'https://github.com/NVIDIA/hyperflare-inference.git', _VISION_REVISION)
     run('git', '-C', source, 'checkout', '-q', '--detach', _VISION_REVISION)
     for name in _VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
-    print('[setup] Building Flare with the per-attachment vision cache. This can take a while.', flush=True)
+    print('[setup] Building Flare 0.7.9 with attachment vision cache and turn retention. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
     return stage / 'target/release/flare'
@@ -189,21 +212,29 @@ def build_exporter(stage, lock_fd, component):
         subprocess.run(args, cwd=stage, env=env, check=True, stdin=subprocess.DEVNULL,
                        stdout=stdout, pass_fds=(lock_fd,))
 
+    is_079 = component in EXPORTERS_079
+    hf_rev = HYPERFLARE_079 if is_079 else HYPERFLARE
+    rec_rev = RECIPES_079 if is_079 else RECIPES
     print('[setup] Fetching the pinned Hyperflare and Qwen4 recipe sources...', flush=True)
     for directory, repo, revision in (
-        ('hyperflare', 'NVIDIA/hyperflare-inference', HYPERFLARE),
-        ('recipes', 'local-inference-lab/hyperflare-recipes', RECIPES),
+        ('hyperflare', 'NVIDIA/hyperflare-inference', hf_rev),
+        ('recipes', 'local-inference-lab/hyperflare-recipes', rec_rev),
     ):
         run('git', 'init', '-q', directory)
         run('git', '-C', directory, 'fetch', '--no-tags', '--depth=1', f'https://github.com/{repo}.git', revision)
         run('git', '-C', directory, 'checkout', '-q', '--detach', revision)
     run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-prepare-deps.patch')
-    if component == 'exporter-next-pdl':
-        run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-pdl.patch')
-    run('git', '-C', 'recipes', 'apply', PROJECT / 'patches/hyperflare-qwen4-ple.patch',
-        PROJECT / 'patches/hyperflare-qwen4-kv-tail.patch')
-    for patch in EXPORTERS[component]:
-        run('git', '-C', 'recipes', 'apply', PROJECT / f'patches/hyperflare-qwen4-{patch}.patch')
+    if is_079:
+        run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-no-gpu-kv-codec.patch')
+        for patch in EXPORTERS_079[component]:
+            run('git', '-C', 'recipes', 'apply', PROJECT / patch)
+    else:
+        if component == 'exporter-next-pdl':
+            run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-pdl.patch')
+        run('git', '-C', 'recipes', 'apply', PROJECT / 'patches/hyperflare-qwen4-ple.patch',
+            PROJECT / 'patches/hyperflare-qwen4-kv-tail.patch')
+        for patch in EXPORTERS[component]:
+            run('git', '-C', 'recipes', 'apply', PROJECT / f'patches/hyperflare-qwen4-{patch}.patch')
     if component.endswith('-hc'):
         run('git', '-C', 'recipes', 'fetch', '--no-tags', '--depth=1',
             'https://github.com/local-inference-lab/hyperflare-recipes.git', HC_REVISION)
@@ -211,7 +242,8 @@ def build_exporter(stage, lock_fd, component):
         if hashlib.sha256((stage / 'recipes' / HC_SOURCE).read_bytes()).hexdigest() != HC_SHA256:
             raise RuntimeError('SM121 hyperconnection component digest mismatch')
     kernels = _kernel_source(stage, component, run) if component in KERNELS else None
-    shutil.copyfile(PROJECT / 'requirements/uv.lock', stage / 'hyperflare/uv.lock')
+    lockfile = 'requirements/uv-079.lock' if is_079 else 'requirements/uv.lock'
+    shutil.copyfile(PROJECT / lockfile, stage / 'hyperflare/uv.lock')
     print('[setup] Building Ignition and installing the locked preparation environment. This can take a while.',
           flush=True)
     uv = stage / 'uv/uv'
@@ -285,8 +317,8 @@ def _verify_vision_runtime(binary, home, lock_fd):
                                        stderr=subprocess.DEVNULL, timeout=15, pass_fds=(lock_fd,))
 
     try:
-        if probe('--version').strip() not in (b'flare 0.0.0', b'flare 0.7.7'):
-            raise RuntimeError('unexpected Flare version (expected 0.7.7 or the untagged 0.0.0 build)')
+        if probe('--version').strip() not in (b'flare 0.0.0', b'flare 0.7.9'):
+            raise RuntimeError('unexpected Flare version (expected 0.7.9 or the untagged 0.0.0 build)')
         flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)',
                                probe('run', '--help'), re.MULTILINE))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -295,7 +327,7 @@ def _verify_vision_runtime(binary, home, lock_fd):
         raise RuntimeError('Flare does not support --vision-attachment-cache-entries')
     legacy_flags = {b'--mtp-adaptive-verification-alpha', b'--mtp-max-verification-token-budget'}
     if b'--scheduler-policy' not in flags or flags & legacy_flags:
-        raise RuntimeError('Flare does not support the 0.7.7 scheduler')
+        raise RuntimeError('Flare does not support the 0.7.9 scheduler')
     if b'--no-scheduler-cost-cache' not in flags:
         # Flare 0.7.7 can hide this flag in help but still accepts it before --help.
         try:

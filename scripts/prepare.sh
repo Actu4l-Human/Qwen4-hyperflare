@@ -30,6 +30,9 @@ if [[ -n $extended_exporter ]]; then
     mse-head|sorted-head|compact-verify|multi-vision|pdl|qsa-index)
       [[ -z ${IGNITION_BIN:-} ]] || die "$recipe_variant selects a managed exporter; unset IGNITION_BIN" ;;
   esac
+  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+    [[ -z ${IGNITION_BIN:-} ]] || die 'TARGET_HEAD_QUANTIZATION=bf12 selects a managed exporter; unset IGNITION_BIN'
+  fi
 elif [[ $B12X_PROFILE != pinned ]]; then
   [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
   exporter="exporter-$B12X_PROFILE"
@@ -62,7 +65,14 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   fi
   export_cmd+=(--speculative-method "$method" --mtp-draft-tokens 7 --online-mxfp8
                --online-mxfp8-scope "$scope" --draft-head-quantization nvfp4)
-  if [[ $FLARE_PROFILE == dflash2-head ]]; then export_cmd+=(--target-head-quantization mxfp8); fi
+  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+    export_cmd+=(--target-head-quantization bf12)
+  elif [[ $FLARE_PROFILE == dflash2-head ]]; then
+    export_cmd+=(--target-head-quantization mxfp8)
+  fi
+  if [[ $exporter == exporter-0.7.9-* ]]; then
+    export_cmd+=(--no-gpu-kv-codec)
+  fi
   if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
   if [[ $DFLASH_DRAFTER == agent-merge ]]; then
     merge_repo=ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge
@@ -227,7 +237,9 @@ if os.environ['PREFILL_KERNELS'] != 'stock':
 if os.environ['QWEN4_EXPERIMENT'] != 'stock':
     kernels += '-' + os.environ['QWEN4_EXPERIMENT']
 if os.environ['VISION_MULTI_IMAGE'] == '1':
-    kernels += '-multi-vision'
+    kernels += '-079-multi-vision'
+if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
+    kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:
     kernels += '-adaptive-draft'
 if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':

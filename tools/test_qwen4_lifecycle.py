@@ -34,7 +34,7 @@ if a[0] == 'inspect':
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert 'HF_TOKEN' not in os.environ
 version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
-new_runtime = version == '0.7.7' or bool(os.getenv('MODERN_SOURCE_BUILD'))
+new_runtime = version in ('0.7.7', '0.7.9') or bool(os.getenv('MODERN_SOURCE_BUILD'))
 legacy = ('--mtp-max-verification-token-budget', '--mtp-adaptive-verification-alpha')
 if a == ['--version']:
     print(f'flare {version}')
@@ -419,7 +419,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.addCleanup(self.invoke, stop=True)
         self.invoke()
         original = self.record.read_bytes()
-        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.7',
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.9',
                        VISION_EMBEDDING_CACHE_ENTRIES='8')
         old, new = '--vision-embedding-cache-entries', '--vision-attachment-cache-entries'
         for enabled, binary, core, required in (
@@ -456,7 +456,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         original = self.record.read_bytes()
         options = dict(FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='pdl')
         self.invoke('restart', **options, PREP_FLAGS='["--qwen4-pdl"]', ok=False, errors=('0.7.7',))
-        self.invoke('restart', **options, FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.7',
+        self.invoke('restart', **options, FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.9',
                     PREP_FLAGS='[]', ok=False, errors=('--qwen4-pdl',))
         self.assertEqual(self.record.read_bytes(), original)
 
@@ -560,7 +560,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                         self.assertIn('--no-scheduler-cost-cache', run)
                         self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
                         self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-                        self.assertTrue(run[0].endswith('/flare-0.7.7-vision/flare'))
+                        self.assertTrue(run[0].endswith('/flare-0.7.9-vision/flare'))
         self.env['PARALLEL'] = '8'
         for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
                          dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(FLARE_VERSION='0.7.5'),
@@ -574,6 +574,18 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(self.core))
         self.assertFalse(self.state.exists())
 
+    def test_single_lane_bf12_does_not_reuse_the_mxfp8_head(self):
+        self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
+        self.state.mkdir(mode=0o700)
+        (self.state / 'core-dflash2-mxfp8-dari.path').write_text(str(self.core))
+        plan = self.invoke('--parallel', '1', '--dry-run', TARGET_HEAD_QUANTIZATION='bf12')
+        self.assertIn('--target-head-quantization bf12', plan)
+        self.assertIn('core-dflash2-mxfp8-dari-bf12.path', shlex.split(plan.splitlines()[-1])[2])
+
+    def test_attachment_cache_rejects_unavailable_kernel_profile(self):
+        self.invoke('--dry-run', FLARE_BIN='', FLARE_CORE='', PARALLEL='8',
+                    VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8',
+                    B12X_PROFILE='gb10-dec19', ok=False, errors=('B12X_PROFILE',))
     def test_packing_in_dotenv_is_runtime_only_when_switching_to_one_lane(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
         (self.root / '.env').write_text('FLARE_VISION_PACK_PAIRS=1\n')
@@ -657,10 +669,10 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 from pathlib import Path
 assert "HF_TOKEN" not in os.environ
 tools = Path(os.environ["QWEN4_TOOLS"])
-if sys.argv[1] == "runtime-0.7.7-vision":
-    source, target = "flare", tools / "flare-0.7.7-vision/flare"
+if sys.argv[1] == "runtime-0.7.9-vision":
+    source, target = "flare", tools / "flare-0.7.9-vision/flare"
 else:
-    assert sys.argv[1] == "exporter-next-multi-vision"
+    assert sys.argv[1] == "exporter-0.7.9-multi-vision"
     source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
 if not target.exists():
     target.parent.mkdir(parents=True)
@@ -675,7 +687,7 @@ if not target.exists():
                        PREP_FLAGS=json.dumps(['--vision-attachment-cache-entries', '8']))
         self.env.update(fixture)
         self.state = self.root / '.local/state/qwen4-hyperflare'
-        self.assertIn('flare-0.7.7-vision', self.invoke('--dry-run'))
+        self.assertIn('flare-0.7.9-vision', self.invoke('--dry-run'))
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.state.exists())
         self.addCleanup(self.invoke, stop=True)
@@ -802,7 +814,7 @@ if not target.exists():
         self.assertEqual(agent, plan('--preset', 'agent', FLARE_PRESET='default'))
         self.assertEqual(original, plan('--preset', 'default'))
         self.assertEqual(agent[2], original[2])
-        self.assertTrue(agent[0].endswith('/flare-0.7.7/flare'))
+        self.assertTrue(agent[0].endswith('/flare-0.7.9/flare'))
         self.assertIn('--verify-weights', agent)
         self.assertNotIn('--mtp-adaptive-verification-alpha', agent)
         self.assertIn('--no-scheduler-cost-cache', agent)
@@ -822,7 +834,7 @@ if not target.exists():
                                ({'FLARE_PRESET': 'agent', 'DFLASH_ALPHA': '1.0'}, 'DFLASH_ALPHA')]:
             self.invoke('restart', ok=False, errors=(field,), **options)
             self.assertEqual(self.record.read_bytes(), original)
-        self.invoke('restart', '--preset', 'agent', FIXTURE_FLARE_VERSION='0.7.7')
+        self.invoke('restart', '--preset', 'agent', FIXTURE_FLARE_VERSION='0.7.9')
         self.assertIn('--no-scheduler-cost-cache', json.loads(self.record.read_text())['command'])
         self.invoke('restart', '--preset', 'default')
         self.assertEqual(json.loads(self.record.read_text())['command'], json.loads(original)['command'])
@@ -937,7 +949,7 @@ shutil.copy2({str(flare)!r}, path)
 
     def test_checkpoint_and_encoder_options_require_capable_local_runtimes_before_restart(self):
         self.addCleanup(self.invoke, stop=True)
-        settings = dict(FIXTURE_FLARE_VERSION='0.7.7', FLARE_PRESET='agent', PARALLEL='8', CAPACITY='8')
+        settings = dict(FIXTURE_FLARE_VERSION='0.7.9', FLARE_PRESET='agent', PARALLEL='8', CAPACITY='8')
         self.invoke(**settings)
         original = self.record.read_text()
         for name, value in [('SHARED_PREFIX_CHECKPOINTS', '1'), ('VISION_EMBEDDING_CACHE_ENTRIES', '4'),

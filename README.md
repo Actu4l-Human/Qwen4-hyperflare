@@ -2,7 +2,7 @@
 
 Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `http://127.0.0.1:8888/v1`. [Other checkpoints](#alternative-checkpoints-and-prefill) are opt-in. This variant of Actu4l-Human/Qwen4 replaces its TensorFold Docker build with [Hyperflare](https://github.com/NVIDIA/hyperflare-inference). No Docker, Zig, TensorFold or TensorFlow installation is needed.
 
-**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/8b3f1bccb15081df973e6d62da1f382de5937c57/docs/models/qwen38.md) and the [compatibility patches](#prepare-from-the-pinned-checkpoint). `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
+**Ignition prepares; Flare serves.** A Hub checkpoint, a TensorFold view and a Hyperflare core are different things. `scripts/prepare.sh` verifies the source files and exports a signed, GPU-specific core with the [official Qwen4 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9/docs/models/qwen38.md) and the [compatibility patches](#prepare-from-the-pinned-checkpoint). `./start.sh` launches the native Rust server, not a Python inference server. Keep the primary core file, its companions and the signing profile together in their respective locations.
 
 [Benchmarks: Hyperflare vs. TensorFold](#benchmarks-hyperflare-vs-tensorfold) · [DFlash2 setup](#single-lane-gb10-performance-profile) · [Images, video and PDFs](#images-video-and-pdfs) · [Experiment results](BENCHMARKS.md)
 
@@ -18,13 +18,15 @@ install -m 600 .env.example .env
 ./start.sh
 ```
 
-The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. It uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9), packed short-text prefill and a managed Flare 0.7.7 build with an [eight-entry per-attachment image cache](#reuse-images-in-a-private-session). Clients must opt into reuse with a private cache session. The 262,144-token KV budget is shared. [Why two vision slots?](#concurrent-media)
+The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 262,144-token KV budget is shared. The managed Flare 0.7.9 build uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9) and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
+
+Flare can now reuse earlier turns when a client omits prior reasoning. In [one GB10 comparison](BENCHMARKS.md#hyperflare-079-on-gb10), the new default processed 26,255 prefill tokens instead of 46,097 on 0.7.7. Three cold runs per configuration showed no clear throughput gain. [Upgrading an existing core?](#already-have-a-signed-qwen4-core)
 
 `./start.sh --dry-run` previews the plan without installing, downloading or starting anything. The default converts eligible target projections to MXFP8 during preparation; this can change answers. Set `FLARE_PROFILE=dflash2` to preserve dense target projections, or `FLARE_PROFILE=mtp` and `PARALLEL=1` for the previous lower-memory Unbound default. Shell variables override `.env`, which overrides the built-in defaults.
 
 **What to expect on first use:**
 
-1. The launcher builds the pinned exporter and, for the cached profile, builds Flare 0.7.7 from [revision `7af4768`](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a), applying the repository's `hyperflare-vision-embeddings.patch` and `hyperflare-multi-vision.patch` in that order. It installs the result at `work/spark-0.7.5/flare-0.7.7-vision/flare`; an arbitrary 0.7.7 binary is not a substitute. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+1. The launcher builds the pinned 0.7.9 exporter (`exporter-0.7.9-multi-vision`) and, for the cached profile, builds Flare 0.7.9 from [revision `1eb3ad4`](https://github.com/NVIDIA/hyperflare-inference/tree/1eb3ad4557466162a463270542217440d2ac24da), applying `hyperflare-vision-embeddings.patch`, `hyperflare-multi-vision.patch` and `hyperflare-retention.patch` in that order. It installs the result at `work/spark-0.7.5/flare-0.7.9-vision/flare`; an arbitrary 0.7.9 binary is not a substitute. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
 2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
@@ -68,7 +70,7 @@ In Python, `client.model_sampling(client.model_id(), lookup=True)` returns the s
 
 ### Opt-in agent runtime
 
-The `agent` preset selects Flare 0.7.7, balanced scheduling and no persistent scheduler timings without changing the signed core. The managed image-cache default already uses those scheduling settings. When the cache is enabled, the preset uses the same patched runtime; without the cache it uses the verified, unpatched 0.7.7 release binary. GPU prefix reuse and publisher checks stay on.
+The `agent` preset selects Flare 0.7.9, balanced scheduling and no persistent scheduler timings without changing the signed core. The managed image-cache default already uses those scheduling settings. When the cache is enabled, the preset uses the same patched 0.7.9 runtime; without the cache it uses the verified, unpatched 0.7.9 release binary. Set `FLARE_VERSION=0.7.7` explicitly if you need the previous 0.7.7 release binary. GPU prefix reuse and publisher checks stay on.
 
 ```bash
 ./start.sh --preset agent --dry-run
@@ -94,12 +96,12 @@ Both clients accept `--cache-session FILE`. In Python, use `Session().conversati
 
 ### Alternative checkpoints and prefill
 
-**What to try first:** keep Unbound + Dari and the two image slots for concurrent images. If you use the uncached core for long multi-turn agents, try the [agent preset](BENCHMARKS.md#agent-preset-versus-default) before paying for another export. On that core it cut replay time by 4.7% on average and solved 36/36 high-effort repairs, but one replay was slower, it lost two repairs with thinking off, and the mixed workload took 2.2% longer. For tool-heavy work on 0.7.5 try `agent-v3` separately. [The gains did not stack](BENCHMARKS.md#do-077-and-v3-work-better-together). [Chiseled](BENCHMARKS.md#chiseled-versus-unbound) gave shorter answers on a public subset but cost more per solved repair. [Full media results](BENCHMARKS.md#full-media-and-long-context-confirmation) favor keeping Unbound.
+**What to try first:** keep Unbound + Dari and the two image slots for concurrent images. The [earlier agent preset comparison](BENCHMARKS.md#agent-preset-versus-default) used uncached 0.7.7, not today's 0.7.9 preset. On 0.7.7 it cut replay time by 4.7% on average and solved 36/36 high-effort repairs, but one replay was slower, it lost two repairs with thinking off, and the mixed workload took 2.2% longer. For tool-heavy work on 0.7.5 try `agent-v3` separately. [The gains did not stack](BENCHMARKS.md#do-077-and-v3-work-better-together). [Chiseled](BENCHMARKS.md#chiseled-versus-unbound) gave shorter answers on a public subset but cost more per solved repair. [Full media results](BENCHMARKS.md#full-media-and-long-context-confirmation) favor keeping Unbound.
 
 Keep the existing `STATE_DIR` for rollback, stop serving, and remove explicit core, model-name and executable overrides. Preview one change at a time; omit `--dry-run` to actually prepare and serve. Runtime-only switches reuse the signed core if the cache mode is unchanged. A different target, embedding precision, drafter or kernel profile gets a separate record.
 
 ```bash
-FLARE_VERSION=0.7.7 FLARE_SCHEDULER_POLICY=interactive ./start.sh --dry-run
+FLARE_VERSION=0.7.9 FLARE_SCHEDULER_POLICY=interactive ./start.sh --dry-run
 DFLASH_DRAFTER=agent-v3 ./start.sh --dry-run
 PREFILL_KERNELS=accurate-hc ./start.sh --dry-run
 QWEN4_TARGET=chiseled ./start.sh --dry-run
@@ -132,7 +134,7 @@ For alternate targets, the helper verifies the original snapshot and publishes a
 
 These are independent experiments. Keep Unbound, `dflash2-mxfp8`, Dari, stock prefill, FP8 KV and pinned B12X. Stop serving before preparing another core. Unset `FLARE_CORE` and `IGNITION_BIN` for an automatic export. Keep your original core and trust store.
 
-See the [GB10 comparisons and reproduction commands](BENCHMARKS.md#draft-serving-and-model-experiments-on-gb10) before re-exporting. Only the eight-entry attachment cache without pair packing became part of the managed default. Pair packing, temporal input, draft scales and cutoffs, and PDL remain experiments.
+See the [GB10 comparisons and reproduction commands](BENCHMARKS.md#hyperflare-079-on-gb10) before re-exporting. The managed default includes the eight-entry attachment cache and turn retention. Pair packing, temporal input, draft scales, cutoffs, PDL and the BF12 target head remain experiments.
 
 | Setting | What changes | Runtime |
 |---|---|---|
@@ -146,25 +148,38 @@ See the [GB10 comparisons and reproduction commands](BENCHMARKS.md#draft-serving
 | `QWEN4_EXPERIMENT=mse-head`, `sorted-head` or `compact-verify` | Respectively fit NVFP4 draft scales at export, sort the dynamic support by vocabulary ID, or compare a compact full-vocabulary verifier to the stock sparse verifier. | Stock |
 | `QWEN4_EXPERIMENT=grouped-qsa`, `parallel-topk` or `grouped-topk` | Use request-aligned compressed-key scoring, parallel selection, or both for eligible small-row first chunks. Subsequent chunks use the normal carry merge. | Stock |
 | `QWEN4_EXPERIMENT=pdl` | Enable Triton programmatic dependencies in compiled Qwen4 forwards, with a separate static launcher. | `--preset agent` for dependency readback |
-| `FLARE_VISION_PACK_PAIRS=1` | Opt into packing eligible pairs within a prompt on the per-attachment core. Runtime only. | Managed cached build, or custom `vision-embeddings` then `multi-vision` |
+| `FLARE_VISION_PACK_PAIRS=1` | Opt into packing eligible pairs within a prompt on the per-attachment core. Runtime only. | Managed cached 0.7.9 build, or custom `vision-embeddings` then `multi-vision` |
+| `TARGET_HEAD_QUANTIZATION=bf12` | Export the target vocabulary projection with BF12+CSR via `exporter-0.7.9-bf12`. Median throughput was lower than MXFP8 on `dflash2-mxfp8`. We have not compared it with BF16 on `dflash2`. | Tested on the managed cached 0.7.9 profile |
 
-For custom builds, use a **clean source directory per runtime variant**. Install Rust and the upstream native build prerequisites first. Runtime patches target [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a), not the 0.7.5 export tools. `retention`, `restore` (the [upstream NVMe backport](https://github.com/NVIDIA/hyperflare-inference/pull/1247)) and `temporal` are independent runtime-only variants. The custom per-attachment build can also use `restore` with a private disk tier for prefix state, not image embeddings. Do not reuse a cache, calibration or core from an incompatible experiment.
+For custom builds, use a **clean source directory per runtime variant**. Install Rust and the upstream native build prerequisites first. The `vision-embeddings`, `multi-vision` and `retention` patches target [0.7.9](https://github.com/NVIDIA/hyperflare-inference/tree/1eb3ad4557466162a463270542217440d2ac24da) and are already stacked in the managed cached runtime. Older unported lab patches (`shared-cuts`, `restore`, `temporal`, `hybrid-draft` and `adaptive-draft`) target [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a). Do not reuse a cache, calibration or core from an incompatible experiment.
 
 ```bash
-variant=shared-cuts   # or retention, restore, temporal, vision-embeddings, hybrid-draft
+# 0.7.9 stack (vision-embeddings, multi-vision, retention):
+src="$PWD/work/flare-079-custom"
+git clone --no-checkout https://github.com/NVIDIA/hyperflare-inference.git "$src"
+git -C "$src" checkout --detach 1eb3ad4557466162a463270542217440d2ac24da
+git -C "$src" apply "$PWD/patches/hyperflare-vision-embeddings.patch" &&
+  git -C "$src" apply "$PWD/patches/hyperflare-multi-vision.patch" &&
+  git -C "$src" apply "$PWD/patches/hyperflare-retention.patch" &&
+  cargo build --locked --release --manifest-path "$src/flare-cli/Cargo.toml" --bin flare &&
+  export FLARE_BIN="$src/flare-cli/target/release/flare" FLARE_VERSION=0.7.9 FLARE_PRESET=agent \
+    VISION_MULTI_IMAGE=1 VISION_EMBEDDING_CACHE_ENTRIES=8
+```
+
+For a legacy experiment, use a separate shell without the vision overrides:
+
+```bash
+variant=shared-cuts   # or restore, temporal, hybrid-draft
 src="$PWD/work/flare-$variant"
 git clone --no-checkout https://github.com/NVIDIA/hyperflare-inference.git "$src"
 git -C "$src" checkout --detach 7af47681272586bf3d106b432e8cfc7f54444a2a
 git -C "$src" apply "$PWD/patches/hyperflare-$variant.patch"
-# For multi-vision, after vision-embeddings:
-# git -C "$src" apply "$PWD/patches/hyperflare-multi-vision.patch"
-# For lane-aware traces, after hybrid-draft:
-# git -C "$src" apply "$PWD/patches/hyperflare-adaptive-draft.patch"
+# For lane-aware traces, apply hyperflare-adaptive-draft.patch after hybrid-draft.
 cargo build --locked --release --manifest-path "$src/flare-cli/Cargo.toml" --bin flare
-export FLARE_BIN="$src/flare-cli/target/release/flare" FLARE_PRESET=agent
+export FLARE_BIN="$src/flare-cli/target/release/flare" FLARE_VERSION=0.7.7 FLARE_PRESET=agent
 ```
 
-Use the same trust store and **public** publisher profile as your installation. With a managed installation, point `FLARE_TRUST_STORE` at the existing `trust.toml` in your private state directory. Leave `DFLASH_ALPHA` unset. Untagged source builds report `0.0.0`, so keep the 0.7.7 preset explicit for a custom `FLARE_BIN`. Set the option from the table before `./start.sh --dry-run`, then launch normally. The launcher does not replace a manually selected binary with a managed one. To revert, stop, unset the overrides and start with the original profile.
+Use the same trust store and **public** publisher profile as your installation. With a managed installation, point `FLARE_TRUST_STORE` at the existing `trust.toml` in your private state directory. Leave `DFLASH_ALPHA` unset. Untagged source builds report `0.0.0`, so keep `FLARE_VERSION=0.7.9` (or `0.7.7` for legacy lab builds) and `FLARE_PRESET=agent` explicit for a custom `FLARE_BIN`. Set the option from the table before `./start.sh --dry-run`, then launch normally. The launcher does not replace a manually selected binary with a managed one. To revert, stop, unset the overrides and start with the original profile.
 
 [Original vision reuse](BENCHMARKS.md#reusing-vision-embeddings) requires a single image. An explicit positive entry count without `VISION_MULTI_IMAGE=1` still selects that original mode and needs a matching custom binary. `tools/bench_reuse.py --mode images --require-hits` checks the original single-image contract; `--mode branches` checks forks. Use the [attachment probes](#reuse-images-in-a-private-session) instead for per-attachment cache results.
 
@@ -192,12 +207,13 @@ To benchmark a specific workload:
 
 Use `scripts/prepare.sh` directly only to prepare without serving or to re-export. Stop the server first. Set the profile and concurrency in [.env](.env.example) before starting. A new profile with no record is prepared automatically unless `PREPARE=0`; `FLARE_CORE` bypasses preparation entirely. MTP stores the absolute path of the exported `model.safetensors` in `$STATE_DIR/core.path`.
 
-The [installer](tools/qwen4_setup.py) fetches [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/commit/395a4a2185b16318098862e7cdcdc34799d68de8) and the [matching recipes](https://github.com/local-inference-lab/hyperflare-recipes/commit/8b3f1bccb15081df973e6d62da1f382de5937c57) by commit, checks the patch and lock hashes, and uses [verified ARM64 archives](tools/qwen4_assets.py) for Flare, uv and Rust. The [locked preparation environment](requirements/uv.lock) includes `hf` and pins the [FlashInfer fork](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd). No global Python package, Rust toolchain or shell profile is changed. For an authenticated download, supply `HF_TOKEN` through protected credential storage; it is not required for the public checkpoint.
+For the default managed profile (`exporter-0.7.9-multi-vision`) and opt-in BF12 head (`exporter-0.7.9-bf12`), the [installer](tools/qwen4_setup.py) fetches [Hyperflare 0.7.9](https://github.com/NVIDIA/hyperflare-inference/commit/1eb3ad4557466162a463270542217440d2ac24da) and [matching recipes `92d9f7f3`](https://github.com/local-inference-lab/hyperflare-recipes/commit/92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9) by commit, checks patch and lock hashes, and uses [verified ARM64 archives](tools/qwen4_assets.py) for Flare, uv and Rust. The [0.7.9 locked preparation environment](requirements/uv-079.lock) includes `hf` and pins the [FlashInfer fork `040a51d9`](https://github.com/local-inference-lab/flashinfer/commit/040a51d9bb548dd7915d08aea68c5d5463596f05). Legacy 0.7.5 profiles and historical experiments remain on [Hyperflare 0.7.5](https://github.com/NVIDIA/hyperflare-inference/commit/395a4a2185b16318098862e7cdcdc34799d68de8), [recipes `8b3f1bcc`](https://github.com/local-inference-lab/hyperflare-recipes/commit/8b3f1bccb15081df973e6d62da1f382de5937c57) and [requirements/uv.lock](requirements/uv.lock) (`03328b4a`). No global Python package, Rust toolchain or shell profile is changed. For an authenticated download, supply `HF_TOKEN` through protected credential storage; it is not required for the public checkpoint.
 
 - [Preparation dependencies](patches/hyperflare-prepare-deps.patch): verify hashes for isolated ARM64 build dependencies, use Pillow 13 and remove the unused Accelerate dependency, including the Transformers `torch` extra.
-- [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch): require lossless FP32-to-BF16 conversion of the embedding scale and preserve separate NVFP4 expert gate/up scales with a shared input scale.
-- [Sparse attention](patches/hyperflare-qwen4-kv-tail.patch): prevent reads of unused, potentially non-finite KV entries past the live context.
-- The default `exporter-next-multi-vision` and previous uncached `exporter-packed` builds combine [packed short-text prefill](patches/hyperflare-qwen4-packed.patch) with [drafter selection](patches/hyperflare-qwen4-drafters.patch). Both check the selected drafter's pinned configuration and weight hashes and include the draft in the core identity. The default build also prepares the per-attachment cache graph.
+- [GPU KV codec switch](patches/hyperflare-no-gpu-kv-codec.patch): both 0.7.9 exporters pass `--no-gpu-kv-codec` to avoid reserving GPU resources for the codec. This export setting is separate from the runtime disk cache limit.
+- [Qwen4 0.7.9 base](patches/hyperflare-qwen4-079-base.patch) and [multi-vision](patches/hyperflare-qwen4-079-multi-vision.patch): port PLE/NVFP4 scale checks, sparse KV tail safety, packed short-text prefill, pinned drafter selection, `PreparedPLE` short-conv binding compatibility with FlashInfer `040a51d9`, and the per-attachment vision cache graph to recipes `92d9f7f3`.
+- Opt-in [BF12+CSR target head](patches/hyperflare-qwen4-079-bf12-head.patch) with [recipe PR #552](patches/hyperflare-recipes-bf12-csr.patch): enables `--target-head-quantization bf12` on `exporter-0.7.9-bf12`.
+- Legacy 0.7.5 exports retain [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch), [sparse attention](patches/hyperflare-qwen4-kv-tail.patch), [packed short-text prefill](patches/hyperflare-qwen4-packed.patch) and [drafter selection](patches/hyperflare-qwen4-drafters.patch).
 - Experimental [four-bit target KV](patches/hyperflare-qwen4-nvfp4-kv.patch) uses a separate exporter. It does not change an existing core.
 - [Experimental FlashInfer kernels](BENCHMARKS.md#flashinfer-kernel-trials) replace only the `b12x` subpackage inside a separate, unpublished build directory before installation. The installer checks the final tree digest. They do not upgrade the release environment in place.
 
@@ -209,7 +225,7 @@ Set `FLARE_CORE` in `.env` to the absolute primary file of a single-GPU GB10 exp
 
 Match `FLARE_PROFILE` and `PARALLEL` to an explicit core. To keep the previous single-lane MTP setup, set `FLARE_PROFILE=mtp` and `PARALLEL=1`. To reuse a previous one-slot MXFP8 batch export, set `DFLASH_DRAFTER=radixark`, `DFLASH_IMAGE_SLOTS=1`, `PACKED_PREFILL=0` and `DFLASH_ALPHA=1.5` with the original lane count. The new default does not silently reuse an incompatible record. To adopt it, stop the old server, leave `FLARE_CORE` unset and prepare the new profile; with `PREPARE=0` run `scripts/prepare.sh` explicitly. A custom `IGNITION_BIN` needs the packed and drafter patches.
 
-**Upgrading the previous managed 0.7.5 default?** Keep the same account and private `STATE_DIR`. Stop the server, keep the old tools, signed core, companions and trust store, and remove any `FLARE_BIN`, `IGNITION_BIN`, `FLARE_CORE`, `FLARE_VERSION=0.7.5` and `DFLASH_ALPHA` overrides from `.env` and the shell. Leave the cache settings unset for automatic selection. Preview with `./start.sh --dry-run`, then run `./start.sh`. The first cached launch needs a native build and a **new signed core**; it does not replace the old core record or change publisher approval. With `PREPARE=0`, prepare the new core explicitly with `scripts/prepare.sh` before starting. Later launches reuse the installed tools and matching signed core.
+**Upgrading an earlier managed 0.7.5 or 0.7.7 setup?** Keep the same account and private `STATE_DIR`. Stop the server, keep the old tools, signed core, companions and trust store, and remove any `FLARE_BIN`, `IGNITION_BIN`, `FLARE_CORE`, `FLARE_VERSION` and `DFLASH_ALPHA` overrides from `.env` and the shell. Leave the cache settings unset for automatic selection. Preview with `./start.sh --dry-run`, then run `./start.sh`. Upgrading from uncached 0.7.5 builds the managed 0.7.9 runtime and exports a new signed core; upgrading from a 0.7.7 cached core builds `flare-0.7.9-vision` immediately and can reuse the existing multi-vision core until you run `./stop.sh && scripts/prepare.sh` to re-export with `exporter-0.7.9-multi-vision`. With `PREPARE=0`, prepare any missing core explicitly with `scripts/prepare.sh` before starting. Later launches reuse the installed tools and matching signed core.
 
 **Using older manual tools or cores?** Explicit executable and core paths remain manual, even if named like the managed tools. Stop the old server using its original settings and preserve its state. To move from an older manual installation to a separate managed installation, clear the overrides from `.env` and the shell, choose a fresh private `STATE_DIR` and use the normal publisher review. Re-export older profiles for [speculative structured output and strict tool support](https://github.com/NVIDIA/hyperflare-inference/pull/1008). To keep manual setup, specify both executables and the original `STATE_DIR` in `.env` rather than relying on a previous shell's `PATH`.
 
@@ -217,12 +233,12 @@ Match `FLARE_PROFILE` and `PARALLEL` to an explicit core. To keep the previous s
 
 Flare's [native API](https://github.com/NVIDIA/hyperflare-inference/blob/395a4a2185b16318098862e7cdcdc34799d68de8/docs/api.md#L585-L598) accepts inline still images. The optional **local** client or gateway converts video to time-labelled stills and PDFs to page-labelled text or images. The new `/v1/videos` endpoint is for video generation on other cores, not Qwen4 video input. Text-only clients and native `image_url` requests to port 8888 do not need the decoder packages.
 
-On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. The default installation provides `uv` under `exporter-next-multi-vision`. For the previous uncached batch export use `work/spark-0.7.5/exporter-packed/uv/uv`; for other profiles use that exporter's `uv` path or your own `uv` executable.
+On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU decoders separately from the exporter. The default installation provides `uv` under `exporter-0.7.9-multi-vision`. For the previous uncached batch export use `work/spark-0.7.5/exporter-packed/uv/uv`; for other profiles use that exporter's `uv` path or your own `uv` executable.
 
 With Flare running:
 
 ```bash
-uv=work/spark-0.7.5/exporter-next-multi-vision/uv/uv
+uv=work/spark-0.7.5/exporter-0.7.9-multi-vision/uv/uv
 "$uv" venv --python 3.12 work/media
 "$uv" pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
 py=work/media/bin/python
@@ -290,7 +306,7 @@ The benchmark generates its own media. Use a fresh server and receipt path for e
 
 ### Reuse images in a private session
 
-The managed per-attachment cache is automatic for a trusted loopback service using concurrent Unbound + Dari `dflash2-mxfp8`, pinned B12X, FP8 KV and stock packed 4,096-token prefill. It holds eight image embeddings in memory and uses balanced 0.7.7 scheduling without saved scheduler timings unless overridden. Pair packing is off; it cut encoder launches but did not improve overall time in the [mixed replay](BENCHMARKS.md#independent-attachment-replay-and-eligible-pairs). `FLARE_VISION_PACK_PAIRS=1` opts into that experiment.
+The managed per-attachment cache is automatic for a trusted loopback service using concurrent Unbound + Dari `dflash2-mxfp8`, pinned B12X, FP8 KV and stock packed 4,096-token prefill. It holds eight image embeddings in memory and uses balanced 0.7.9 scheduling without saved scheduler timings unless overridden. Pair packing is off; it cut encoder launches but did not improve overall time in the [mixed replay](BENCHMARKS.md#independent-attachment-replay-and-eligible-pairs). `FLARE_VISION_PACK_PAIRS=1` opts into that experiment.
 
 Reuse is private and opt-in per request: run either client twice with the same private `--cache-session FILE` and re-send the same image in each call. You can change the question or attachment order. A hit skips GPU image encoding, not HTTP upload, CPU preparation, prompt processing or generation. It requires the same prepared image and actual encoder capacity; entries can be evicted and do not survive a restart.
 
@@ -307,7 +323,7 @@ For raw API calls, send an explicit nonempty `cache_salt` within one trusted sco
 The pinned source build may report `0.0.0`; verify the attachment flag in `run --help`, not the version string. On a dedicated idle loopback server, check the ordinary vision path, then check attachment hit/miss counts, partial history, eviction and isolation. Use fresh receipt paths:
 
 ```bash
-work/spark-0.7.5/flare-0.7.7-vision/flare run --help | grep -F -- --vision-attachment-cache-entries
+work/spark-0.7.5/flare-0.7.9-vision/flare run --help | grep -F -- --vision-attachment-cache-entries
 python3 tools/visioncheck.py
 work/media/bin/python tools/bench_image_replay.py --mode cache --reps 1 --receipt work/image-cache.json
 work/media/bin/python tools/bench_image_replay.py --mode cache --history --reps 1 --receipt work/image-cache-history.json
@@ -362,6 +378,9 @@ For **independent short text requests**, `PACKED_PREFILL=1` prepares a separate 
 [.env.example](.env.example) sets the profile, lane count and vision slots explicitly. Leave the drafter, packed prefill and vision cache settings commented so they adapt to profile and lane changes. The following shows the effective default on the supported loopback profile, not values to copy into `.env`. Leave `DFLASH_ALPHA` unset; the batch-dependent alpha schedule applies only to stock 0.7.5.
 
 ```dotenv
+FLARE_VERSION=0.7.9
+FLARE_SCHEDULER_POLICY=balanced
+SCHEDULER_COST_CACHE=0
 FLARE_PROFILE=dflash2-mxfp8
 PARALLEL=8
 DFLASH_IMAGE_SLOTS=2
@@ -600,9 +619,10 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `QWEN4_TARGET`, `PLE_DTYPE` | `unbound` and `nvidia` (FP8 only), `eidonix` (native NVFP4 only), or `chiseled`, `swift`, `mako-pro`, `mako-speed`, `qwen`, `unbound-bf16`, `omp`, `pi`, `kaio`, `super` (BF16 table by default, optional `fp8`). See [target and conversion notes](#alternative-checkpoints-and-prefill). |
 | `QWEN4_EXPERIMENT` | `stock` (default) or one [experimental export](#experimental-native-builds). Kernel-only variants require their own managed exporter and core record. Unset `IGNITION_BIN` and `FLARE_CORE`. |
 | `DFLASH_DRAFT_SCALE` | Unset by default. Set `1.00`, `1.05`, `1.10`, `1.15` or `1.20` to compile a specific proposal scale without changing target sampling. |
-| `FLARE_PRESET`, `--preset` | `default` or `agent`. The [agent runtime](#opt-in-agent-runtime) defaults to 0.7.7, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Runtime only. |
-| `FLARE_VERSION` | `0.7.7` for the managed attachment cache and `agent` preset, otherwise `0.7.5` by default. An explicit `0.7.5` opts out of automatic image caching. Use `0.7.7` explicitly for a compatible untagged custom `FLARE_BIN`. |
+| `FLARE_PRESET`, `--preset` | `default` or `agent`. The [agent runtime](#opt-in-agent-runtime) defaults to 0.7.9, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Runtime only. |
+| `FLARE_VERSION` | `0.7.9` for the managed attachment cache and `agent` preset, otherwise `0.7.5` by default. An explicit `0.7.5` or `0.7.7` opts out of automatic image caching. Set `0.7.9` (or `0.7.7` for legacy lab builds) explicitly for an untagged custom `FLARE_BIN`. |
 | `FLARE_SCHEDULER_POLICY` | `balanced` for the managed attachment cache or `agent` preset, otherwise Flare's settings. Explicit `balanced`, `interactive` or `throughput` overrides the default. Runtime only. |
+| `TARGET_HEAD_QUANTIZATION` | Unset by default. Set `bf12` to export the target vocabulary projection with BF12+CSR via `exporter-0.7.9-bf12` (Unbound with `dflash2` or `dflash2-mxfp8`, FP8 KV, pinned b12x and stock prefill). |
 | `PREFILL_KERNELS` | `stock` (default), `hc`, `accurate` or `accurate-hc`. Managed export only for the three alternatives. |
 | `PARALLEL`, `--parallel` | 8 on `dflash2-mxfp8`, 1 otherwise. Range 1–8. To increase beyond the prepared capacity, stop and re-export with the larger value. |
 | `DFLASH_IMAGE_SLOTS` | 2 on MXFP8 DFlash2 batches, 1 on other batches. Range 1 through `PARALLEL`. Selects an export, not a runtime override. |
@@ -666,7 +686,7 @@ python3 tools/bench_tasks.py --url http://127.0.0.1:8888 --receipt work/public.j
   --public work/academic --tiers off,high --max-tokens 4096 --high-budget 3072
 # One busy decoder with short arrivals; requires two or more lanes.
 python3 tools/bench_scheduler.py --receipt work/scheduler.json
-# Compare stateless and stored history on 0.7.7; on 0.7.5 use --mode stateless.
+# Compare stateless and stored history on 0.7.7 or 0.7.9; on 0.7.5 use --mode stateless.
 python3 tools/bench_responses.py --receipt work/responses.json
 ```
 

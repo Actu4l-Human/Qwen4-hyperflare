@@ -80,6 +80,19 @@ class InstallTest(unittest.TestCase):
         with patch.object(assets, "_download", side_effect=release):
             cli = assets.install_flare(self.root, version="0.7.7")
         self.assertEqual(cli.read_bytes(), b"new runtime")
+
+        def release_079(asset, target):
+            self.assertEqual(asset.url, "https://github.com/NVIDIA/hyperflare-inference/releases/"
+                                        "download/v0.7.9/flare-linux-arm64.tgz")
+            self.assertEqual(asset.sha256, "9189b7af7496093d8dddaf6c65ac157d94e4d00707788b55d0eff5626c8c9839")
+            target.write(payload)
+            target.seek(0)
+
+        r079 = self.root / "r079"
+        r079.mkdir(mode=0o700)
+        with patch.object(assets, "_download", side_effect=release_079):
+            cli_079 = assets.install_flare(r079, version="0.7.9")
+        self.assertEqual(cli_079.read_bytes(), b"new runtime")
         self.assertTrue(os.access(cli, os.X_OK))
         self.assertEqual((cli.parent / "LICENSE").read_bytes(), b"license")
 

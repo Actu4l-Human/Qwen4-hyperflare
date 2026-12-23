@@ -225,10 +225,15 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         del self.env['FLARE_PROFILE']
         default = self.prepare(DRY_RUN='1', IGNITION_BIN='')
         self.assertEqual(default.returncode, 0, default.stderr)
-        for arg in ('/exporter-next-multi-vision/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
-                    '--packed-prefill', '--dflash2-drafter dari', '--online-mxfp8-scope all',
+        for arg in ('/exporter-0.7.9-multi-vision/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
+                    '--packed-prefill', '--dflash2-drafter dari', '--online-mxfp8-scope all', '--no-gpu-kv-codec',
                     '--vision-attachment-cache-entries 8', 'core-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path'):
             self.assertIn(arg, default.stdout)
+        bf12 = self.prepare(DRY_RUN='1', IGNITION_BIN='', TARGET_HEAD_QUANTIZATION='bf12')
+        self.assertEqual(bf12.returncode, 0, bf12.stderr)
+        for arg in ('/exporter-0.7.9-bf12/venv/bin/ignition', '--target-head-quantization bf12',
+                    '--no-gpu-kv-codec', 'bf12-batch-packed-images2.path'):
+            self.assertIn(arg, bf12.stdout)
         self.assertNotIn('--language-model-only', default.stdout)
         for settings in (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(VISION_MULTI_IMAGE='0'),
                          dict(FLARE_VERSION='0.7.5'), dict(DFLASH_ALPHA='1.5'), dict(HOST='0.0.0.0')):
@@ -412,7 +417,7 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertIn('--vision-attachment-cache-entries 8', paired.stdout)
         self.assertNotIn('--vision-embedding-cache-entries', paired.stdout)
         self.assertNotEqual(first.stdout.splitlines()[-1], paired.stdout.splitlines()[-1])
-        self.assertIn('/exporter-next-multi-vision/', paired.stdout)
+        self.assertIn('/exporter-0.7.9-multi-vision/', paired.stdout)
         self.assertFalse(self.state.exists())
 
     def test_index_and_draft_kernel_experiments_do_not_alias_release_or_each_other(self):

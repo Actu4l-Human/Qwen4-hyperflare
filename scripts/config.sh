@@ -19,7 +19,7 @@ if [[ -f .env ]]; then
           PREFIX_CACHE_DISK_GIB|PREFIX_CACHE_MAX_AGE_SECONDS|SHARED_PREFIX_CHECKPOINTS) ;;
           VISION_EMBEDDING_CACHE_ENTRIES|FLARE_QWEN4_GDN_REPLAY|FLARE_QWEN4_DRAFT_TRACE) ;;
           DFLASH_HYBRID|DFLASH_CUTOFF_MODEL|DFLASH_DRAFT_SCALE|QWEN4_EXPERIMENT) ;;
-          VISION_MULTI_IMAGE|FLARE_VISION_PACK_PAIRS) ;;
+          VISION_MULTI_IMAGE|FLARE_VISION_PACK_PAIRS|TARGET_HEAD_QUANTIZATION) ;;
           HOST|PORT|SERVED_NAME|CONTEXT|PARALLEL|FLARE_BIN|IGNITION_BIN|FLARE_CORE|FLARE_PROFILE|FLARE_TRUST_STORE|FLARE_PUBLISHER_KEYS|FLARE_API_KEY_FILE|HF_CACHE|HF_TOKEN|HF_HUB_OFFLINE|CUDA_HOME|PREPARE|FOREGROUND|WAIT_TIMEOUT|INSPECT_TIMEOUT) ;;
           *) die "unsupported .env option $_key; see .env.example for Hyperflare settings" ;;
         esac ;;
@@ -45,7 +45,9 @@ export DRY_RUN=${DRY_RUN-0}
 
 # The runtime-only preset is resolved after parsing start.sh's CLI. Keep an
 # omitted version distinguishable from an explicit, incompatible release pin.
-case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7) ;; *) die 'FLARE_VERSION must be 0.7.5 or 0.7.7' ;; esac
+case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7|0.7.9) ;; *) die 'FLARE_VERSION must be 0.7.5, 0.7.7 or 0.7.9' ;; esac
+export TARGET_HEAD_QUANTIZATION=${TARGET_HEAD_QUANTIZATION:-}
+case $TARGET_HEAD_QUANTIZATION in ''|bf12) ;; *) die 'TARGET_HEAD_QUANTIZATION must be empty or bf12' ;; esac
 export QWEN4_TARGET=${QWEN4_TARGET:-unbound}
 unset ADAPTER_REPO ADAPTER_REVISION ADAPTER_SUBDIR
 case $QWEN4_TARGET in
@@ -238,7 +240,7 @@ if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
       $DFLASH_DRAFTER == dari && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
-      ${HOST:-127.0.0.1} == 127.0.0.1 && ${FLARE_VERSION:-0.7.7} == 0.7.7 &&
+      ${HOST:-127.0.0.1} == 127.0.0.1 && ${FLARE_VERSION:-0.7.9} == 0.7.9 &&
       ! -v DFLASH_ALPHA && -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
   QWEN4_AUTO_VISION=1
   VISION_MULTI_IMAGE=1
@@ -265,11 +267,28 @@ if [[ $VISION_MULTI_IMAGE == 1 ]]; then
 elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 fi
-if [[ -n $variant_suffix ]]; then
+if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+  [[ $QWEN4_TARGET == unbound && ( $FLARE_PROFILE == dflash2 || $FLARE_PROFILE == dflash2-mxfp8 ) &&
+     $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned && $PREFILL_KERNELS == stock ]] ||
+    die 'TARGET_HEAD_QUANTIZATION=bf12 requires Unbound with dflash2 or dflash2-mxfp8, FP8 KV, pinned b12x and stock prefill'
+  [[ -z $recipe_variant || $recipe_variant == multi-vision ]] ||
+    die "cannot combine $recipe_variant and TARGET_HEAD_QUANTIZATION=bf12"
+  if [[ $recipe_variant == multi-vision ]]; then
+    [[ $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
+      die 'multi-vision with TARGET_HEAD_QUANTIZATION=bf12 requires dflash2-mxfp8 and Dari'
+  fi
+  variant_suffix+="-bf12"
+elif [[ -n $variant_suffix ]]; then
   [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
-if [[ $QWEN4_TARGET != unbound || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
+if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+  extended_exporter=exporter-0.7.9-bf12
+elif [[ $recipe_variant == multi-vision ]]; then
+  [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
+  [[ $PREFILL_KERNELS == stock ]] || die "$recipe_variant requires PREFILL_KERNELS=stock"
+  extended_exporter=exporter-0.7.9-multi-vision
+elif [[ $QWEN4_TARGET != unbound || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
   [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
     die 'extended recipes require DFlash2 with B12X_PROFILE=pinned and FP8 KV'
   extended_exporter=exporter-next
@@ -305,8 +324,13 @@ case $FLARE_PROFILE in
     if [[ $KV_CACHE_FORMAT != fp8 ]]; then stem+="-kv4"; fi
     if [[ $B12X_PROFILE != pinned ]]; then stem+="-b12x-$B12X_PROFILE"; fi
     if [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 1 ]]; then stem+="-deterministic"; fi
-    export CORE_MARKER="$stem.path"
-    if [[ $QWEN4_AUTO_VISION == 1 ]]; then stem+="$variant_suffix"; fi
+    if [[ $QWEN4_AUTO_VISION == 1 ]]; then
+      # A single-lane override drops automatic vision, not the requested target head.
+      export CORE_MARKER="$stem${TARGET_HEAD_QUANTIZATION:+-$TARGET_HEAD_QUANTIZATION}.path"
+      stem+="$variant_suffix"
+    else
+      export CORE_MARKER="$stem.path"
+    fi
     stem+="-batch"
     if [[ $batch_packed == 1 ]]; then stem+="-packed"; fi
     if [[ $DFLASH_IMAGE_SLOTS != 1 ]]; then stem+="-images$DFLASH_IMAGE_SLOTS"; fi

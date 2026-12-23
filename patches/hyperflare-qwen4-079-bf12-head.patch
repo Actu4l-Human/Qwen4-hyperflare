@@ -1,0 +1,278 @@
+diff --git a/hyperflare_recipes/components/prompt_logprobs.py b/hyperflare_recipes/components/prompt_logprobs.py
+index 5652dc6..64f81d1 100644
+--- a/hyperflare_recipes/components/prompt_logprobs.py
++++ b/hyperflare_recipes/components/prompt_logprobs.py
+@@ -220,11 +220,14 @@ class PreparedPromptScoring:
+         logits = zeros((rows, local), logits_dtype)
+         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
+         from b12x.gemm.blockscaled import NVFP4LinearWeight
++        from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
+         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
+ 
+         self.parts = []
+         if isinstance(weight, torch.Tensor):
+             projection_type, options = UnquantizedProjection, {}
++        elif is_bf12_csr_weight(weight):
++            projection_type, options = BF12CSRProjection, {}
+         elif isinstance(weight, TensorFP8Weight):
+             projection_type, options = TensorFP8Projection, {}
+         else:
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index e96e80f..246992a 100644
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -221,8 +221,8 @@ class PreparationConfig(BasePreparationConfig):
+             raise ValueError("expert scale compression must be None or 'csf'")
+         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
+             raise ValueError("--mtp-expert-quantization requires MTP speculation")
+-        if self.target_head_quantization not in (None, "mxfp8"):
+-            raise ValueError("target head quantization must be mxfp8")
++        if self.target_head_quantization not in (None, "mxfp8", "bf12"):
++            raise ValueError("target head quantization must be mxfp8 or bf12")
+         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
+                 not self.mtp or self.speculative_method not in ("dflash2", "tether")):
+             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2 or Tether")
+@@ -895,27 +895,28 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+             and weights.lm_head is None
+             and weights.tree.lm_head.weight.dtype == torch.bfloat16
+         ):
+-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+-
+             bf16_head = weights.tree.lm_head.weight
+             bf16_head_bytes = bf16_head.nbytes
+-            reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
+-            target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
++            if config.target_head_quantization == "bf12":
++                from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
++
++                target_head = pack_bf12_csr_head(bf16_head, group=group if shard.world_size > 1 else None)
++                target_head_bytes = target_head.total_bytes
++            else:
++                from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
++
++                reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
++                target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
++                packed = target_head.weight
++                target_head_bytes = packed.values.nbytes + packed.scale_rows.nbytes
++                if (scale_mma := getattr(packed, "scale_mma", None)) is not None:
++                    target_head_bytes += scale_mma.nbytes
+             if has_parallel_draft and draft_head is None and config.target_head_quantization is None:
+                 draft_head = target_head
+             if mtp_weights is not None:
+                 # Release the transient BF16 head before deleting it; classic MTP drafts
+-                # through its NVFP4 draft_head, and clearing lm_head keeps each MXFP8
+-                # target-head leaf declared once under weights.lm_head.
++                # through its NVFP4 draft_head. Only weights owns the packed target head.
+                 mtp_weights = replace(mtp_weights, lm_head=None)
+-            scale_mma = getattr(target_head.weight, "scale_mma", None)
+-            # draft_head (if pre-allocated above) is outside ModelWeights.load's accounting,
+-            # so add target_head's MXFP8 footprint unconditionally when replacing BF16 lm_head.
+-            target_head_bytes = (
+-                target_head.weight.values.nbytes
+-                + target_head.weight.scale_rows.nbytes
+-                + (0 if scale_mma is None else scale_mma.nbytes)
+-            )
+             weights.tree.lm_head.weight = torch.nn.Parameter(
+                 torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
+             )
+diff --git a/hyperflare_recipes/recipes/qwen38/decoder.py b/hyperflare_recipes/recipes/qwen38/decoder.py
+index 6d6626a..47d0918 100644
+--- a/hyperflare_recipes/recipes/qwen38/decoder.py
++++ b/hyperflare_recipes/recipes/qwen38/decoder.py
+@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
+ 
+ import torch
+ 
++from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
+ from hyperflare_recipes.components.parallel import TensorParallelShard
+ from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
+ from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
+@@ -49,7 +50,10 @@ torch.utils._pytree.register_dataclass(DecoderAuxiliary)
+ class PreparedDecoderForward:
+     def __init__(self, decoder):
+         self.decoder = decoder
+-        self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
++        self.compilation_variant = with_bf12_csr_compilation_variant(
++            "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared",
++            getattr(decoder, "head_variant_weight", None),
++        )
+ 
+     def _compiled_stages_with_pre_begin(self, pre_begin=None):
+         from .staged import build_decoder_stages
+@@ -1498,13 +1502,19 @@ class PreparedDecoder:
+         self.vocabulary_parallel = bool(vocabulary_parallel)
+         self.local_logits = None
+         lm_head_weight = getattr(weights, "target_lm_head", weights.tree.lm_head.weight)
++        self.head_variant_weight = lm_head_weight if self.sample or scoring is not None else None
+         if not self.sample:
+             self.lm_head = None
+         elif vocabulary_runtime is None:
++            from hyperflare_recipes.components.bf12_csr import BF12CSRProjection, is_bf12_csr_weight
++
+             local_out = scratch.local_logits if (self.vocabulary_parallel and scratch.local_logits is not None) else scratch.logits
+             if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
+                 self.lm_head = UnquantizedProjection(scratch.sample_hidden, lm_head_weight,
+                     local_out, session=session, name=f"{name}.lm_head")
++            elif is_bf12_csr_weight(lm_head_weight):
++                self.lm_head = BF12CSRProjection(scratch.sample_hidden, lm_head_weight,
++                    local_out, session=session, name=f"{name}.lm_head")
+             else:
+                 from hyperflare_recipes.components.linear import QuantizedProjection
+ 
+diff --git a/hyperflare_recipes/recipes/qwen38/decoder_state.py b/hyperflare_recipes/recipes/qwen38/decoder_state.py
+index 9ed49c4..fa3cc38 100644
+--- a/hyperflare_recipes/recipes/qwen38/decoder_state.py
++++ b/hyperflare_recipes/recipes/qwen38/decoder_state.py
+@@ -504,6 +504,9 @@ class PreparedResume:
+                  local_logits=None, vocabulary_runtime=None, result_runtime=None, coordinator=None,
+                  sampling_workspace=None, workspace=None, grammar_delivery=None,
+                  dense_activation_mode: str = "auto"):
++        from hyperflare_recipes.components.bf12_csr import (
++            BF12CSRProjection, is_bf12_csr_weight, with_bf12_csr_compilation_variant,
++        )
+         from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+         from ignition.components.sampling import PreparedSampling
+ 
+@@ -521,6 +524,8 @@ class PreparedResume:
+         if vocabulary_runtime is None:
+             if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
+                 self.projection = UnquantizedProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
++            elif is_bf12_csr_weight(lm_head_weight):
++                self.projection = BF12CSRProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
+             else:
+                 self.projection = QuantizedProjection(sample_hidden, lm_head_weight, logits,
+                     session=session, name=name, activation_mode=dense_activation_mode, workspace=workspace)
+@@ -534,7 +539,9 @@ class PreparedResume:
+ 
+         resolved_gd = resolve_grammar_delivery(requests, grammar_delivery)
+         self.grammar_delivery = resolved_gd
+-        self.compilation_variant = "grammar" if resolved_gd is not None else "shared"
++        self.compilation_variant = with_bf12_csr_compilation_variant(
++            "grammar" if resolved_gd is not None else "shared", self.projection,
++        )
+         self._grammar_inputs = inputs
+         self._grammar_requests = requests
+         self._grammar_sequence = submission_sequence
+diff --git a/hyperflare_recipes/recipes/qwen38/dflash.py b/hyperflare_recipes/recipes/qwen38/dflash.py
+index cc95b78..bff9181 100644
+--- a/hyperflare_recipes/recipes/qwen38/dflash.py
++++ b/hyperflare_recipes/recipes/qwen38/dflash.py
+@@ -169,6 +169,7 @@ class PreparedTarget:
+             vocabulary_parallel=vocabulary_parallel,
+             **qsa_shard, **collectives)
+         self.forward.capture_context(metadata, owner.weights.config.draft, examples=owner.examples)
++        self.lm_head = self.forward.lm_head
+         self.auxiliary = self.forward.auxiliary
+         self.local_logits = self.forward.local_logits
+         self.scratch = SimpleNamespace(logits=self.forward.scratch.logits,
+@@ -212,6 +213,11 @@ class PreparedQwenContextAbsorption:
+         )
+         decoder.functional(session=session)
+         decoder.release_outputs()
++        from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
++
++        self.compilation_variant = with_bf12_csr_compilation_variant(
++            self.compilation_variant, getattr(decoder, "head_variant_weight", None),
++        )
+ 
+     def __call__(self):
+         decoder = self.decoder
+diff --git a/hyperflare_recipes/recipes/qwen38/mixed_model.py b/hyperflare_recipes/recipes/qwen38/mixed_model.py
+index 394a485..dd185b0 100644
+--- a/hyperflare_recipes/recipes/qwen38/mixed_model.py
++++ b/hyperflare_recipes/recipes/qwen38/mixed_model.py
+@@ -137,6 +137,9 @@ class PreparedMixedRound:
+                 session=owner.session, coordinator=owner.collectives["coordinator"], name=name + ".decode.sampling")
+ 
+     def functional(self, *, session):
++        from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
++
++        self.compilation_variant = with_bf12_csr_compilation_variant("shared", self.decoder.head_variant_weight)
+         self.packing.functional()
+         if self.enabled:
+             self.round.functional(session=session, dynamic_inputs=True)
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index d21b3ce..340ada5 100644
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -237,11 +237,11 @@ class Qwen38Parameters(RecipeParameters):
+         None,
+         flag="--target-head-quantization",
+         group="advanced options",
+-        choices=("mxfp8",),
++        choices=("mxfp8", "bf12"),
+         manifest_key="target_head_quantization",
+         scope=ParameterScope.TARGET_WEIGHT,
+         default_label="checkpoint precision",
+-        help="store the target vocabulary head as MXFP8 while loading instead of BF16",
++        help="store the BF16 target vocabulary head as MXFP8 or lossless BF12 + CSR (SM120/121); overrides online MXFP8 for lm_head only",
+         status_label=lambda v: f"target head {v.upper()}" if v else None,
+     )
+ 
+@@ -352,6 +352,10 @@ class Qwen38Parameters(RecipeParameters):
+                 "--draft-head-quantization mxfp8 requires BF16 checkpoint vocabulary weights; "
+                 "this checkpoint's lm_head is already MXFP8"
+             )
++        if self.target_head_quantization == "bf12" and any(
++            gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
++        ):
++            raise UsageError("--target-head-quantization bf12 requires SM120/121 GPUs")
+         if (
+             self.target_head_quantization is not None
+             and isinstance(context.checkpoint, Qwen38Checkpoint)
+@@ -416,7 +420,8 @@ class Qwen38Parameters(RecipeParameters):
+         if (
+             (
+                 self.target_head_quantization == "mxfp8"
+-                or (self.online_mxfp8.enabled and self.online_mxfp8.effective_scope == "all")
++                or (self.target_head_quantization is None
++                    and self.online_mxfp8.enabled and self.online_mxfp8.effective_scope == "all")
+             )
+             and not (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.mxfp8_lm_head)
+             and context.world_size
+diff --git a/hyperflare_recipes/recipes/qwen38/speculative_model.py b/hyperflare_recipes/recipes/qwen38/speculative_model.py
+index 0babe6c..6643c16 100644
+--- a/hyperflare_recipes/recipes/qwen38/speculative_model.py
++++ b/hyperflare_recipes/recipes/qwen38/speculative_model.py
+@@ -135,8 +135,13 @@ class PreparedPrefillAbsorption:
+     """Keep each draft prefix one token behind its committed target prefix."""
+ 
+     def __init__(self, owner, decoder, name, *, residual_output=None):
++        from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
++
+         self.owner, self.decoder = owner, decoder
+-        self.compilation_variant = "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
++        self.compilation_variant = with_bf12_csr_compilation_variant(
++            "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared",
++            getattr(decoder, "head_variant_weight", None),
++        )
+         tokens = decoder.state.tokens
+         self.metadata = owner.draft_metadata(tokens, decoder.state.rows)
+         self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True, allow_triton_gate=True)
+@@ -256,7 +261,13 @@ class PreparedSpeculativeRound:
+         from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+ 
+         self.grammar_delivery = resolve_grammar_delivery(owner.requests, getattr(owner, "grammar_delivery", None))
+-        self.compilation_variant = "grammar" if self.grammar_delivery is not None else "shared"
++        from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
++
++        decoder = getattr(self.decoder, "forward", self.decoder)
++        self.compilation_variant = with_bf12_csr_compilation_variant(
++            "grammar" if self.grammar_delivery is not None else "shared",
++            getattr(decoder, "head_variant_weight", None),
++        )
+         self.operations = None
+ 
+     def prepare(self):
+diff --git a/hyperflare_recipes/recipes/qwen38/tether.py b/hyperflare_recipes/recipes/qwen38/tether.py
+index efa4724..57cbd59 100644
+--- a/hyperflare_recipes/recipes/qwen38/tether.py
++++ b/hyperflare_recipes/recipes/qwen38/tether.py
+@@ -565,6 +565,7 @@ class PreparedTetherTarget:
+             **collectives,
+         )
+         self.auxiliary = None
++        self.lm_head = self.forward.lm_head
+         self.local_logits = self.forward.local_logits
+         self.scratch = SimpleNamespace(
+             logits=self.forward.scratch.logits,
