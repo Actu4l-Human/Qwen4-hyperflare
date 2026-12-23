@@ -1,8 +1,8 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d1adeb800 100644
+index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac84b6464a3 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
-@@ -1471,6 +1471,12 @@ pub struct ServingOptions {
+@@ -1543,6 +1543,12 @@ pub struct CoreOptions {
          value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
      pub embedding_table_workers: Option<usize>,
  
@@ -15,15 +15,7 @@ index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d
      /// Maximum drafts per round; 0 disables speculation [default: core setting].
      #[arg(long, value_name = "N", help_heading = "Speculation options")]
      pub mtp_draft_tokens: Option<usize>,
-@@ -1667,6 +1673,7 @@ impl Run {
-                 no_embedding_table_resident_scales: false,
-                 no_embedding_table_prefetch: false,
-                 embedding_table_workers: None,
-+                vision_embedding_cache_entries: 0,
-                 mtp_draft_tokens: None,
-                 mtp_adaptive_verification: false,
-                 no_mtp_adaptive_verification: false,
-@@ -1759,6 +1766,9 @@ impl ServingOptions {
+@@ -1788,6 +1794,9 @@ impl ServingOptions {
          if let Some(n) = self.max_concurrency {
              options.extend(["--max-concurrency".into(), n.to_string()]);
          }
@@ -33,7 +25,7 @@ index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d
          if let Some(n) = self.mtp_draft_tokens {
              options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
          }
-@@ -1872,6 +1882,7 @@ impl ServingOptions {
+@@ -1901,6 +1910,7 @@ impl ServingOptions {
              no_embedding_table_prefetch: self.no_embedding_table_prefetch,
              embedding_table_workers: self.embedding_table_workers,
              max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
@@ -41,7 +33,7 @@ index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d
              mtp_draft_tokens: self.mtp_draft_tokens,
              mtp_verification_token_budget: None,
              mtp_max_verification_token_budget: None,
-@@ -2284,6 +2295,14 @@ mod tests {
+@@ -2344,6 +2354,14 @@ mod tests {
          }
      }
  
@@ -56,7 +48,7 @@ index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d
      #[test]
      fn omitted_limits_preserve_core_defaults() {
          let args = run(&["flare", "run", "model.safetensors"]);
-@@ -2300,6 +2319,7 @@ mod tests {
+@@ -2360,6 +2378,7 @@ mod tests {
                  .contains(&"--embedding-table-cache-size".to_owned())
          );
          assert_eq!(options.max_concurrency, None);
@@ -65,7 +57,7 @@ index a7d19c57f1dee12ebc2751e216984816f6b260d5..80aad8a8bbb3592acd254de163c3717d
          assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
          assert_eq!(options.memory_limit, None);
 diff --git a/helios/src/execution.rs b/helios/src/execution.rs
-index 32d78821ddfa27470439210a9156e7a7316b436d..3c3e3b62328ce4f473d692c7c12d8dc601e8a3b1 100644
+index 663c3d5e1b9bcf7433083613a0c5ea94342e8e53..e8dda32d721a2b1bd2bad0dde71b87b8ecd399a7 100644
 --- a/helios/src/execution.rs
 +++ b/helios/src/execution.rs
 @@ -11,6 +11,13 @@ pub(crate) mod host_wait;
@@ -243,10 +235,10 @@ index 0b41e839d1006e2264b80522c4df9bb87db70ddc..b0fd32f202dc887e5ebee28d4e44bb97
          &mut self,
          config: &ModelConfig,
 diff --git a/helios/src/runtime_core/selection.rs b/helios/src/runtime_core/selection.rs
-index 5cecfbd5d2ace33d700bcd3dc7bc1bceb9b61d04..3157ed62ef2389e81ad9609c8ef441f13c8f7cdb 100644
+index 363125d247f531e66b30d59afbcec19e2e0718c5..b672fc71e5298c919badfbcf4cf449f6d528d7f2 100644
 --- a/helios/src/runtime_core/selection.rs
 +++ b/helios/src/runtime_core/selection.rs
-@@ -46,6 +46,8 @@ pub struct LoadOptions {
+@@ -59,6 +59,8 @@ pub struct LoadOptions {
      /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
      pub embedding_table_workers: Option<usize>,
      pub max_concurrency: Option<usize>,
@@ -255,9 +247,9 @@ index 5cecfbd5d2ace33d700bcd3dc7bc1bceb9b61d04..3157ed62ef2389e81ad9609c8ef441f1
      pub mtp_draft_tokens: Option<usize>,
      /// Select one exact packed verification capacity per batch before proposal sampling.
      pub mtp_verification_token_budget: Option<usize>,
-@@ -299,6 +301,11 @@ impl LoadOptions {
-         let selected_token_capacity = verification_token_limit.map_or(token_capacity, |budget| token_capacity.min(budget as u64));
-         let widths: Vec<_> = widths.into_iter().filter(|_| enabled).collect();
+@@ -358,6 +360,11 @@ impl LoadOptions {
+             selected_token_capacity, ..
+         } = self.speculation(execution, active, config)?;
          let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
 +        if self.vision_embedding_cache_entries > crate::execution::VISION_EMBEDDING_MAX_ENTRIES
 +            || (self.vision_embedding_cache_entries != 0 && (multi_rank || !has_text || !has_vision || has_diffusion))
@@ -267,7 +259,7 @@ index 5cecfbd5d2ace33d700bcd3dc7bc1bceb9b61d04..3157ed62ef2389e81ad9609c8ef441f1
          let mut rank_catalog = None;
          let mut rank_tuning_catalog = None;
          for (rank, core) in cores.iter_mut().enumerate() {
-@@ -309,6 +316,22 @@ impl LoadOptions {
+@@ -368,6 +375,22 @@ impl LoadOptions {
              if execution.max_active != prepared as u64 {
                  return Err(invalid("rank concurrency capacities differ"));
              }
@@ -290,7 +282,7 @@ index 5cecfbd5d2ace33d700bcd3dc7bc1bceb9b61d04..3157ed62ef2389e81ad9609c8ef441f1
              let all_serving_names: HashSet<_> = execution.graphs.iter().map(|graph| graph.name.clone()).collect();
              let mut names = HashSet::new();
              let mut variants = HashSet::new();
-@@ -443,7 +466,8 @@ impl LoadOptions {
+@@ -502,7 +525,8 @@ impl LoadOptions {
              }
              let limits = batch_limits(&execution.graphs, enabled, active);
              execution.graphs.retain(|graph| {
@@ -301,10 +293,10 @@ index 5cecfbd5d2ace33d700bcd3dc7bc1bceb9b61d04..3157ed62ef2389e81ad9609c8ef441f1
                          || graph.speculation_enabled.is_none_or(|value| value == enabled))
                      && (graph.kind != "decode" || !enabled)
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index 4fb03cd72dd85d61d23d7b45545189ac863fd325..e0ba3f5d6850dccebd627cf0c20f7e043421a086 100644
+index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b942186cbd6 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -4553,7 +4553,17 @@ impl RequestScheduler {
+@@ -4582,7 +4582,17 @@ impl RequestScheduler {
          {
              return Err("speculative round completion requires its terminal confidence sidecar".into());
          }
@@ -323,7 +315,7 @@ index 4fb03cd72dd85d61d23d7b45545189ac863fd325..e0ba3f5d6850dccebd627cf0c20f7e04
      }
  
      pub fn complete_packed_round(
-@@ -4587,7 +4597,7 @@ impl RequestScheduler {
+@@ -4616,7 +4626,7 @@ impl RequestScheduler {
                  .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
              return Err("invalid speculative round confidence sidecar".into());
          }
@@ -332,7 +324,7 @@ index 4fb03cd72dd85d61d23d7b45545189ac863fd325..e0ba3f5d6850dccebd627cf0c20f7e04
      }
  
      fn complete_inner(
-@@ -4597,6 +4607,7 @@ impl RequestScheduler {
+@@ -4626,6 +4636,7 @@ impl RequestScheduler {
          timing: crate::execution::ExecutionTiming,
          survival: Option<&[Vec<f32>]>,
          confidence: Option<&[Vec<f32>]>,
@@ -340,7 +332,7 @@ index 4fb03cd72dd85d61d23d7b45545189ac863fd325..e0ba3f5d6850dccebd627cf0c20f7e04
      ) -> Result<Vec<GeneratedToken>> {
          if records.len() < self.limits.request_capacity() || records.len() > REQUEST_LANES {
              return Err("completion does not cover the prepared request capacity".into());
-@@ -4763,6 +4774,7 @@ impl RequestScheduler {
+@@ -4792,6 +4803,7 @@ impl RequestScheduler {
                  );
              }
          }
@@ -348,7 +340,7 @@ index 4fb03cd72dd85d61d23d7b45545189ac863fd325..e0ba3f5d6850dccebd627cf0c20f7e04
          let allow_queued_spec_probe = step.step.kind == GraphKind::Speculative;
          self.refresh
              .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
-@@ -4772,7 +4784,10 @@ impl RequestScheduler {
+@@ -4801,7 +4813,10 @@ impl RequestScheduler {
              unreachable!("validated text submission");
          };
          self.refresh.complete(submission.origin, timing);
@@ -419,7 +411,7 @@ index c20ffb02fca168cf06cf99af62b5212361a1cc6b..5e8e160c5951d7da794077f00f38d2cf
                  "cache_lookup_tokens_total",
                  "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d 100644
+index c51229af23aa4dcb6e7897924e88495267b266ed..fbd5bcb2e58a66f6af524bfae0863e1fa48deef4 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
 @@ -18,6 +18,20 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
@@ -443,7 +435,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
  
  use crate::{
      AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
-@@ -1166,7 +1180,7 @@ struct Active<'a> {
+@@ -1177,7 +1191,7 @@ struct Active<'a> {
      last_token: Option<u32>,
      next_image: usize,
      selected_images: Vec<crate::frontend::images::PreparedImageInput>,
@@ -452,7 +444,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
      stops: super::stops::TokenStops,
      text_stops: Option<super::stops::TextStops<'a>>,
      carried: Carried,
-@@ -1394,6 +1408,9 @@ pub(crate) trait RuntimeExecutor: 'static {
+@@ -1410,6 +1424,9 @@ pub(crate) trait RuntimeExecutor: 'static {
      fn park(&self) -> bool;
      fn outstanding(&self) -> usize;
      fn has_copy_gate(&self) -> bool;
@@ -462,7 +454,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
      fn set_offload_background_urgent(&self, urgent: bool);
      fn supports_kv_page_migration(&self) -> bool {
          false
-@@ -1486,6 +1503,9 @@ impl RuntimeExecutor for RankExecutor {
+@@ -1502,6 +1519,9 @@ impl RuntimeExecutor for RankExecutor {
      fn has_copy_gate(&self) -> bool {
          RankExecutor::has_copy_gate(self)
      }
@@ -472,7 +464,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
      fn set_offload_background_urgent(&self, urgent: bool) {
          RankExecutor::set_offload_background_urgent(self, urgent)
      }
-@@ -2197,6 +2217,21 @@ impl ModelRuntime {
+@@ -2213,6 +2233,21 @@ impl ModelRuntime {
                      queue_capacity,
                  );
                  worker.omni = omni_diffusion;
@@ -494,7 +486,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                  #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                  if let Some((cache, _restored)) = graph_cost_cache {
                      worker.attach_cost_cache(cache);
-@@ -2778,11 +2813,9 @@ pub(super) type ImagePreparationJob = (
+@@ -2822,11 +2857,9 @@ pub(super) type ImagePreparationJob = (
      RequestHandle,
      crate::frontend::images::PreparedImageInput,
      Arc<AtomicBool>,
@@ -508,7 +500,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
  
  pub(super) struct ImagePreparation {
      sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
-@@ -2801,15 +2834,19 @@ impl ImagePreparation {
+@@ -2845,15 +2878,19 @@ impl ImagePreparation {
          let worker_stop = stop.clone();
          let worker_undrained = undrained.clone();
          let thread = thread::spawn(move || {
@@ -531,7 +523,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                      })) {
                          Ok(result) => result,
                          Err(_) => Err(Error::execution(
-@@ -2995,6 +3032,9 @@ struct Worker<'a> {
+@@ -3039,6 +3076,9 @@ struct Worker<'a> {
      image_preparation: Option<ImagePreparation>,
      preparing_image: Option<RequestHandle>,
      image_preparation_cursor: usize,
@@ -541,7 +533,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
      can_toggle_grammar_in_place: bool,
      grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
      async_grammar_covers_standard: bool,
-@@ -3167,6 +3207,8 @@ impl<'a> Worker<'a> {
+@@ -3211,6 +3251,8 @@ impl<'a> Worker<'a> {
              image_preparation: None,
              preparing_image: None,
              image_preparation_cursor: 0,
@@ -550,7 +542,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
              can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                  || sampling_graphs_bind_grammar_enabled(config),
              grammar_delivery: None,
-@@ -3452,6 +3494,9 @@ impl<'a> Worker<'a> {
+@@ -3496,6 +3538,9 @@ impl<'a> Worker<'a> {
                      return Ok(());
                  }
                  let result = self.scheduler.reset_prefix_cache();
@@ -560,7 +552,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                  self.flush_store_evictions();
                  self.update_metrics();
                  let _ = reply.send(result);
-@@ -3782,6 +3827,9 @@ impl<'a> Worker<'a> {
+@@ -3856,6 +3901,9 @@ impl<'a> Worker<'a> {
          }
          self.scheduler.assert_idle()?;
          executor.synchronize_idle()?;
@@ -570,7 +562,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
          let peer = executor.sleep_peers(level, timeout)?;
          let local = match controller.sleep(level) {
-@@ -4288,7 +4336,7 @@ impl<'a> Worker<'a> {
+@@ -4362,7 +4410,7 @@ impl<'a> Worker<'a> {
              {
                  match prepared {
                      Ok(Some(images)) => {
@@ -579,7 +571,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                          self.scheduler
                              .diffusion_conditioned_inputs_ready(handle, true)?;
                      }
-@@ -5152,6 +5200,15 @@ impl<'a> Worker<'a> {
+@@ -5226,6 +5274,15 @@ impl<'a> Worker<'a> {
                                      active.request,
                                      image.clone(),
                                      active.incoming.cancelled.clone(),
@@ -595,7 +587,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                                  )
                              })
                          }
-@@ -5176,6 +5233,7 @@ impl<'a> Worker<'a> {
+@@ -5250,6 +5307,7 @@ impl<'a> Worker<'a> {
                                          active_diff.handle,
                                          image.clone(),
                                          active_diff.incoming.cancelled_handle(),
@@ -603,7 +595,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
                                      )
                                  })
                          }
-@@ -5377,7 +5435,20 @@ impl<'a> Worker<'a> {
+@@ -5451,7 +5509,20 @@ impl<'a> Worker<'a> {
                  }
              }
          }
@@ -625,7 +617,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
              self.scheduler.complete_packed_round_with_survival(
                  completion.fence, &completion.records, completion.timing,
                  &confidence[..measured_step.batch_capacity],
-@@ -5389,6 +5460,15 @@ impl<'a> Worker<'a> {
+@@ -5463,6 +5534,15 @@ impl<'a> Worker<'a> {
                  completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
              )?
          };
@@ -641,7 +633,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          if let Some(audio_variant) = audio_variant
              && !pending_audio_chunks.is_empty()
          {
-@@ -6502,7 +6582,17 @@ impl<'a> Worker<'a> {
+@@ -6576,7 +6656,17 @@ impl<'a> Worker<'a> {
          Ok(true)
      }
  
@@ -659,7 +651,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          self.scheduler.commit(step, fence)?;
          let inputs = self
              .inputs
-@@ -6512,29 +6602,20 @@ impl<'a> Worker<'a> {
+@@ -6586,29 +6676,20 @@ impl<'a> Worker<'a> {
              let request = self.active[step.lanes[0].request.slot as usize]
                  .as_mut()
                  .ok_or("missing active vision request")?;
@@ -703,7 +695,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
              request.prepared_image = None;
              request.next_image += 1;
              self.preparing_image = None;
-@@ -6587,6 +6668,27 @@ impl<'a> Worker<'a> {
+@@ -6661,6 +6742,27 @@ impl<'a> Worker<'a> {
          Ok(())
      }
  
@@ -731,7 +723,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
      fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
          self.check_async_transfers()?;
          self.scheduler
-@@ -6613,7 +6715,11 @@ impl<'a> Worker<'a> {
+@@ -6687,7 +6789,11 @@ impl<'a> Worker<'a> {
          }
          validate_sampling_admissions(step, &self.admissions)?;
          let fence = executor.next_fence()?;
@@ -744,7 +736,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          debug_assert_eq!(
              self.scheduler
                  .submitted_step(fence)
-@@ -6670,6 +6776,14 @@ impl<'a> Worker<'a> {
+@@ -6744,6 +6850,14 @@ impl<'a> Worker<'a> {
                  });
              }
          }
@@ -759,7 +751,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          let submitted_ns = super::observation::monotonic_ns();
          let staged_grammar_hint = if let Some(controller) = &self.grammar_delivery
              && executor.manifest().graphs[graph].grammar_delivery
-@@ -6706,6 +6820,10 @@ impl<'a> Worker<'a> {
+@@ -6780,6 +6894,10 @@ impl<'a> Worker<'a> {
          if submitted? != Some(fence) {
              return Err("executor refused a reserved scheduler submission".into());
          }
@@ -770,7 +762,7 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
          observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
          if step.kind.is_text_forward()
              || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
-@@ -8733,7 +8851,7 @@ mod tests {
+@@ -8807,7 +8925,7 @@ mod tests {
          assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
          let mut preparing_image = Some(failed);
          active[failed.slot as usize].as_mut().unwrap().prepared_image =
@@ -780,10 +772,10 @@ index c22c1ec9b35dccb394a0628699c1e3865d97427e..b8f6f15aa2f7f2e3eb8ea3e37f696111
              &stopped,
              &mut scheduler,
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index 2beff5f674b3079cdb03e9ab640238a91ec25c79..a7527dbbd438d01f3a52a5ae0f330f7b0f177c14 100644
+index 3ad2c0ec0ba75a477a5e61cd85c96b03757f4cc0..15606250468ce85d84fa2a185669d4bc7a1ef308 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
-@@ -7457,7 +7457,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
+@@ -7459,7 +7459,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
      res_tx
          .send((
              handle,
@@ -792,7 +784,7 @@ index 2beff5f674b3079cdb03e9ab640238a91ec25c79..a7527dbbd438d01f3a52a5ae0f330f7b
          ))
          .unwrap();
      assert!(worker.complete_image_preparation().unwrap());
-@@ -7663,7 +7663,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
+@@ -7665,7 +7665,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
              res_tx
                  .send((
                      handle,

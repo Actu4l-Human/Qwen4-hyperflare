@@ -1,5 +1,5 @@
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6af6e0b2e 100644
+index f5507ebf3bfd2bc1b1ea0bfb709b3d7c5ef847fe..99902651bef40eaf9ea8aa5c589919e583eff9e8 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -319,6 +319,7 @@ struct ConditionedWindow {
@@ -50,7 +50,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
              submissions: BTreeMap::new(),
              completed: Fence(0),
              submitted: Fence(0),
-@@ -1998,6 +2018,9 @@ impl RequestScheduler {
+@@ -2018,6 +2038,9 @@ impl RequestScheduler {
      pub fn completed(&self) -> Fence {
          self.completed
      }
@@ -60,7 +60,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
      pub fn submitted(&self) -> Fence {
          self.submitted
      }
-@@ -2673,6 +2696,7 @@ impl RequestScheduler {
+@@ -2693,6 +2716,7 @@ impl RequestScheduler {
                  .is_some_and(|diff| diff.rgb_buf_owner.is_some())
              || !self.cache.pending_retirement().is_empty()
              || !self.retired.is_empty()
@@ -68,7 +68,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
              || !self.tickets.is_empty()
              || self.cache.has_pins()
      }
-@@ -2692,6 +2716,10 @@ impl RequestScheduler {
+@@ -2712,6 +2736,10 @@ impl RequestScheduler {
          !self.free_image_slots.is_empty()
      }
  
@@ -79,7 +79,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
      pub fn set_audio_input_slots(&mut self, slots: usize) {
          self.free_audio_slots = (0..slots).collect();
      }
-@@ -3774,27 +3802,30 @@ impl RequestScheduler {
+@@ -3803,27 +3831,30 @@ impl RequestScheduler {
  
      /// Partitions ordered `(index, input)` pairs into contiguous `inputs` index ranges
      /// whose total feature count fits within `capacity`, paired with each window's
@@ -115,7 +115,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
              features += input.feature_range.len();
          }
          windows
-@@ -3818,7 +3849,7 @@ impl RequestScheduler {
+@@ -3847,7 +3878,7 @@ impl RequestScheduler {
              prompt_tokens,
          )
          .into_iter()
@@ -124,7 +124,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
          .collect();
          ends.sort_unstable();
          ends.dedup();
-@@ -3868,9 +3899,10 @@ impl RequestScheduler {
+@@ -3897,9 +3928,10 @@ impl RequestScheduler {
              request.prompt_tokens,
          )
          .into_iter()
@@ -136,7 +136,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
              features: inputs[range.clone()]
                  .iter()
                  .map(|input| input.feature_range.clone())
-@@ -5058,8 +5090,14 @@ impl RequestScheduler {
+@@ -5087,8 +5119,14 @@ impl RequestScheduler {
          }
          for lane in &step.lanes {
              let pending = self.pending_token_ceiling(lane.request) as u64;
@@ -152,7 +152,7 @@ index c3f6b1224f5edc4f0598eda3c087ed86950bcbdc..c3d6f033ac5033182cf7a590ad2825f6
              }
          }
          self.advance_retirement(fence)?;
-@@ -5289,6 +5327,15 @@ impl RequestScheduler {
+@@ -5322,6 +5360,15 @@ impl RequestScheduler {
              }
          }
          self.retired = waiting;
@@ -486,10 +486,10 @@ index cdb6ef5f7f63ee3dabceeba80ce0ba0b0e5df219..d2494fa4e502cde306131c53db420716
 +    assert_eq!(scheduler.free_image_slot_count(), 1);
 +}
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f2c43e254 100644
+index d60afeebbd009795346cf0e2c3480bc8b2d27c93..338f505cdf1e60a35e9bd0b4b76b63156199b10e 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
-@@ -702,6 +702,9 @@ struct Incoming {
+@@ -713,6 +713,9 @@ struct Incoming {
      record: super::metrics::RequestRecord,
      /// Consult the host prefix store at admission; cleared after a failed restore.
      host_lookup: bool,
@@ -499,7 +499,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
      /// Admitted once already, so the admission counter is not advanced again.
      readmitted: bool,
      prompt_score_end: usize,
-@@ -734,7 +737,7 @@ struct Incoming {
+@@ -745,7 +748,7 @@ struct Incoming {
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  enum AdmissionBlock {
      /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
@@ -508,7 +508,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
      /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
      /// restore-wait deadline expiry, or pool-lookup completion.
      StoreInbound,
-@@ -745,8 +748,19 @@ enum AdmissionBlock {
+@@ -756,8 +759,19 @@ enum AdmissionBlock {
      KvMigration,
  }
  
@@ -529,7 +529,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
          match self {
              Self::Capacity(saved) => saved == resources,
              Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
-@@ -978,6 +992,7 @@ impl Incoming {
+@@ -989,6 +1003,7 @@ impl Incoming {
              })
          {
              self.pool_lookup_started = None;
@@ -537,7 +537,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
              if !self.is_group_follower() {
                  self.blocked = None;
              }
-@@ -2741,6 +2756,7 @@ impl ModelRuntime {
+@@ -2785,6 +2800,7 @@ impl ModelRuntime {
                  timings: Default::default(),
                  record: Default::default(),
                  host_lookup,
@@ -545,7 +545,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
                  readmitted: false,
                  blocked: None,
                  pool_lookup: None,
-@@ -4843,14 +4859,15 @@ impl<'a> Worker<'a> {
+@@ -4917,14 +4933,15 @@ impl<'a> Worker<'a> {
                  incoming.poll_restore_wait(now);
              }
              // Full scheduler stats would scan every cached checkpoint on each pass.
@@ -569,7 +569,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
              let now = std::time::Instant::now();
              let eligible = |incoming: &Incoming| {
                  !incoming
-@@ -4896,6 +4913,16 @@ impl<'a> Worker<'a> {
+@@ -4970,6 +4987,16 @@ impl<'a> Worker<'a> {
                  }
                  continue;
              }
@@ -586,7 +586,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
              let mut plan_refreshed = if let Some(store) =
                  self.store.as_mut().filter(|store| store.pooled())
              {
-@@ -5079,6 +5106,11 @@ impl<'a> Worker<'a> {
+@@ -5153,6 +5180,11 @@ impl<'a> Worker<'a> {
                  .cloned()
                  .collect();
              let inputs = conditioned_inputs_from_images(&selected_images);
@@ -598,7 +598,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
              if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                  self.scheduler.cancel(handle)?;
                  if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
-@@ -6516,6 +6548,7 @@ impl<'a> Worker<'a> {
+@@ -6590,6 +6622,7 @@ impl<'a> Worker<'a> {
          incoming.prompt.tokens = tokens;
          incoming.prompt.max_new_tokens = remaining;
          incoming.one_shot_mask = one_shot_mask;
@@ -606,7 +606,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
          incoming.readmitted = true;
          // A request parked before committing any token has not started output
          // yet, so its wait through the park and readmission is queue time.
-@@ -6957,6 +6990,7 @@ impl<'a> Worker<'a> {
+@@ -7031,6 +7064,7 @@ impl<'a> Worker<'a> {
          let mut requeued = Vec::new();
          let mut released = false;
          let mut fetched = false;
@@ -614,7 +614,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
          for event in events {
              match event {
                  StoreEvent::Stored {
-@@ -6964,6 +6998,7 @@ impl<'a> Worker<'a> {
+@@ -7038,6 +7072,7 @@ impl<'a> Worker<'a> {
                  } => {
                      match &result {
                          Ok(bytes) => {
@@ -622,7 +622,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
                              self.scheduler.mark_checkpoint_host_resident(
                                  checkpoint,
                                  Some(estimate_restore_ns(*bytes)),
-@@ -6995,13 +7030,17 @@ impl<'a> Worker<'a> {
+@@ -7069,13 +7104,17 @@ impl<'a> Worker<'a> {
                      }
                  }
                  StoreEvent::Fetched { key, result } => {
@@ -647,7 +647,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
                      }
                      // A ticket without waiters can become an evictable checkpoint without
                      // changing free counts. Its completion must still wake admissions.
-@@ -7054,6 +7093,15 @@ impl<'a> Worker<'a> {
+@@ -7128,6 +7167,15 @@ impl<'a> Worker<'a> {
          for key in self.scheduler.take_reused() {
              store.reused(key);
          }
@@ -663,7 +663,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
          if released || fetched {
              for incoming in self
                  .pending
-@@ -7554,6 +7602,7 @@ impl<'a> Worker<'a> {
+@@ -7628,6 +7676,7 @@ impl<'a> Worker<'a> {
          }
          let active = self.clear_active_slot(slot).unwrap();
          let mut incoming = active.incoming;
@@ -671,7 +671,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
          if let Some(grammar) = reclaimed_grammar {
              incoming.prompt.grammar = Some(grammar);
          }
-@@ -7655,14 +7704,15 @@ fn next_admission(
+@@ -7729,14 +7778,15 @@ fn next_admission(
      parked: &VecDeque<(Incoming, Parked<'_>)>,
      pending: &VecDeque<Incoming>,
  ) -> Option<crate::scheduler::NextAdmission> {
@@ -695,7 +695,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
      parked
          .iter()
          .map(|(incoming, _)| incoming)
-@@ -8570,6 +8620,7 @@ mod tests {
+@@ -8644,6 +8694,7 @@ mod tests {
              timings: Default::default(),
              record: Default::default(),
              host_lookup: true,
@@ -704,7 +704,7 @@ index 28f69f8a21e4466ab93ba8b14104ffb0421379be..23ffe07e568655d14d1801abd2bf9e2f
              prompt_score_end: 0,
              prompt_scored: 0,
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index 36685cad0d6d8ac0e6288a6692529b675284f815..6b2d0d5d983862c2e3f97b5703358ea56314e762 100644
+index e584cc5539edf9e3fe8d1e4ab385dba044228e44..c1d34a5bbf7e3845a74765124610ae9d4bf40ae7 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
 @@ -282,6 +282,7 @@ impl Fixture {
@@ -763,9 +763,9 @@ index 36685cad0d6d8ac0e6288a6692529b675284f815..6b2d0d5d983862c2e3f97b5703358ea5
      for incoming in &worker.pending {
          assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
          incoming
-@@ -22562,3 +22565,277 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
-     assert_eq!(flushed_keys.lock().unwrap().len(), 2);
-     assert!(worker.scheduler.prefix_cache_empty());
+@@ -22728,3 +22731,277 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
+     assert_eq!(report.remaining_checkpoints, 1);
+     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
  }
 +
 +#[test]
@@ -1055,10 +1055,10 @@ index f0ffcb133d46ed5378dc78eb82ccab43a8548eda..c2ec53cedb81e6bfbd42e4d64213ab79
  ## TLA+ models and Rust conformance
  
 diff --git a/verification/helios-lifecycle/check.py b/verification/helios-lifecycle/check.py
-index ec597a8f1bc6d7037ca8419469866b08f25ae82f..609253a9ea7ebf529c1de102ea9c985bfe15f281 100644
+index 2d7eae2e3a888fac439cc454e6dea8ecf1e3ebc7..b67f5d92fee554540220e0a1311c29c9d759057a 100644
 --- a/verification/helios-lifecycle/check.py
 +++ b/verification/helios-lifecycle/check.py
-@@ -1582,6 +1582,61 @@ def main():
+@@ -1605,6 +1605,61 @@ def main():
                       "assign_audio_input must enforce its once-only guard"),
                  ],
              )

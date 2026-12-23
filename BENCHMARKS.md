@@ -2,7 +2,7 @@
 
 ## Draft, serving and model experiments on GB10
 
-The managed loopback default uses Flare 0.7.9 with Unbound and Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
+The managed loopback default uses a patched Flare 0.7.10 runtime on an Ignition 0.7.9 export with Unbound and Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
 
 - **Multi-turn reasoning:** the [0.7.9 default](#hyperflare-079-on-gb10) reused 99.96% of the prefix after removing prior reasoning, versus 0% on the 0.7.7 control. This was one run per configuration. Repeated cold requests showed no clear overall speedup.
 - **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched 0.7.9 runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
@@ -135,6 +135,41 @@ The targeted panel ran twice per arm. It sent three requests for each of three s
 Answers matched the control on 8 of 9 requests in the paired second pass. The ninth was the same word with different capitalization and Markdown bold. The 8-client media burst (`bench_media.py --clients 8 --reps 2 --seed 8271`) graded 1,020/1,024 on both arms. Its summed per-mode request rates were 46.52 for the control and 48.32 for the fixes over both passes. Rates per mode moved in both directions, so this does not show a media throughput change.
 
 The first table used `visioncheck.py` (with and without `--tokens`) and then the four commands [listed for the 0.7.9 comparison](#cold-requests-and-agent-replay), in that order. Draft acceptance comes from `compare_draft_mix.py`.
+
+### Hyperflare 0.7.10 runtime
+
+[Hyperflare 0.7.10](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.10) adds no single-host speedup. It bounds HTTP/1.1 header and idle time, HTTP/2 keepalive and image admission, rejects browser requests whose `Origin` does not match `Host` when no API key is set, and adds `flare plan` and `ignition rebuild`. Its automatic concurrency shedding (#1359) only applies when `--max-concurrency` is omitted; the launcher always passes it. We rebased all seven runtime patches onto [`94820e1`](https://github.com/NVIDIA/hyperflare-inference/tree/94820e10a32ce33f981276e3a321e67b62901800). The PR #1288 patch applied unchanged; the other six needed conflict resolution. The helios `scheduler::`, `cache::`, `server::` and `frontend::images` unit tests passed (701, 177, 693 and 75) except one test that needs `FLARE_TEST_TEMPLATE_DIR` and fails the same way on stock 0.7.10.
+
+The 0.7.10 runtime loads the 0.7.9-exported attachment core unchanged; no re-export is needed. Neither stock release can serve that core: stock 0.7.9 and stock 0.7.10 both stop at `undeclared prepared graph kind or capacity: Vision, batch 1, tokens 1`, because the core declares the per-attachment graphs that only the patched runtime selects.
+
+Both arms served the same December 23 signed v1.4 core (`gb10-tp1-202612231840`, managed `exporter-0.7.9-multi-vision`) with the default flags: eight lanes, 393,216 KV tokens, balanced scheduling, `--no-scheduler-cost-cache` and eight attachment-cache entries. The control was the managed `flare-0.7.9-vision-2` (sha256 `0e602b24…`); the candidate was the patched 0.7.10 source build (`59f2c54e…`). Each panel used a fresh server on one GB10 with driver `580.196.07`. Arm order alternated (ABBAAB). Each pass ran the panel from the [runtime-fix comparison](#upstream-runtime-fixes-on-the-079-default), then the 29,850-token divergence probe and the 8-client media burst.
+
+| Three passes each, median [range] | 0.7.9 control | 0.7.10 |
+|---|---|---|
+| Cold mix wall, s | 70.02 [68.66, 70.24] | 69.83 [68.87, 70.22] |
+| Cold mix exact / 60 | 49, 48, 50 | 49, 46, 49 |
+| 1 / 8 clients, tok/s | 101.06 / 348.76 | 100.86 / 342.46 |
+| Emitted tokens per verification step | 3.490 [3.453, 3.497] | 3.444 [3.403, 3.490] |
+| Retention loop, s | 7.039 [6.701, 7.139] | 6.951 [6.926, 7.262] |
+| Retention exact / 4 | 1, 2, 3 | 2, 2, 2 |
+| Attachment replay correct | 48/48 each | 48/48 each |
+| Tool / edit decode, tok/s | 193.26 / 116.38 | 189.03 / 113.87 |
+| Tool exact; edit exact / 16 | 16/16 each; 5, 6, 6 | 16/16 each; 5, 6, 5 |
+| Divergence third / second variant wall, s | 0.123 / 4.790 | 0.125 / 4.794 |
+| 8-client media burst graded | 1,531/1,536 | 1,524/1,536 |
+| 8-client media burst, summed req/s | 24.38 [24.32, 24.57] | 24.50 [24.45, 24.96] |
+
+Paired with the control in the same position, seconds per output token changed by −0.10% [−3.01, +2.47] in pass 2 and +0.11% [−2.32, +2.33] in pass 3. Pass 1 has no paired figure: one control request with `tool_choice=required` ended without a completed tool call, which the comparison tool rejects as an incomplete receipt. Agent decode on 0.7.10 was 187.6–190.3 tok/s for tools and 113.7–114.1 for edits. The control fell from 197.4 and 118.4 in the first pass to 189.0 and 114.2 in the third, so we attribute the gap to drift between passes rather than to the runtime; three passes cannot settle it either way. The other exact counts differ by at most four per pass (media burst pass 2: 511 versus 507 of 512).
+
+One run per arm of the long panels:
+
+| One pass each | 0.7.9 control | 0.7.10 |
+|---|---|---|
+| 504-request panel exact; burst, s | 356/360; 330.45 | 359/360; 335.30 |
+| 1M-token context facts / exact | 30/30; 6/6 | 30/30; 6/6 |
+| Cold 128K / 256K / 979K first token, s | 20.57 / 44.71 / 257.50 | 20.42 / 44.49 / 255.47 |
+
+The 979K request waited over four minutes for its first token on 0.7.10 without hitting any of the new HTTP timeouts. **0.7.10 is now the managed attachment runtime** (`flare-0.7.10-vision`): it matched the control on every panel and brings the upstream HTTP and image-admission hardening. It is not a measured speedup.
 
 ### Unbound v2.0 against v1.4
 

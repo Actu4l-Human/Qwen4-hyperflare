@@ -4,7 +4,7 @@
 
 `Qwen4-hyperflare` prepares, locally signs, serves, and benchmarks **Qwen4-35B-A3B-Unbound-NVFP4** (and pinned alternative Qwen4 checkpoints/adapters) on a single **NVIDIA DGX Spark (GB10 / SM121, Ubuntu `aarch64`, Python 3.12)** using **NVIDIA Hyperflare** (`Ignition` for core export and native Rust `flare` for OpenAI-compatible serving on `127.0.0.1:8888/v1`).
 
-The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and a managed Flare 0.7.9 build with stacked turn retention and an 8-entry scoped per-attachment vision embedding cache, exported by Ignition 0.7.9 (`--no-gpu-kv-codec`).
+The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and a managed Flare 0.7.10 source build with stacked turn retention and an 8-entry scoped per-attachment vision embedding cache, serving a core exported by Ignition 0.7.9 (`--no-gpu-kv-codec`).
 
 ## Directory & File Map
 

@@ -21,30 +21,32 @@ HYPERFLARE = '395a4a2185b16318098862e7cdcdc34799d68de8'
 RECIPES = '8b3f1bccb15081df973e6d62da1f382de5937c57'
 HYPERFLARE_079 = '1eb3ad4557466162a463270542217440d2ac24da'
 RECIPES_079 = '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9'
+HYPERFLARE_0710 = '94820e10a32ce33f981276e3a321e67b62901800'
 # #417 changes just this component in the recipe package; its parent file
 # is byte-identical to RECIPES. Do not pull in unrelated branch changes.
 HC_REVISION = '12bc3ae234af855eca6aba58ba7d6a4379c72c00'
 HC_SOURCE = 'hyperflare_recipes/components/hyperconnection_combine.py'
 HC_SHA256 = 'b701a393fc3352b87b575d2b3dfb37fd1d8ec1cc7b03d6cd9348b5d6ee624a02'
+# Serves the 0.7.9-exported attachment cores; the 0.7.10 runtime loads them unchanged.
 _VISION_RUNTIME = 'runtime-0.7.9-vision'
-_VISION_REVISION = HYPERFLARE_079
+_VISION_REVISION = HYPERFLARE_0710
 _VISION_PATCHES = {
-    'hyperflare-vision-embeddings.patch': 'e6734ec308996e111c26b8ca00173d4e220074c9e3ec641f0c8ce9501f5e02e6',
-    'hyperflare-multi-vision.patch': '45ca058805577f172a1fa6f7b6667e4e43e4e58302347d5fe85c72b0020c5e72',
-    'hyperflare-retention.patch': 'ddc76e4d0614eec2c4f1f0a3a510d2c8461d3603250c4867e09a8c6e95ecc79a',
+    'hyperflare-vision-embeddings.patch': '6894dda14c860f18413fc06198c987f67a3a2e4a87c26bad4bc9d798efd3ddbf',
+    'hyperflare-multi-vision.patch': '316ac9cceb8938fde7350f73c991688d688dd0fe70dfdb3a5d59a2e345ee6bf2',
+    'hyperflare-retention.patch': '4c7df78f6cb6cc300ea32df2201ffa631e2c7f79df22b85fea1167872ba73219',
     # Upstream PRs #1266, #1288, #1320 and #1270, rebased onto the three local patches above.
-    'hyperflare-pr1266-shared-snapshot-pages.patch': 'ee09c998efcf743a07fae68ae0ee64f1c849fc8f97f305aba3e644426a54b4ba',
+    'hyperflare-pr1266-shared-snapshot-pages.patch': 'db2e5b61bf0b9ae7e974ec45845912c744f46f4d961954802822e052cd2ca918',
     'hyperflare-pr1288-speculative-occupancy-costs.patch':
         '1a8d3533ea6b5164c2d651deecab72913ac173f09d56f7ebc8c009770c7a8546',
-    'hyperflare-pr1320-vision-slot-release.patch': 'e5fd0cabcb1d07e8f30339fb1ca37a596a65a8ec76118900e01c205908d5bc17',
-    'hyperflare-pr1270-divergence-checkpoints.patch': 'a8c3ecde7e0d7605c2b50c2b66701864bcb9e06cfc59a41f1367b8c77ed6f8d1',
+    'hyperflare-pr1320-vision-slot-release.patch': '0089122fe43535da0f21bfa2970829a399e0f67a82475fbc7200d5b80c239a53',
+    'hyperflare-pr1270-divergence-checkpoints.patch': 'c1fbe232aa8c9d9624015b68512e53bdddcc37bb0bd67e00e454024970228955',
 }
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
     'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
     'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
     # The help text cannot tell patch sets apart; a new patch set needs a new directory.
-    _VISION_RUNTIME: ('flare-0.7.9-vision-2', '0.7.9'),
+    _VISION_RUNTIME: ('flare-0.7.10-vision', '0.7.10'),
 }
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
@@ -194,14 +196,14 @@ def build_vision_runtime(stage, lock_fd):
         subprocess.run(args, cwd=cwd, env=env, check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,))
 
     source = stage / 'hyperflare'
-    print('[setup] Fetching the pinned Flare 0.7.9 source...', flush=True)
+    print('[setup] Fetching the pinned Flare 0.7.10 source...', flush=True)
     run('git', 'init', '-q', source)
     run('git', '-C', source, 'fetch', '--no-tags', '--depth=1',
         'https://github.com/NVIDIA/hyperflare-inference.git', _VISION_REVISION)
     run('git', '-C', source, 'checkout', '-q', '--detach', _VISION_REVISION)
     for name in _VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
-    print('[setup] Building Flare 0.7.9 with attachment vision cache, turn retention and four upstream scheduler '
+    print('[setup] Building Flare 0.7.10 with attachment vision cache, turn retention and four upstream scheduler '
           'fixes. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
@@ -325,8 +327,8 @@ def _verify_vision_runtime(binary, home, lock_fd):
                                        stderr=subprocess.DEVNULL, timeout=15, pass_fds=(lock_fd,))
 
     try:
-        if probe('--version').strip() not in (b'flare 0.0.0', b'flare 0.7.9'):
-            raise RuntimeError('unexpected Flare version (expected 0.7.9 or the untagged 0.0.0 build)')
+        if probe('--version').strip() not in (b'flare 0.0.0', b'flare 0.7.10'):
+            raise RuntimeError('unexpected Flare version (expected 0.7.10 or the untagged 0.0.0 build)')
         flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)',
                                probe('run', '--help'), re.MULTILINE))
     except (OSError, subprocess.SubprocessError) as exc:

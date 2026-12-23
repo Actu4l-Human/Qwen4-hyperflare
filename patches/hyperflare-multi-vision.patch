@@ -1,8 +1,8 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index 80aad8a8bbb3592acd254de163c3717d1adeb800..ca1e0c0c9025f1da7ec61b243e3433373798cfbe 100644
+index 6de3227315d2ae8f3264978d7d86cac84b6464a3..19a0ff8666c94a65a31a5635ce3a68065dbf1552 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
-@@ -1471,9 +1471,9 @@ pub struct ServingOptions {
+@@ -1543,9 +1543,9 @@ pub struct CoreOptions {
          value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
      pub embedding_table_workers: Option<usize>,
  
@@ -14,7 +14,7 @@ index 80aad8a8bbb3592acd254de163c3717d1adeb800..ca1e0c0c9025f1da7ec61b243e343337
          value_parser = clap::value_parser!(u8).range(0..=32), help_heading = "Serving options")]
      pub vision_embedding_cache_entries: u8,
  
-@@ -1767,7 +1767,7 @@ impl ServingOptions {
+@@ -1795,7 +1795,7 @@ impl ServingOptions {
              options.extend(["--max-concurrency".into(), n.to_string()]);
          }
          if self.vision_embedding_cache_entries != 0 {
@@ -23,7 +23,7 @@ index 80aad8a8bbb3592acd254de163c3717d1adeb800..ca1e0c0c9025f1da7ec61b243e343337
          }
          if let Some(n) = self.mtp_draft_tokens {
              options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
-@@ -2297,10 +2297,11 @@ mod tests {
+@@ -2356,10 +2356,11 @@ mod tests {
  
      #[test]
      fn vision_embedding_cache_run_option_is_bounded_and_forwarded() {
@@ -71,10 +71,10 @@ index b0fd32f202dc887e5ebee28d4e44bb972bae4fb4..95f1c11ee3f0bdfff8b78a9f4b908c89
              };
              write_integers(staging, input, 0, &[value as i64])
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index e0ba3f5d6850dccebd627cf0c20f7e043421a086..f41613db357e2ad3114828e2d6637ca874a56a4d 100644
+index 366b4a8db74a2a4329aba46fad7f1b942186cbd6..14f15c2e2f158532cce14d5e9da951e69fe2b782 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -3716,6 +3716,23 @@ impl RequestScheduler {
+@@ -3745,6 +3745,23 @@ impl RequestScheduler {
          Ok(())
      }
  
@@ -133,7 +133,7 @@ index 5e8e160c5951d7da794077f00f38d2cf50adca92..76da3b6760238546cea5fd658561f0b1
                  "vision_embedding_cache_evictions_total",
                  "Vision embedding cache entries replaced to admit a new embedding.",
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0421379be 100644
+index fbd5bcb2e58a66f6af524bfae0863e1fa48deef4..d60afeebbd009795346cf0e2c3480bc8b2d27c93 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
 @@ -24,13 +24,40 @@ use vision_embedding_cache::{Key as VisionEmbeddingKey, Rows as VisionEmbeddingR
@@ -179,7 +179,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
  }
  
  use crate::{
-@@ -2813,7 +2840,7 @@ pub(super) type ImagePreparationJob = (
+@@ -2857,7 +2884,7 @@ pub(super) type ImagePreparationJob = (
      RequestHandle,
      crate::frontend::images::PreparedImageInput,
      Arc<AtomicBool>,
@@ -188,7 +188,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
  );
  pub(super) type ImagePreparationResult = (RequestHandle, Result<Option<PreparedVisionImage>>);
  
-@@ -2834,7 +2861,7 @@ impl ImagePreparation {
+@@ -2878,7 +2905,7 @@ impl ImagePreparation {
          let worker_stop = stop.clone();
          let worker_undrained = undrained.clone();
          let thread = thread::spawn(move || {
@@ -197,7 +197,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
                  if worker_stop.load(Ordering::Acquire) {
                      break;
                  }
-@@ -2842,11 +2869,24 @@ impl ImagePreparation {
+@@ -2886,11 +2913,24 @@ impl ImagePreparation {
                      Ok(None)
                  } else {
                      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
@@ -227,7 +227,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
                      })) {
                          Ok(result) => result,
                          Err(_) => Err(Error::execution(
-@@ -3033,6 +3073,7 @@ struct Worker<'a> {
+@@ -3077,6 +3117,7 @@ struct Worker<'a> {
      preparing_image: Option<RequestHandle>,
      image_preparation_cursor: usize,
      vision_embedding_cache: Option<(usize, VisionEmbeddingRows)>,
@@ -235,7 +235,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
      // Vision steps require both an empty queue and completion feedback.
      vision_embedding_in_flight: Option<(crate::cache::Fence, VisionEmbeddingUse)>,
      can_toggle_grammar_in_place: bool,
-@@ -3208,6 +3249,7 @@ impl<'a> Worker<'a> {
+@@ -3252,6 +3293,7 @@ impl<'a> Worker<'a> {
              preparing_image: None,
              image_preparation_cursor: 0,
              vision_embedding_cache: None,
@@ -243,7 +243,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              vision_embedding_in_flight: None,
              can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                  || sampling_graphs_bind_grammar_enabled(config),
-@@ -4311,7 +4353,16 @@ impl<'a> Worker<'a> {
+@@ -4385,7 +4427,16 @@ impl<'a> Worker<'a> {
                  .filter(|active| active.request == handle)
              {
                  match prepared {
@@ -261,7 +261,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
                          active.prepared_image = Some(images);
                          self.scheduler.conditioned_inputs_ready(handle, true)?;
                      }
-@@ -5171,7 +5222,9 @@ impl<'a> Worker<'a> {
+@@ -5245,7 +5296,9 @@ impl<'a> Worker<'a> {
  
      fn start_image_preparation(&mut self) -> Result<bool> {
          let mut progress = false;
@@ -272,7 +272,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              if let Some(preparation) = &self.image_preparation {
                  let total_slots = self
                      .active
-@@ -5185,14 +5238,9 @@ impl<'a> Worker<'a> {
+@@ -5259,14 +5312,9 @@ impl<'a> Worker<'a> {
                      let candidate = if let Some(active) =
                          self.active.get(slot).and_then(Option::as_ref)
                      {
@@ -290,7 +290,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
                              None
                          } else {
                              active.selected_images.get(active.next_image).map(|image| {
-@@ -5200,15 +5248,14 @@ impl<'a> Worker<'a> {
+@@ -5274,15 +5322,14 @@ impl<'a> Worker<'a> {
                                      active.request,
                                      image.clone(),
                                      active.incoming.cancelled.clone(),
@@ -314,7 +314,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
                                  )
                              })
                          }
-@@ -5466,7 +5513,9 @@ impl<'a> Worker<'a> {
+@@ -5540,7 +5587,9 @@ impl<'a> Worker<'a> {
              if used.replay && success {
                  self.metrics.vision_embedding_hits.fetch_add(1, Ordering::Relaxed);
              }
@@ -325,7 +325,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              self.vision_embedding_in_flight = None;
          }
          if let Some(audio_variant) = audio_variant
-@@ -6605,22 +6654,24 @@ impl<'a> Worker<'a> {
+@@ -6679,22 +6728,24 @@ impl<'a> Worker<'a> {
              let live = self.scheduler.request(request.request)?;
              let image_slot = live.image_slot.ok_or("vision request lacks an image feature slot")?;
              let image = &request.selected_images[request.next_image];
@@ -363,7 +363,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
          } else if step.kind == GraphKind::AudioEncode {
              let slot = step.lanes[0].request.slot as usize;
              let request = self.active[slot]
-@@ -6674,19 +6725,31 @@ impl<'a> Worker<'a> {
+@@ -6748,19 +6799,31 @@ impl<'a> Worker<'a> {
          }
          let (_, rows) = self.vision_embedding_cache.as_mut()?;
          let request = self.active[step.lanes[0].request.slot as usize].as_ref()?;
@@ -406,7 +406,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
      }
  
      fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
-@@ -6715,6 +6778,9 @@ impl<'a> Worker<'a> {
+@@ -6789,6 +6852,9 @@ impl<'a> Worker<'a> {
          }
          validate_sampling_admissions(step, &self.admissions)?;
          let fence = executor.next_fence()?;
@@ -416,7 +416,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
          let vision_embedding = self.choose_vision_embedding(step);
          let replay_graph = vision_embedding.filter(|used| used.replay)
              .and_then(|_| self.vision_embedding_cache.as_ref().map(|(index, _)| *index));
-@@ -6776,12 +6842,18 @@ impl<'a> Worker<'a> {
+@@ -6850,12 +6916,18 @@ impl<'a> Worker<'a> {
                  });
              }
          }
@@ -437,7 +437,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              });
          }
          let submitted_ns = super::observation::monotonic_ns();
-@@ -6820,7 +6892,13 @@ impl<'a> Worker<'a> {
+@@ -6894,7 +6966,13 @@ impl<'a> Worker<'a> {
          if submitted? != Some(fence) {
              return Err("executor refused a reserved scheduler submission".into());
          }
@@ -452,7 +452,7 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              debug_assert!(self.vision_embedding_in_flight.is_none());
              self.vision_embedding_in_flight = Some((fence, used));
          }
-@@ -8851,7 +8929,7 @@ mod tests {
+@@ -8925,7 +9003,7 @@ mod tests {
          assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
          let mut preparing_image = Some(failed);
          active[failed.slot as usize].as_mut().unwrap().prepared_image =
@@ -462,10 +462,10 @@ index b8f6f15aa2f7f2e3eb8ea3e37f696111267a6c0d..28f69f8a21e4466ab93ba8b14104ffb0
              &stopped,
              &mut scheduler,
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index a7527dbbd438d01f3a52a5ae0f330f7b0f177c14..36685cad0d6d8ac0e6288a6692529b675284f815 100644
+index 15606250468ce85d84fa2a185669d4bc7a1ef308..e584cc5539edf9e3fe8d1e4ab385dba044228e44 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
-@@ -7457,7 +7457,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
+@@ -7459,7 +7459,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
      res_tx
          .send((
              handle,
@@ -474,7 +474,7 @@ index a7527dbbd438d01f3a52a5ae0f330f7b0f177c14..36685cad0d6d8ac0e6288a6692529b67
          ))
          .unwrap();
      assert!(worker.complete_image_preparation().unwrap());
-@@ -7663,7 +7663,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
+@@ -7665,7 +7665,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
              res_tx
                  .send((
                      handle,

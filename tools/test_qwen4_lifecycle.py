@@ -566,7 +566,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                         self.assertIn('--no-scheduler-cost-cache', run)
                         self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
                         self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-                        self.assertTrue(run[0].endswith('/flare-0.7.9-vision-2/flare'))
+                        self.assertTrue(run[0].endswith('/flare-0.7.10-vision/flare'))
         self.env['PARALLEL'] = '8'
         for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
                          dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(FLARE_VERSION='0.7.5'),
@@ -676,7 +676,7 @@ from pathlib import Path
 assert "HF_TOKEN" not in os.environ
 tools = Path(os.environ["QWEN4_TOOLS"])
 if sys.argv[1] == "runtime-0.7.9-vision":
-    source, target = "flare", tools / "flare-0.7.9-vision-2/flare"
+    source, target = "flare", tools / "flare-0.7.10-vision/flare"
 else:
     assert sys.argv[1] == "exporter-0.7.9-multi-vision"
     source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
@@ -693,7 +693,7 @@ if not target.exists():
                        PREP_FLAGS=json.dumps(['--vision-attachment-cache-entries', '8']))
         self.env.update(fixture)
         self.state = self.root / '.local/state/qwen4-hyperflare'
-        self.assertIn('flare-0.7.9-vision-2', self.invoke('--dry-run'))
+        self.assertIn('flare-0.7.10-vision', self.invoke('--dry-run'))
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.state.exists())
         self.addCleanup(self.invoke, stop=True)

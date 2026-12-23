@@ -1,8 +1,8 @@
 diff --git a/helios/src/cache.rs b/helios/src/cache.rs
-index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7f7d87757 100644
+index 2c8d700ffceb270e3216eeb8bcd589eaddef989d..4f545318b100eaafa997763d35691db7f1b2688e 100644
 --- a/helios/src/cache.rs
 +++ b/helios/src/cache.rs
-@@ -123,6 +123,8 @@ pub struct Checkpoint {
+@@ -132,6 +132,8 @@ pub struct Checkpoint {
      accessed: u64,
      role: RetentionRole,
      preserve_boundary: bool,
@@ -11,7 +11,7 @@ index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7
      reused: bool,
      prefill_ns: u64,
      snapshot_backing_pages: usize,
-@@ -483,11 +485,14 @@ impl PrefixCheckpointCache {
+@@ -497,11 +499,14 @@ impl PrefixCheckpointCache {
          if miss == 0 {
              return 0;
          }
@@ -27,7 +27,7 @@ index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7
          let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
          let density = u128::from(miss).saturating_mul(mult) / freed;
          node.clock_base_l.saturating_add(density)
-@@ -557,6 +562,49 @@ impl PrefixCheckpointCache {
+@@ -582,6 +587,49 @@ impl PrefixCheckpointCache {
          Ok(())
      }
  
@@ -77,7 +77,7 @@ index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7
      pub fn publish_with_retention(
          &mut self,
          history: &PrefixHistory,
-@@ -694,6 +742,8 @@ impl PrefixCheckpointCache {
+@@ -747,6 +795,8 @@ impl PrefixCheckpointCache {
              accessed: use_epoch,
              role,
              preserve_boundary: false,
@@ -86,7 +86,7 @@ index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7
              reused: inherited_reuse,
              prefill_ns: cost.prefill_ns,
              snapshot_backing_pages: cost.snapshot_backing_pages,
-@@ -706,6 +756,7 @@ impl PrefixCheckpointCache {
+@@ -760,6 +810,7 @@ impl PrefixCheckpointCache {
          if let Some(parent) = proposal.parent {
              let parent_node = self.nodes.get_mut(&parent).unwrap();
              parent_node.child_count += 1;
@@ -95,7 +95,7 @@ index db1d1f794dad7f60d7764074facfa6c05866fdcc..1faec169d6fd259289d0408b9f397ae7
                  Some(id)
              } else {
 diff --git a/helios/src/cache/lifecycle_tests.rs b/helios/src/cache/lifecycle_tests.rs
-index 2b5d09f6ee87539d82e44cf1895bbddc3fc12cad..38e164027c68dcedb3eab4a726e9989eb650d69a 100644
+index 945525b15d45bc4efb42b5c016f246ea0be1b784..554a82a3e8f1b3fd2c208670bd6d4ea6c8a4c900 100644
 --- a/helios/src/cache/lifecycle_tests.rs
 +++ b/helios/src/cache/lifecycle_tests.rs
 @@ -78,6 +78,8 @@ impl Fixture {
@@ -180,7 +180,7 @@ index 0e3dcc18fd1778b0821882bbb6763fbb938dff01..ff3d347afda402a2c9949a50492c5d98
  fn pinned_and_idle_cached_pages_track_pins_compaction_and_eviction() {
      let mut cache = cache();
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index f41613db357e2ad3114828e2d6637ca874a56a4d..57c9d97003d37a8b28ddef5b97e57a9c8a55cb6b 100644
+index 14f15c2e2f158532cce14d5e9da951e69fe2b782..6fe1359c5dc474c22574412a4417f90d9829cb01 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -197,6 +197,7 @@ pub struct SchedulerStats {
@@ -191,7 +191,7 @@ index f41613db357e2ad3114828e2d6637ca874a56a4d..57c9d97003d37a8b28ddef5b97e57a9c
      pub message_checkpoints: u64,
      pub prompt_checkpoints: u64,
      pub active_requests: usize,
-@@ -5512,6 +5513,20 @@ impl RequestScheduler {
+@@ -5547,6 +5548,20 @@ impl RequestScheduler {
              if let Some(parent) = parent {
                  self.cache.touch(parent, epoch)?;
              }
@@ -209,7 +209,7 @@ index f41613db357e2ad3114828e2d6637ca874a56a4d..57c9d97003d37a8b28ddef5b97e57a9c
 +            {
 +                self.stats.checkpoint_turn_fallbacks += 1;
 +            }
-             if self.track_publications && allow_checkpoints {
+             if self.track_publications && allow_host_offload {
                  if let Some(parent) = parent {
                      self.reused.push(self.cache.checkpoint(parent)?.prefix());
 diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
@@ -245,7 +245,7 @@ index 76da3b6760238546cea5fd658561f0b1a19a0f32..3eaa14ec4453060c09a612fc16d25587
                  "message_checkpoints_total",
                  "Exact rendered message endpoints retained after completed snapshot copies.",
 diff --git a/helios/src/server/request.rs b/helios/src/server/request.rs
-index b54552ec13c35e447358c5fd63459e7dfcd29305..a784bf4c09caab8fe3fbc67b4adbcabddaf7f4c2 100644
+index 59b2f8f60d1f4d07fa240683b95c58890bd3f415..a2039dbfc8f292b6ce8056b125a268473958ad36 100644
 --- a/helios/src/server/request.rs
 +++ b/helios/src/server/request.rs
 @@ -688,6 +688,12 @@ fn prepare_inference_inner(

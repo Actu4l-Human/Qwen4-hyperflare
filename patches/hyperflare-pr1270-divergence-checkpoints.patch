@@ -1,5 +1,5 @@
 diff --git a/docs/gpu-prefix-cache.md b/docs/gpu-prefix-cache.md
-index a4a43854561ccd0ab9489fbdf33b15449dc87340..1bc216efd8d76324359d1c2c7aac7858789a99e1 100644
+index f766dd476e3a42ed9359915599146e10654fb7a9..dddb754672b3c7dea66ab9f6c6621506b81eca17 100644
 --- a/docs/gpu-prefix-cache.md
 +++ b/docs/gpu-prefix-cache.md
 @@ -1,8 +1,9 @@
@@ -87,7 +87,7 @@ index d96ab6d8fab9f258cf0aa52678dbc974a90c39f2..2e6541888552e260edf448371be5da16
  | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
  | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f86e73aa65 100644
+index 99902651bef40eaf9ea8aa5c589919e583eff9e8..239d3676ceb05057811437eff26e1082709a4a77 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -19,6 +19,7 @@ mod learning;
@@ -164,10 +164,10 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
          let report = self.cache.evict_all_unpinned();
 +        // Prompts seen before the reset no longer select captures after it.
 +        self.shared_prefixes.clear();
-         self.record_evictions(&report);
-         self.stats.snapshot_evictions += report.retired.len() as u64;
-         let update = self.cache.advance_completed(self.completed)?;
-@@ -3348,6 +3365,16 @@ impl RequestScheduler {
+         self.finish_eviction(report)
+     }
+ 
+@@ -3368,6 +3385,16 @@ impl RequestScheduler {
                  self.cache.touch(id, demand_epoch)?;
              }
          }
@@ -184,7 +184,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
          let message_boundaries = spec.message_boundaries;
          self.slots[slot].generation = generation;
          self.slots[slot].request = Some(LiveRequest {
-@@ -3391,6 +3418,7 @@ impl RequestScheduler {
+@@ -3411,6 +3438,7 @@ impl RequestScheduler {
              prefix_tokens: consumed,
              admission_reused_tokens: consumed,
              inbound_reused_tokens: consumed - lookup.consumed_tokens,
@@ -192,7 +192,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
              message_boundaries,
              checkpoints,
              anchor_guard: None,
-@@ -5130,7 +5158,7 @@ impl RequestScheduler {
+@@ -5159,7 +5187,7 @@ impl RequestScheduler {
                      if !is_unconditional && measured_copy_ns.is_none() {
                          self.snapshot_discovery = Some(handle);
                      }
@@ -201,7 +201,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
                          measured_copy_ns.unwrap_or(0)
                      } else {
                          capture.copy_ns
-@@ -5161,6 +5189,7 @@ impl RequestScheduler {
+@@ -5190,6 +5218,7 @@ impl RequestScheduler {
                          consumed_tokens: endpoint,
                          resume,
                          role: armed.map_or(RetentionRole::Endpoint, |capture| capture.role),
@@ -209,7 +209,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
                      });
                  } else {
                      request.terminal_snapshot = Some(snapshot);
-@@ -5284,6 +5313,7 @@ impl RequestScheduler {
+@@ -5317,6 +5346,7 @@ impl RequestScheduler {
              RetentionRole::Message => self.stats.checkpoint_message_captures += 1,
              RetentionRole::Endpoint => self.stats.checkpoint_endpoint_captures += 1,
          }
@@ -217,7 +217,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
          match capture.kind {
              BoundaryKind::Message => self.stats.message_checkpoints += 1,
              BoundaryKind::Prompt => self.stats.prompt_checkpoints += 1,
-@@ -5457,6 +5487,18 @@ impl RequestScheduler {
+@@ -5490,6 +5520,18 @@ impl RequestScheduler {
          self.retire(handle, false).map(|_| ())
      }
  
@@ -237,7 +237,7 @@ index c3d6f033ac5033182cf7a590ad2825f6af6e0b2e..383b174a1351754fb0b4ab5dc5a918f8
      pub fn finish(&mut self, handle: RequestHandle) -> Result<Option<CheckpointId>> {
          let request = self.request(handle)?;
 diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
-index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd0f598419 100644
+index f3b4acd9ec02d5df2d81586927f88db33794361b..b83955eb73c7b7e4d71392e78cde382182099707 100644
 --- a/helios/src/scheduler/checkpoints.rs
 +++ b/helios/src/scheduler/checkpoints.rs
 @@ -26,6 +26,8 @@ pub struct CheckpointAccounting {
@@ -591,7 +591,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
          accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
          (accounting, unknown, budget)
      }
-@@ -1910,6 +2018,7 @@ impl RequestScheduler {
+@@ -1915,6 +2023,7 @@ impl RequestScheduler {
                      role: cut.role,
                      copy_ns: cut.copy_ns,
                      fence,
@@ -599,7 +599,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
                  };
                  self.request_mut(handle)?.checkpoint_capture = Some(capture);
              } else {
-@@ -1944,8 +2053,14 @@ impl RequestScheduler {
+@@ -1949,8 +2058,14 @@ impl RequestScheduler {
          if fraction <= 0.0 {
              return Ok(false);
          }
@@ -615,7 +615,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
          let unreserved_copy_ns = if capture.copy_ns == 0 {
              measured_copy_ns.unwrap_or(0)
          } else {
-@@ -2982,6 +3097,7 @@ mod tests {
+@@ -2987,6 +3102,7 @@ mod tests {
              role: RetentionRole::Message,
              copy_ns: 0,
              fence: Fence(1),
@@ -623,7 +623,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
          };
          assert!(cold_large.checkpoint_copy_allowed(h_large, armed_sys).unwrap());
      }
-@@ -5686,6 +5802,695 @@ mod tests {
+@@ -5691,6 +5807,695 @@ mod tests {
          scheduler.cancel(long).unwrap();
      }
  
@@ -1319,7 +1319,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
      #[test]
      fn default_fraction_anchor_guard_revocation_preserves_charged_anchor_split() {
          let mut scheduler = super::super::tests::scheduler(1, 128, 16);
-@@ -6584,6 +7389,7 @@ mod tests {
+@@ -6589,6 +7394,7 @@ mod tests {
              role: RetentionRole::Message,
              copy_ns: 20_000_000,
              fence: Fence(1),
@@ -1327,7 +1327,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
          };
          let req = scheduler.request_mut(handle).unwrap();
          req.checkpoints.extra_spent_ns = 120_000_000;
-@@ -6762,6 +7568,7 @@ mod tests {
+@@ -6767,6 +7573,7 @@ mod tests {
              role: RetentionRole::Message,
              copy_ns: 0,
              fence: Fence(1),
@@ -1335,7 +1335,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
          };
          let anchor_capture = ArmedCapture {
              role: RetentionRole::Anchor,
-@@ -7304,6 +8111,7 @@ mod tests {
+@@ -7309,6 +8116,7 @@ mod tests {
                  role: RetentionRole::Message,
                  copy_ns,
                  fence: Fence(2),
@@ -1343,7 +1343,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
              });
          }
          let lane = &prefill.lanes[0];
-@@ -8020,7 +8828,7 @@ mod tests {
+@@ -8025,7 +8833,7 @@ mod tests {
                          after_cached, after_uncached,
                          "{label} after {ep}..{right}"
                      );
@@ -1352,7 +1352,7 @@ index cacebf2b9fb5dc54bafb0755898719400020f8a7..07e0408cd0d392f4de22d15ecc4ebbdd
                      assert_eq!(
                          split,
                          before_uncached
-@@ -8364,6 +9172,7 @@ mod tests {
+@@ -8369,6 +9177,7 @@ mod tests {
              role: RetentionRole::Endpoint,
              copy_ns: 0,
              fence: Fence(1),
@@ -1705,6 +1705,18 @@ index 190e2813a6a68f0ee87e3080ecdafc6c5992ad73..12c8db30b6467d28dfd8bab6e8581d11
                      assert_eq!(next.slot, handles[0].slot);
                      assert_eq!(next.generation, handles[0].generation + 1);
                      assert!(scheduler.request(handles[0]).is_err());
+diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
+index 43340dd6020cab5ffb26864d8d1b0c3f8f212438..1b05a92d8a86a08d30f1274ed2e666f90ef04f30 100644
+--- a/helios/src/scheduler/tests.rs
++++ b/helios/src/scheduler/tests.rs
+@@ -6285,6 +6285,7 @@ fn cache_write_policy_gpu_only_suppresses_reoffer_on_default_boundary_and_anchor
+             consumed_tokens: 64,
+             resume: RequestPhase::Decode,
+             role: RetentionRole::Message,
++            repaid: false,
+         });
+     }
+     s.publish_boundary(h_go_b).unwrap();
 diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
 index 3eaa14ec4453060c09a612fc16d25587f241ab4e..f1371ed40dd5ac26e4c8718916529a06a0bb3a33 100644
 --- a/helios/src/server/metrics.rs
@@ -1754,10 +1766,10 @@ index 3eaa14ec4453060c09a612fc16d25587f241ab4e..f1371ed40dd5ac26e4c8718916529a06
              "flare_checkpoint_skips_total{reason=\"work_budget\"} 6\n",
              "flare_checkpoint_skips_total{reason=\"storage\"} 7\n",
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index 23ffe07e568655d14d1801abd2bf9e2f2c43e254..72f523feb5c11a00c22efad704a7215359e89398 100644
+index 338f505cdf1e60a35e9bd0b4b76b63156199b10e..f27661d7cf3e00b33b3b2d5c8d9c2da97e2aaf27 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
-@@ -5076,14 +5076,15 @@ impl<'a> Worker<'a> {
+@@ -5150,14 +5150,15 @@ impl<'a> Worker<'a> {
              }
              if incoming.prompt.data.audio_reference.is_some() {
                  if let Err(error) = self.scheduler.assign_audio_input(handle) {
@@ -1774,7 +1786,7 @@ index 23ffe07e568655d14d1801abd2bf9e2f2c43e254..72f523feb5c11a00c22efad704a72153
                          incoming.fail(error);
                      }
                      continue;
-@@ -5112,14 +5113,15 @@ impl<'a> Worker<'a> {
+@@ -5186,14 +5187,15 @@ impl<'a> Worker<'a> {
                  Some(self.scheduler.snapshot_publications())
              };
              if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
