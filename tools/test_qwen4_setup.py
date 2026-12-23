@@ -188,6 +188,7 @@ esac
         self.build.assert_not_called()
 
     def test_vision_runtime_rejects_incompatible_or_damaged_installations(self):
+        self.root.mkdir(mode=0o700)
         target = self.root / 'flare-0.7.9-vision/flare'
         cases = (
             {'version': '0.7.5'},
