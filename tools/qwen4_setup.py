@@ -22,6 +22,7 @@ RECIPES = '8b3f1bccb15081df973e6d62da1f382de5937c57'
 HYPERFLARE_079 = '1eb3ad4557466162a463270542217440d2ac24da'
 RECIPES_079 = '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9'
 HYPERFLARE_0710 = '94820e10a32ce33f981276e3a321e67b62901800'
+EXPORTER_PYTHON = 'cpython-3.12.16-linux-aarch64-gnu'
 # #417 changes just this component in the recipe package; its parent file
 # is byte-identical to RECIPES. Do not pull in unrelated branch changes.
 HC_REVISION = '12bc3ae234af855eca6aba58ba7d6a4379c72c00'
@@ -40,13 +41,15 @@ _VISION_PATCHES = {
         '1a8d3533ea6b5164c2d651deecab72913ac173f09d56f7ebc8c009770c7a8546',
     'hyperflare-pr1320-vision-slot-release.patch': '0089122fe43535da0f21bfa2970829a399e0f67a82475fbc7200d5b80c239a53',
     'hyperflare-pr1270-divergence-checkpoints.patch': 'c1fbe232aa8c9d9624015b68512e53bdddcc37bb0bd67e00e454024970228955',
+    # Upstream PR #1377: maps cores exported on 4 KiB-page hosts on 64 KiB-page kernels.
+    'hyperflare-pr1377-host-page-size.patch': '314d481aeaf79626025bf7cbcb18bda46c0f0f50dc3f6e4566bcf1045c023db0',
 }
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
     'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
     'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
     # The help text cannot tell patch sets apart; a new patch set needs a new directory.
-    _VISION_RUNTIME: ('flare-0.7.10-vision', '0.7.10'),
+    _VISION_RUNTIME: ('flare-0.7.10-vision-2', '0.7.10'),
 }
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
@@ -121,6 +124,7 @@ INPUTS = {
     'patches/hyperflare-qwen4-nvfp4-kv.patch': '399c01609c050f8a65858daa25209fee2766ddf920274b77058cee6ef829b7e9',
     'patches/flashinfer-gb10-tc.patch': '7b64ee7b561ea5699a158fdc6cb3398f8bd352b4f4f7f4e9325a290835a254aa',
     'patches/hyperflare-no-gpu-kv-codec.patch': 'c26cc35822e6bb7f4a0227f56b178e5524f077e94554b983bd1aa0d7f79700d2',
+    'patches/hyperflare-forward-cache-python.patch': '3c66f5af7046faacd6ea00870d762679918fd028aa4a64a487614684d0165481',
     'patches/hyperflare-qwen4-079-base.patch': '76b924a8ef0589e074a76f9b50902d0cccfd65a14aec9a905fb2c55b71154db9',
     'patches/hyperflare-qwen4-079-multi-vision.patch': 'cf317eca110bece151252c3d573ddc132ecd799cc9077ece88086d8eb51d0fbf',
     'patches/hyperflare-recipes-bf12-csr.patch': 'db8b564ec478d7e41df78afce69168fdb61fc331a84a6ec015a35a50f78b965e',
@@ -134,8 +138,8 @@ def check_host():
     if os.geteuid() == 0:
         raise RuntimeError('Run the Spark setup as your normal user, not root.')
     if (sys.platform != 'linux' or platform.machine() != 'aarch64'
-            or platform.freedesktop_os_release()['ID'] != 'ubuntu' or sys.version_info[:2] != (3, 12)):
-        raise RuntimeError('Automatic setup requires DGX Spark (Ubuntu arm64, Python 3.12). '
+            or platform.freedesktop_os_release()['ID'] != 'ubuntu'):
+        raise RuntimeError('Automatic setup requires DGX Spark (Ubuntu arm64). '
                            'For a manual installation set FLARE_BIN and IGNITION_BIN.')
 
 
@@ -203,8 +207,8 @@ def build_vision_runtime(stage, lock_fd):
     run('git', '-C', source, 'checkout', '-q', '--detach', _VISION_REVISION)
     for name in _VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
-    print('[setup] Building Flare 0.7.10 with attachment vision cache, turn retention and four upstream scheduler '
-          'fixes. This can take a while.', flush=True)
+    print('[setup] Building Flare 0.7.10 with attachment vision cache, turn retention, four upstream scheduler '
+          'fixes and the 64 KiB-page host mapping fix. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
     return stage / 'target/release/flare'
@@ -236,6 +240,7 @@ def build_exporter(stage, lock_fd, component):
     run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-prepare-deps.patch')
     if is_079:
         run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-no-gpu-kv-codec.patch')
+        run('git', '-C', 'hyperflare', 'apply', PROJECT / 'patches/hyperflare-forward-cache-python.patch')
         for patch in EXPORTERS_079[component]:
             run('git', '-C', 'recipes', 'apply', PROJECT / patch)
     else:
@@ -259,8 +264,12 @@ def build_exporter(stage, lock_fd, component):
     uv = stage / 'uv/uv'
     # uv clones its pinned Git dependencies from its own local object cache.
     env['GIT_ALLOW_PROTOCOL'] = 'https:file'
+    # Ubuntu 26.04 ships no Python 3.12. uv verifies this CPython build against the digest
+    # pinned in its own release; it lives outside the stage because every exporter venv links to it.
+    env['UV_PYTHON_INSTALL_DIR'] = str(stage.parent / 'python')
+    run(uv, 'python', 'install', EXPORTER_PYTHON)
     run(uv, 'sync', '--locked', '--require-build-hashes', '--project', 'hyperflare',
-        '--python', '/usr/bin/python3.12', '--no-python-downloads', '--extra', 'prepare')
+        '--python', EXPORTER_PYTHON, '--managed-python', '--no-python-downloads', '--extra', 'prepare')
     run(uv, 'pip', 'install', '--python', venv / 'bin/python', '--no-deps', '--no-build-isolation', './recipes')
     if component == 'exporter-next-qsa-index':
         # Patch copies, never uv's hardlinked files or another exporter.
@@ -425,7 +434,8 @@ def ensure(root, component, *, offline):
                     raise RuntimeError(f'{exc}; move {target} aside and retry') from exc
                 _reclaim_interrupted(root, lock.fileno())
                 return
-            expected = ('flare',) if component in RUNTIMES else ('venv/bin/ignition', 'venv/bin/hf')
+            # is_file() follows venv/bin/python, so an OS upgrade that removed its interpreter fails here.
+            expected = ('flare',) if component in RUNTIMES else ('venv/bin/ignition', 'venv/bin/hf', 'venv/bin/python')
             if not all((target / path).is_file() and os.access(target / path, os.X_OK) for path in expected):
                 raise RuntimeError(f'incomplete installation: move {target} aside and retry')
             return

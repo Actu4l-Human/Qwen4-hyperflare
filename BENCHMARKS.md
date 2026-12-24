@@ -12,6 +12,7 @@ The managed loopback default uses a patched Flare 0.7.10 runtime on an Ignition 
 - **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
 - **Shipped default:** the [full suite on the managed 0.7.10 build](#full-suite-on-the-shipped-0710-default) completed every panel without a failed request and matched the earlier 0.7.10 candidate within its pass-to-pass ranges.
+- **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
 - **Unbound v2.0:** [not a replacement for v1.4](#unbound-v20-against-v14). With thinking on it reasoned longer: 27% more completion tokens on the xhigh repair loops and more cap hits at the 1,024-token public budget. It solved fewer public cases in the paired run, but later v1.4 passes scored as low, so that gap is within run-to-run noise. It was not consistently faster.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
@@ -242,6 +243,74 @@ python3 -B tools/bench_agentperf.py --prepare && python3 -B tools/bench_agentper
 python3 -B tools/bench_scheduler.py --receipt work/scheduler.json
 python3 -B tools/bench_responses.py --receipt work/responses.json
 ```
+
+### Full suite after the host update
+
+On December 24 the Spark moved to Ubuntu 26.04, NVIDIA driver `620.73.04`, CUDA 13.5, Docker 29.10 and the `7.3.0-1003-nvidia-64k` kernel, which uses 64 KiB memory pages. The December 24 core, exported on the previous 4 KiB-page host, did not map on the new kernel with the shipped runtime. Upstream PR #1377 fixes that mapping, so the managed runtime now also applies `hyperflare-pr1377-host-page-size.patch` and installs to `flare-0.7.10-vision-2` (sha256 `f932e2b7…`). We reran the [previous full suite](#full-suite-on-the-shipped-0710-default) unchanged on the same signed core `gb10-tp1-202612231840`, with the same launcher defaults and block order. **No request failed in any panel.** Every non-zero exit was a grade miss, and every smoke check passed. Raw receipts are in the ignored `work/bench-20261224-host/`; `table.py` there prints every row below from the receipts of both suites.
+
+**This is an unpaired before-and-after comparison.** The driver, kernel, page size, CUDA toolkit and runtime patch all changed at once, and the two suites ran hours apart, so the table cannot attribute a difference to any one of them. No profiler ran. At readiness, servers reported 0–70% GPU utilization, against 76–96% before.
+
+| Median [range] or per pass | Before (R580, 4 KiB pages) | After (R620, 64 KiB pages) |
+|---|---|---|
+| Cold mix wall, s (three core passes) | 69.28 [69.11, 69.90] | 67.00 [66.69, 67.16] |
+| Cold mix exact / 60 | 47, 50, 48 | 49, 49, 49 |
+| 1 / 8 clients, tok/s | 102.21 [98.18, 102.34] / 337.57 [337.21, 346.89] | 108.17 [107.04, 109.19] / 352.47 [348.36, 352.94] |
+| Emitted tokens per verification step | 3.431 [3.396, 3.442] | 3.381 [3.338, 3.405] |
+| Draft acceptance | 0.561, 0.545, 0.547 | 0.547, 0.578, 0.558 |
+| Retention loop, s; exact / 4 | 6.73 [6.68, 7.20]; 1, 1, 1 | 6.69 [6.59, 7.00]; 2, 2, 2 |
+| Attachment replay correct | 48/48 each | 48/48 each |
+| Tool / edit decode, tok/s | 191.16 [186.45, 195.67] / 113.79 [113.21, 120.31] | 205.81 [201.52, 214.76] / 119.93 [116.51, 121.57] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 2, 5, 4 | 15, 16, 16; 5, 5, 4 |
+| 8-client media burst graded; summed req/s | 1,531/1,536; 24.49 [24.41, 24.51] | 1,526/1,536; 24.90 [24.78, 25.01] |
+| Model protocol: tool calls / edit replay exact / 64 | 63, 64 / 15, 17 | 64, 64 / 21, 18 |
+| xhigh repair loop solved / 24; completion tokens | 23, 24; 6,057, 6,808 | 24, 24; 6,928, 6,796 |
+| Repair loop high / low / off solved / 12 | 12, 12 / 11, 10 / 11, 10 | 11, 12 / 10, 12 / 10, 8 |
+| One-shot repairs off / high / 12 | 11, 9 / 12, 12 | 8, 10 / 12, 12 |
+| Public subsets off; high / 36 (hit cap) | 33, 32; 26 (7), 28 (6) | 33, 33; 28 (6), 29 (6) |
+| Media screen exact / 80; burst s | 80, 80; 68.90, 68.29 | 80, 80; 65.69, 66.57 |
+| Full panel exact / 360; burst s | 359, 357; 333.30, 333.78 | 357, 359; 320.24, 325.79 |
+| Context facts / 30; cold 128K / 256K / 980K first token, s | 30; 20.54 / 44.68 / 257.77 | 30; 20.46 / 44.50 / 256.08 |
+| `bench.py` code / chat decode, tok/s (three servers) | 109.7 [109.6, 113.5] / 71.4 [69.7, 77.0] | 116.6 [114.3, 119.8] / 76.4 [75.5, 77.6] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,828 / 6,360 / 6,621 / 6,561 | 5,723 / 6,337 / 6,595 / 6,574 |
+| AA AgentPerf 168-turn replay: wall; first token p50 / p95 | 320.16 s; 0.142 / 0.668 s | 321.59 s; 0.142 / 0.670 s |
+| Scheduler newcomer exact; first token p50 [range] | 12/12; 0.272 s [0.145, 0.551] | 12/12; 0.261 s [0.138, 0.586] |
+| Responses branches exact; median branch, stateless / chained | 16/16 each; 0.127 / 0.124 s | 16/16 each; 0.121 / 0.119 s |
+
+**Decode got faster; prefill did not.** The single-client rate, tool decode, `bench.py` code decode and the cold mix wall moved outside the previous three-pass ranges, by +5.8%, +7.7%, +6.3% and −3.3%. The 8-client and media rates rose by 4.4% and 1.7%. Emitted tokens per verification step fell slightly, so each step itself got faster: about 33.6 ms per single-client step before and 31.3 ms after (−7%). Uncached prefill, the 1M-token first-token times and the AA replay stayed within 2% of the previous run; the scheduler and responses probes are sub-second medians whose ranges overlap. Prefill is compute-bound, so a change that only cut per-step overhead or address-translation cost would show up in decode alone. That fits either the 64 KiB pages or the new driver, but this is inferred: nothing here separates them. Grade counts moved in both directions, within the spread of earlier repeats, so no quality change is established.
+
+### Upstream recipe PRs on the new host
+
+On December 24, after the host update, we tested the recipe PRs merged since the default pin `92d9f7f3` that touch the Qwen4 recipe: #662, #671, #673, #674 (code only) and #683, as [`hyperflare-recipes-gb10-l2.patch`](patches/hyperflare-recipes-gb10-l2.patch). They add `evict_first` L2 cache hints to streaming loads in the gated norm, head norm and RoPE, and QSA output gate kernels, and split the raw log-sum-exp reduction in vocabulary sampling. Neither changes the weights or the numeric format.
+
+Three signed cores of Unbound v1.4 + Dari `dflash2-mxfp8` ran on the managed `flare-0.7.10-vision-2` runtime with the launcher defaults:
+
+- **OLD:** the shipped core `gb10-tp1-202612231840`, exported on the previous host.
+- **CTRL:** the same exporter pins re-exported on the new host (`gb10-tp1-202612241107`).
+- **L2:** CTRL plus the recipe patch (`gb10-tp1-202612241327`).
+
+CTRL and L2 started from one copy of the shipped kernel cache and used separate state directories. Both exports ran with the [forward-cache patch](README.md#prepare-from-the-pinned-checkpoint); without it the first CTRL export stopped at `Compile model forwards`. Each pass started a fresh server with `--no-scheduler-cost-cache` and ran `visioncheck.py`, `bench.py --seed 8321`, the cold mix, turn retention, the agent replay, attachment replay and the 8-client media burst. The three passes rotated the arm order (OLD, CTRL, L2; L2, OLD, CTRL; CTRL, L2, OLD). One AA replay per arm followed, then eight more in the order L2, CTRL, OLD, L2, CTRL, CTRL, L2, OLD. Raw receipts and `ab_table.py`, which prints every row below, are in the ignored `work/l2-exp/`.
+
+| Median [range] over three passes, or per pass | OLD | CTRL | L2 |
+|---|---|---|---|
+| Cold mix wall, s | 67.44 [67.28, 68.31] | 68.03 [67.27, 68.24] | 68.27 [66.62, 68.28] |
+| Cold mix exact / 60; failed requests | 48, 47, 45; 0, 0, 1 | 49, 50, 48; 0, 0, 0 | 49, 49, 48; 0, 0, 0 |
+| 1 / 8 clients, tok/s | 111.07 [111.03, 111.10] / 339.40 [337.80, 340.99] | 107.67 [107.34, 110.50] / 339.92 [334.65, 344.86] | 107.45 [106.26, 111.33] / 336.11 [329.57, 347.34] |
+| Emitted tokens per verification step | 3.432 [3.411, 3.453] | 3.390 [3.381, 3.400] | 3.374 [3.368, 3.409] |
+| Retention loop, s; exact / 4 | 6.80 [6.51, 7.33]; 2, 2, 1 | 7.26 [6.94, 7.31]; 3, 2, 3 | 7.01 [6.78, 7.14]; 2, 1, 2 |
+| Prefix reuse after removing prior reasoning; attachment replay | 99.96%; 48/48 each | 99.96%; 48/48 each | 99.96%; 48/48 each |
+| Tool / edit decode, tok/s | 204.90 [204.68, 208.62] / 124.65 [119.40, 127.73] | 215.67 [211.55, 218.14] / 124.83 [123.22, 126.71] | 212.46 [205.07, 219.85] / 125.14 [122.72, 127.56] (two passes) |
+| Tool exact; edit exact / 16 | 16, 16, 16; 3, 2, 7 | 16, 16, 16; 3, 4, 5 | 16, –, 16; 6, –, 3 |
+| 8-client media burst graded; summed req/s | 1,526/1,536; 24.50 [24.49, 24.74] | 1,530/1,536; 24.74 [24.70, 25.02] | 1,528/1,536; 24.86 [24.69, 24.90] |
+| `bench.py` code / chat decode, tok/s | 121.7 [117.6, 126.4] / 76.1 [75.9, 77.9] | 121.1 [118.2, 123.3] / 73.6 [71.3, 78.0] | 118.7 [116.9, 123.2] / 77.9 [77.6, 78.5] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,798 / 6,319 / 6,607 / 6,193 | 5,733 / 6,303 / 6,522 / 6,164 | 5,799 / 6,335 / 6,622 / 6,195 |
+| AA replay wall, s, in run order | 337.45, 286.69, 317.67 | 325.35, 287.83, 296.51, 300.71 | 292.57, 304.44, 300.58, 303.00 |
+| AA replay median [range], s | 317.67 [286.69, 337.45] | 298.61 [287.83, 325.35] | 301.79 [292.57, 304.44] |
+
+**No measurable difference between CTRL and L2.** In each pass, `compare_draft_mix.py` put the change in time per output token at +0.40%, −1.03% and −0.01%, and every 95% paired-burst interval included zero ([−2.5, +3.7], [−2.8, +1.2] and [−3.3, +2.8]). The other rows overlap except uncached prefill at 25,178 and 50,320 tokens, where L2 sat above CTRL's range by 1.5% and 0.5%. OLD, which lacks the patch, matched L2 there, so this points to a slightly slow CTRL export rather than an L2 gain (inferred). In the first, sequential AA round L2 took 292.57 s against CTRL's 325.35 s (−10%). That did not survive the repeats: across four runs each the medians were 301.79 and 298.61 s. All 1,848 AA turns succeeded with identical 30,883-token outputs and a 92.8% cached-prompt fraction, so the spread is timing, not work. **On this host one AA replay cannot resolve differences under about 15%:** the shipped core alone ranged from 286.69 to 337.45 s. That includes the single-run AA row in the [host update](#full-suite-after-the-host-update) table. No profiler ran, so the source of the spread is not established.
+
+**The re-export did not beat the shipped core.** CTRL's single-client rate was 3% below OLD's and outside OLD's narrow range, with 1.2% fewer emitted tokens per step, and its 25,178-token prefill was 1.3% slower. Its tool decode was 5% faster, also outside OLD's range. The remaining rows overlap. Neither core wins across the board, so the shipped core stays.
+
+Two requests failed, with the same server error: `required tool choice was not satisfied: the model did not produce a completed tool call`. One was a 4-client tool request in OLD's third cold mix. The other stopped L2's second agent replay after 6 of 32 turns, because `bench_agents.py` stops at the first failed request without `--continue-on-error`; that pass has no agent row. The earlier suites on this core had no failed requests. One event per arm in over 2,000 requests does not separate the arms.
 
 ### Unbound v2.0 against v1.4
 

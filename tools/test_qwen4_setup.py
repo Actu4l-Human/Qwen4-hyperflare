@@ -34,8 +34,18 @@ class SetupTest(unittest.TestCase):
     def provide_exporter(stage, lock_fd, component):
         binaries = stage / 'venv/bin'
         binaries.mkdir(parents=True)
-        for name in ('hf', 'ignition'):
+        for name in ('hf', 'ignition', 'python'):
             (binaries / name).symlink_to('/bin/true')
+
+    def test_exporter_whose_interpreter_was_removed_is_not_reused(self):
+        self.build.side_effect = self.provide_exporter
+        setup.ensure(self.root, 'exporter', offline=False)
+        python = self.root / 'exporter/venv/bin/python'
+        python.unlink()
+        python.symlink_to(self.root / 'removed-by-os-upgrade/python3.12')
+        with self.assertRaisesRegex(RuntimeError, 'incomplete installation: move .*exporter aside'):
+            setup.ensure(self.root, 'exporter', offline=False)
+        self.assertEqual(self.build.call_count, 1)
 
     def test_build_failure_cannot_publish_an_incomplete_environment(self):
         def build(stage, lock_fd, component):
@@ -178,7 +188,7 @@ esac
         component = 'runtime-0.7.9-vision'
         with patch.object(setup, 'build_vision_runtime', side_effect=build):
             setup.ensure(self.root, component, offline=False)
-        target = self.root / 'flare-0.7.10-vision'
+        target = self.root / 'flare-0.7.10-vision-2'
         self.assertEqual(sorted(p.name for p in target.iterdir()), ['flare'])
         self.assertEqual(list(self.root.glob('build-*')), [])
         with patch.object(setup, 'build_vision_runtime', side_effect=AssertionError('offline build')):
@@ -189,7 +199,7 @@ esac
 
     def test_vision_runtime_rejects_incompatible_or_damaged_installations(self):
         self.root.mkdir(mode=0o700)
-        target = self.root / 'flare-0.7.10-vision/flare'
+        target = self.root / 'flare-0.7.10-vision-2/flare'
         cases = (
             {'version': '0.7.5'},
             {'vision': '--vision-attachment-cache-entries-extra'},
@@ -203,7 +213,7 @@ esac
                 if options is None:
                     target.write_bytes(b'truncated executable')
                 before = target.read_bytes()
-                with self.assertRaisesRegex(RuntimeError, 'move .*flare-0.7.10-vision aside'):
+                with self.assertRaisesRegex(RuntimeError, 'move .*flare-0.7.10-vision-2 aside'):
                     setup.ensure(self.root, 'runtime-0.7.9-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
@@ -215,7 +225,7 @@ esac
         agent = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
         before = (previous.read_bytes(), agent.read_bytes())
         component = 'runtime-0.7.9-vision'
-        target = self.root / 'flare-0.7.10-vision'
+        target = self.root / 'flare-0.7.10-vision-2'
 
         def build(stage, lock_fd):
             binary = self.provide_vision_runtime(stage / 'flare', vision='--vision-embedding-cache-entries')
@@ -281,7 +291,8 @@ esac
                           'hyperflare-retention.patch', 'hyperflare-pr1266-shared-snapshot-pages.patch',
                           'hyperflare-pr1288-speculative-occupancy-costs.patch',
                           'hyperflare-pr1320-vision-slot-release.patch',
-                          'hyperflare-pr1270-divergence-checkpoints.patch'])
+                          'hyperflare-pr1270-divergence-checkpoints.patch',
+                          'hyperflare-pr1377-host-page-size.patch'])
 
     def test_vision_runtime_refuses_modified_patches_before_native_setup(self):
         vision_patches = tuple(setup._VISION_PATCHES)
@@ -308,7 +319,7 @@ esac
         with patch.object(setup, 'build_vision_runtime', side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 setup.ensure(self.root, component, offline=False)
-        self.assertFalse((self.root / 'flare-0.7.10-vision').exists())
+        self.assertFalse((self.root / 'flare-0.7.10-vision-2').exists())
         stage, = self.root.glob('build-*')
         unrelated = self.root / 'build-external'
         unrelated.mkdir()

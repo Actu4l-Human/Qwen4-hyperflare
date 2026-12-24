@@ -8,7 +8,7 @@ Serve [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) on **one GB10** at `h
 
 ## Quick start
 
-On an **idle DGX Spark** with Ubuntu arm64, a working NVIDIA driver, Bash, Git and Python 3.12, open a terminal as your normal user. Allow **at least 120 GiB free** for the 43.66 GiB source checkpoint, one compiled core, build dependencies, staging and caches. Leave extra room if needed for the native Flare build, additional profiles or older cores kept for rollback. The first run needs internet access and can take over an hour.
+On an **idle DGX Spark** with Ubuntu arm64, a working NVIDIA driver, Bash, Git and Python 3.12 or later, open a terminal as your normal user. The exporter runs on a pinned CPython 3.12.16 that the launcher installs with uv, so Ubuntu releases without Python 3.12 work too. Allow **at least 120 GiB free** for the 43.66 GiB source checkpoint, one compiled core, build dependencies, staging and caches. Leave extra room if needed for the native Flare build, additional profiles or older cores kept for rollback. The first run needs internet access and can take over an hour.
 
 ```bash
 git clone https://github.com/Actu4l-Human/Qwen4-hyperflare.git
@@ -26,7 +26,7 @@ Flare can now reuse earlier turns when a client omits prior reasoning. In [one G
 
 **What to expect on first use:**
 
-1. The launcher builds the pinned 0.7.9 exporter (`exporter-0.7.9-multi-vision`) and, for the cached profile, builds Flare 0.7.10 from [revision `94820e1`](https://github.com/NVIDIA/hyperflare-inference/tree/94820e10a32ce33f981276e3a321e67b62901800), applying `hyperflare-vision-embeddings.patch`, `hyperflare-multi-vision.patch`, `hyperflare-retention.patch` and then the rebased upstream fixes `hyperflare-pr1266-shared-snapshot-pages.patch`, `hyperflare-pr1288-speculative-occupancy-costs.patch`, `hyperflare-pr1320-vision-slot-release.patch` and `hyperflare-pr1270-divergence-checkpoints.patch`, in that order. It installs the result at `work/spark-0.7.5/flare-0.7.10-vision/flare`; an arbitrary 0.7.10 binary is not a substitute. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+1. The launcher builds the pinned 0.7.9 exporter (`exporter-0.7.9-multi-vision`) and, for the cached profile, builds Flare 0.7.10 from [revision `94820e1`](https://github.com/NVIDIA/hyperflare-inference/tree/94820e10a32ce33f981276e3a321e67b62901800), applying `hyperflare-vision-embeddings.patch`, `hyperflare-multi-vision.patch`, `hyperflare-retention.patch` and then the rebased upstream fixes `hyperflare-pr1266-shared-snapshot-pages.patch`, `hyperflare-pr1288-speculative-occupancy-costs.patch`, `hyperflare-pr1320-vision-slot-release.patch`, `hyperflare-pr1270-divergence-checkpoints.patch` and `hyperflare-pr1377-host-page-size.patch`, in that order. The last one lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. It installs the result at `work/spark-0.7.5/flare-0.7.10-vision-2/flare`; an arbitrary 0.7.10 binary is not a substitute. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
 2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
@@ -219,6 +219,7 @@ For the default managed profile (`exporter-0.7.9-multi-vision`) and opt-in BF12 
 
 - [Preparation dependencies](patches/hyperflare-prepare-deps.patch): verify hashes for isolated ARM64 build dependencies, use Pillow 13 and remove the unused Accelerate dependency, including the Transformers `torch` extra.
 - [GPU KV codec switch](patches/hyperflare-no-gpu-kv-codec.patch): both 0.7.9 exporters pass `--no-gpu-kv-codec` to avoid reserving GPU resources for the codec. This export setting is separate from the runtime disk cache limit.
+- [Forward cache per interpreter](patches/hyperflare-forward-cache-python.patch): the 0.7.9 exporters key cached compiled forwards by the exact Python build. Without it, a kernel cache left by Ubuntu's Python 3.12 makes the next export on the managed CPython 3.12.16 stop with `Compile package was created with a different Python version`. The tuned kernels in the same cache stay reusable.
 - [Qwen4 0.7.9 base](patches/hyperflare-qwen4-079-base.patch) and [multi-vision](patches/hyperflare-qwen4-079-multi-vision.patch): port PLE/NVFP4 scale checks, sparse KV tail safety, packed short-text prefill, pinned drafter selection, `PreparedPLE` short-conv binding compatibility with FlashInfer `040a51d9`, and the per-attachment vision cache graph to recipes `92d9f7f3`.
 - Opt-in [BF12+CSR target head](patches/hyperflare-qwen4-079-bf12-head.patch) with [recipe PR #552](patches/hyperflare-recipes-bf12-csr.patch): enables `--target-head-quantization bf12` on `exporter-0.7.9-bf12`.
 - Legacy 0.7.5 exports retain [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch), [sparse attention](patches/hyperflare-qwen4-kv-tail.patch), [packed short-text prefill](patches/hyperflare-qwen4-packed.patch) and [drafter selection](patches/hyperflare-qwen4-drafters.patch).
@@ -233,7 +234,7 @@ Set `FLARE_CORE` in `.env` to the absolute primary file of a single-GPU GB10 exp
 
 Match `FLARE_PROFILE` and `PARALLEL` to an explicit core. To keep the previous single-lane MTP setup, set `FLARE_PROFILE=mtp` and `PARALLEL=1`. To reuse a previous one-slot MXFP8 batch export, set `DFLASH_DRAFTER=radixark`, `DFLASH_IMAGE_SLOTS=1`, `PACKED_PREFILL=0` and `DFLASH_ALPHA=1.5` with the original lane count. The new default does not silently reuse an incompatible record. To adopt it, stop the old server, leave `FLARE_CORE` unset and prepare the new profile; with `PREPARE=0` run `scripts/prepare.sh` explicitly. A custom `IGNITION_BIN` needs the packed and drafter patches.
 
-**Upgrading an earlier managed 0.7.5 or 0.7.7 setup?** Keep the same account and private `STATE_DIR`. Stop the server, keep the old tools, signed core, companions and trust store, and remove any `FLARE_BIN`, `IGNITION_BIN`, `FLARE_CORE`, `FLARE_VERSION` and `DFLASH_ALPHA` overrides from `.env` and the shell. Leave the cache settings unset for automatic selection. Preview with `./start.sh --dry-run`, then run `./start.sh`. Upgrading from uncached 0.7.5 builds the managed attachment runtime and exports a new signed core; upgrading from a 0.7.7 cached core builds `flare-0.7.10-vision` immediately and can reuse the existing multi-vision core until you run `./stop.sh && scripts/prepare.sh` to re-export with `exporter-0.7.9-multi-vision`. With `PREPARE=0`, prepare any missing core explicitly with `scripts/prepare.sh` before starting. Later launches reuse the installed tools and matching signed core. An existing managed 0.7.9 cached setup builds `flare-0.7.10-vision` on its next start and keeps its signed core: the [0.7.10 runtime](BENCHMARKS.md#hyperflare-0710-runtime) loads 0.7.9-exported cores without a re-export. The previous `flare-0.7.9-vision` and `flare-0.7.9-vision-2` directories are left in place; delete them yourself once the new runtime works.
+**Upgrading an earlier managed 0.7.5 or 0.7.7 setup?** Keep the same account and private `STATE_DIR`. Stop the server, keep the old tools, signed core, companions and trust store, and remove any `FLARE_BIN`, `IGNITION_BIN`, `FLARE_CORE`, `FLARE_VERSION` and `DFLASH_ALPHA` overrides from `.env` and the shell. Leave the cache settings unset for automatic selection. Preview with `./start.sh --dry-run`, then run `./start.sh`. Upgrading from uncached 0.7.5 builds the managed attachment runtime and exports a new signed core; upgrading from a 0.7.7 cached core builds `flare-0.7.10-vision-2` immediately and can reuse the existing multi-vision core until you run `./stop.sh && scripts/prepare.sh` to re-export with `exporter-0.7.9-multi-vision`. With `PREPARE=0`, prepare any missing core explicitly with `scripts/prepare.sh` before starting. Later launches reuse the installed tools and matching signed core. An existing managed 0.7.9 cached setup builds `flare-0.7.10-vision` on its next start and keeps its signed core: the [0.7.10 runtime](BENCHMARKS.md#hyperflare-0710-runtime) loads 0.7.9-exported cores without a re-export. The previous `flare-0.7.9-vision` and `flare-0.7.9-vision-2` directories are left in place; delete them yourself once the new runtime works.
 
 **Using older manual tools or cores?** Explicit executable and core paths remain manual, even if named like the managed tools. Stop the old server using its original settings and preserve its state. To move from an older manual installation to a separate managed installation, clear the overrides from `.env` and the shell, choose a fresh private `STATE_DIR` and use the normal publisher review. Re-export older profiles for [speculative structured output and strict tool support](https://github.com/NVIDIA/hyperflare-inference/pull/1008). To keep manual setup, specify both executables and the original `STATE_DIR` in `.env` rather than relying on a previous shell's `PATH`.
 
@@ -331,7 +332,7 @@ For raw API calls, send an explicit nonempty `cache_salt` within one trusted sco
 The pinned source build may report `0.0.0`; verify the attachment flag in `run --help`, not the version string. On a dedicated idle loopback server, check the ordinary vision path, then check attachment hit/miss counts, partial history, eviction and isolation. Use fresh receipt paths:
 
 ```bash
-work/spark-0.7.5/flare-0.7.10-vision/flare run --help | grep -F -- --vision-attachment-cache-entries
+work/spark-0.7.5/flare-0.7.10-vision-2/flare run --help | grep -F -- --vision-attachment-cache-entries
 python3 tools/visioncheck.py
 work/media/bin/python tools/bench_image_replay.py --mode cache --reps 1 --receipt work/image-cache.json
 work/media/bin/python tools/bench_image_replay.py --mode cache --history --reps 1 --receipt work/image-cache-history.json
@@ -509,17 +510,21 @@ For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a d
 
 ### Current default on 0.7.10
 
-The December 24 [full suite](BENCHMARKS.md#full-suite-on-the-shipped-0710-default) measured the installed default: the managed patched 0.7.10 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. Each benchmark used a fresh server, and no request failed in any panel. The suite had no control arm, so these numbers describe the current default rather than a measured speedup.
+The December 24 [full suite after the host update](BENCHMARKS.md#full-suite-after-the-host-update) measured the installed default on Ubuntu 26.04 with driver 620.73.04 and the 64 KiB-page kernel: the managed patched 0.7.10 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. Each benchmark used a fresh server, and no request failed in any panel. The right column is the [same suite](BENCHMARKS.md#full-suite-on-the-shipped-0710-default) on the previous host earlier that day. The two runs were not paired and the host changed several things at once, so the differences are not attributed to any one change.
 
-| Measurement | Result |
-|---|---|
-| Single-request code / chat decode (`bench.py`, three servers) | 109.7 / 71.4 tok/s |
-| Uncached prefill and first token at 50,320 tokens | 6,561 tok/s, 7.68 s |
-| Cold first token at 128K / 256K / 980K tokens (1M server) | 20.54 / 44.68 / 257.77 s, 30/30 facts |
-| Cold mixed coding and prose, 1 / 8 clients | 102.2 / 337.6 tok/s |
-| 504-request mixed media panel | 359/360 and 357/360 exact |
-| 8-client media burst | 1,531/1,536 graded, 24.49 req/s |
-| AA AgentPerf 168-turn replay | 320.16 s, 168/168 turns |
+| Measurement | Updated host | Previous host |
+|---|---|---|
+| Single-request code / chat decode (`bench.py`, three servers) | 116.6 / 76.4 tok/s | 109.7 / 71.4 tok/s |
+| Uncached prefill and first token at 50,320 tokens | 6,574 tok/s, 7.67 s | 6,561 tok/s, 7.68 s |
+| Cold first token at 128K / 256K / 980K tokens (1M server) | 20.46 / 44.50 / 256.08 s, 30/30 facts | 20.54 / 44.68 / 257.77 s, 30/30 facts |
+| Cold mixed coding and prose, 1 / 8 clients | 108.2 / 352.5 tok/s | 102.2 / 337.6 tok/s |
+| 504-request mixed media panel | 357/360 and 359/360 exact | 359/360 and 357/360 exact |
+| 8-client media burst | 1,526/1,536 graded, 24.90 req/s | 1,531/1,536 graded, 24.49 req/s |
+| AA AgentPerf 168-turn replay | 321.59 s, 168/168 turns | 320.16 s, 168/168 turns |
+
+Decode rates rose by 4–8% and moved outside the previous ranges. Prefill and the long-context first-token times did not change. On the shipped core, repeated AA replays on this host ranged from 286.69 to 337.45 s, so the single AA row cannot show a change under about 15%.
+
+The five recipe PRs merged upstream since the pinned `92d9f7f3` (#662, #671, #673, #674 and #683: L2 cache hints and a vocabulary-sampling reduction) [tied a same-pins re-export](BENCHMARKS.md#upstream-recipe-prs-on-the-new-host) on every panel, so the default keeps its recipe pin and its existing core.
 
 The tables below come from the December 16 profile comparison on single-lane cores and the 0.7.5 runtime. They are not directly comparable with this default.
 

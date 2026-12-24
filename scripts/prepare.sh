@@ -114,7 +114,7 @@ if [[ $DRY_RUN == 1 ]]; then
   exit 0
 fi
 
-command -v "$launcher_python" >/dev/null || die 'Python 3.12 is required to verify the checkpoint'
+command -v "$launcher_python" >/dev/null || die 'Python 3 is required to verify the checkpoint'
 mkdir -p -- "$STATE_DIR"
 [[ -O $STATE_DIR && $(stat -Lc %a -- "$STATE_DIR") == 700 ]] || die 'STATE_DIR must be private and owned by you (chmod 700)'
 lock="$STATE_DIR/prepare.lock"
