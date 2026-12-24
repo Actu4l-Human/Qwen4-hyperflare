@@ -310,7 +310,29 @@ CTRL and L2 started from one copy of the shipped kernel cache and used separate 
 
 **The re-export did not beat the shipped core.** CTRL's single-client rate was 3% below OLD's and outside OLD's narrow range, with 1.2% fewer emitted tokens per step, and its 25,178-token prefill was 1.3% slower. Its tool decode was 5% faster, also outside OLD's range. The remaining rows overlap. Neither core wins across the board, so the shipped core stays.
 
-Two requests failed, with the same server error: `required tool choice was not satisfied: the model did not produce a completed tool call`. One was a 4-client tool request in OLD's third cold mix. The other stopped L2's second agent replay after 6 of 32 turns, because `bench_agents.py` stops at the first failed request without `--continue-on-error`; that pass has no agent row. The earlier suites on this core had no failed requests. One event per arm in over 2,000 requests does not separate the arms.
+Two requests failed, with the same server error: `required tool choice was not satisfied: the model did not produce a completed tool call`. One was a 4-client tool request in OLD's third cold mix. The other stopped L2's second agent replay after 6 of 32 turns, because `bench_agents.py` stops at the first failed request without `--continue-on-error`; that pass has no agent row. The earlier suites on this core had no failed requests. One event per arm in over 2,000 requests does not separate the arms. [The next section](#required-qwen-tool-calls-start-at-the-call) traces the cause and fixes it.
+
+### Required Qwen tool calls start at the call
+
+With `tool_choice: "required"` or a named tool, Flare's grammar for Qwen's tool syntax forces the reply to end in a tool call but accepts any prose before it. Upstream's unit tests assert this: `"Checking. {call}"` is accepted when a call is required. In every captured failure, the model opened with text such as "The tool calls have been made. Here are the results:", invented the results and reached the 256-token limit without opening `<tool_call>`, so Flare rejected the reply when it ended. All six failing requests held only a system and a user message, so the model was not copying earlier calls. On the old runtime the pattern appeared 6 times in 2,900 cold required-tool requests at 4 clients (about 0.2%), on fresh and loaded servers alike. Replaying each of the two A/B failures 10 times did not reproduce them. Upstream #1281 already makes required Mistral calls start at the call.
+
+The local [`hyperflare-qwen-required-tool-entry.patch`](patches/hyperflare-qwen-required-tool-entry.patch) does the same for Qwen and updates the two upstream unit tests that accepted prose first. Both updated tests fail on the old grammar and pass with the patch. The managed runtime now installs to `flare-0.7.10-vision-3` (sha256 `25d68cdb…`), and the shipped core loads without a re-export.
+
+We compared the old runtime (`flare-0.7.10-vision-2`, `f932e2b7…`) with the patched one on the shipped core. There were 16 blocks in ABBA order, each on a fresh server with `--no-scheduler-cost-cache`. Each block sent 300 cold `tools` fixtures from `bench_draft_mix.py` (`tool_choice: "required"`, `max_tokens` 256) at 4 clients, with the same 300 seeds for both arms of a pair. Only the `flare` binary differed, and every launch checked its sha256.
+
+| 2,400 requests per arm | Old | Patched |
+|---|---|---|
+| Failed: `required tool choice was not satisfied` | 2 | 0 |
+| Replies with prose before the call | 265 | 0 |
+| Graded correct | 2,395 | 2,397 |
+| Replies with the expected number of calls | 2,396 | 2,398 |
+| Completion tokens, median for one- / two-call fixtures | 61 / 111 | 52 / 106 |
+| Completion tokens, total | 199,630 | 196,085 |
+| Block wall, s, median [range] | 134.32 [132.54, 135.56] | 132.58 [131.64, 133.80] |
+
+**The patch removes the mechanism; the failure count alone does not prove the fix.** The old runtime wrote prose before 11% of required calls and the patched runtime never did. Two failures against none is not significant by itself (one-sided Fisher exact p = 0.25), as expected at a base rate near 0.2%. The patched arm was faster in all 8 pairs, by a median 1.78 s per block (1.3%), in line with its 1.8% fewer tokens. The misses that did not fail were the same kind on both arms, 3 each: one call where two were expected, or wrong arguments.
+
+On the patched runtime with the shipped core, single runs: `visioncheck.py` passed. `toolcheck.py` passed 7/8, the same as the old runtime; `named-draft` fails on both because the server reports no token hash. The agent replay completed all 32 turns with 16/16 exact tool calls, 6/16 exact edits, and 208.17 tool and 120.28 edit decode tok/s. The cold mix graded 48/60 with no failed requests. Each of these sits inside OLD's range in the table above.
 
 ### Unbound v2.0 against v1.4
 

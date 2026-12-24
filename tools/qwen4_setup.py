@@ -43,13 +43,15 @@ _VISION_PATCHES = {
     'hyperflare-pr1270-divergence-checkpoints.patch': 'c1fbe232aa8c9d9624015b68512e53bdddcc37bb0bd67e00e454024970228955',
     # Upstream PR #1377: maps cores exported on 4 KiB-page hosts on 64 KiB-page kernels.
     'hyperflare-pr1377-host-page-size.patch': '314d481aeaf79626025bf7cbcb18bda46c0f0f50dc3f6e4566bcf1045c023db0',
+    # Local: a required Qwen tool call starts at the call instead of after free prose.
+    'hyperflare-qwen-required-tool-entry.patch': 'f983d30613edfc31630d8f06e5e64083905e427e9273a8031175dc636e36f6a4',
 }
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
     'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
     'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
     # The help text cannot tell patch sets apart; a new patch set needs a new directory.
-    _VISION_RUNTIME: ('flare-0.7.10-vision-2', '0.7.10'),
+    _VISION_RUNTIME: ('flare-0.7.10-vision-3', '0.7.10'),
 }
 GB10 = '2a609f33da9d1704204503b8eb5a30cceb9d9133'
 # Commit plus a digest of the exact b12x source tree used in each benchmark.
@@ -208,7 +210,7 @@ def build_vision_runtime(stage, lock_fd):
     for name in _VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
     print('[setup] Building Flare 0.7.10 with attachment vision cache, turn retention, four upstream scheduler '
-          'fixes and the 64 KiB-page host mapping fix. This can take a while.', flush=True)
+          'fixes, the 64 KiB-page host mapping fix and required Qwen tool calls. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
     return stage / 'target/release/flare'

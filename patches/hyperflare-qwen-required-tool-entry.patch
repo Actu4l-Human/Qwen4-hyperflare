@@ -1,0 +1,33 @@
+diff --git a/helios/src/grammar/strict.rs b/helios/src/grammar/strict.rs
+index 9549321..ff1c0fd 100644
+--- a/helios/src/grammar/strict.rs
++++ b/helios/src/grammar/strict.rs
+@@ -3529,7 +3529,9 @@ impl GrammarCompiler {
+         let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
+         rules.push_str(&format!("tools: tool{tail_tools}\n"));
+ 
+-        let tools_entry = if has_structured_answer {
++        // A required call starts at the call, as on DELIMITED_ARGS_JSON. Prose before it can
++        // consume the whole output budget, and the request then fails at completion.
++        let tools_entry = if has_structured_answer || plan.require_call {
+             "tools".to_owned()
+         } else {
+             // Prose up to and including one marker. Prose cannot contain a special
+@@ -5716,7 +5718,7 @@ mod tests {
+                 );
+                 for (text, accepted) in [
+                     (call.to_owned(), true),
+-                    (format!("Checking. {call}"), true),
++                    (format!("Checking. {call}"), !require_call),
+                     (format!("{call}\n{call}"), !single_call),
+                     (format!("{call}{call}"), !single_call),
+                     (format!("{call} Done."), !require_call),
+@@ -5760,7 +5762,7 @@ mod tests {
+                 let plan = qwen_special_plan(&schema, wrapping_newlines, require_call, true);
+                 for (text, accepted) in [
+                     (format!("Plan.\x03{call}"), true),
+-                    (format!("Plan.\x03Checking. {call}"), true),
++                    (format!("Plan.\x03Checking. {call}"), !require_call),
+                     (format!("Plan.{call}"), true),
+                     ("Plan.\x03Hello.".to_owned(), !require_call),
+                     (
