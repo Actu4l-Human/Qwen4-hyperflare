@@ -2133,7 +2133,7 @@ Source builds report `flare 0.0.0`; record the source and patch, not just that v
 ## December 15 experiments
 ## December 15 experiments
 
-**Window:** 2026-12-15 09:56–21:56 UTC. Baseline: [6aad447](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/6aad447bec518ffc7fceef65f13259f2e76c5258), NVIDIA DGX Spark GB10 (SM121), driver 580.196.07, 123 GiB host memory, one GPU. Tests use generated or explicitly public inputs, loopback requests, existing signed cores and separately exported signed candidates. Raw receipts stay in the ignored `work/media-20261215/` directory. Rates from other machines are not compared as local measurements.
+**Window:** 2026-12-15 09:56–21:56 UTC. Baseline: [6aad447](https://github.com/Actu4l-Human/Qwen4-hyperflare/commit/6aad447bec518ffc7fceef65f13259f2e76c5258), NVIDIA DGX Spark GB10 (SM121), driver 580.196.07, 123 GiB host memory, one GPU. Tests use generated or explicitly public inputs, loopback requests, existing signed cores and separately exported signed candidates. Raw receipts were kept in the ignored `work/media-20261215/` directory, which was deleted on 2026-12-23. Rates from other machines are not compared as local measurements.
 
 ## Recipe upgrade results
 
