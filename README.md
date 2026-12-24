@@ -119,7 +119,7 @@ DFLASH_DRAFTER=agent-merge ./start.sh --dry-run
 B12X_PROFILE=gb10-dec19 ./start.sh --dry-run
 ```
 
-- `unbound-v2` selects [Unbound v2.0 NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/95721525dade08e7b8de950ffc2bbf4525b99715). Its configuration, index and embedding table match v1.4. Shards 6–10 hold new routed-expert and vision weights, so answers and draft acceptance can differ. It exports to its own core record. In the [GB10 comparison](BENCHMARKS.md#unbound-v20-against-v14) it reasoned longer and solved fewer high-effort public cases at a 1,024-token budget, so v1.4 remains the default.
+- `unbound-v2` selects [Unbound v2.0 NVFP4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/95721525dade08e7b8de950ffc2bbf4525b99715). Its configuration, index and embedding table match v1.4. Shards 6–10 hold new routed-expert and vision weights, so answers and draft acceptance can differ. It exports to its own core record. In the [GB10 comparison](BENCHMARKS.md#unbound-v20-against-v14) it reasoned longer with thinking on and hit the 1,024-token public cap more often. Its lower public score in that run is within the spread of repeated v1.4 passes. v1.4 remains the default.
 - [Chiseled NVFP4](https://huggingface.co/WarCollarIndustries/Qwen4-35B-A3B-Chiseled-NVFP4/tree/ade21818ea2487f9bd35a4e44319e41ca0474487) retains the original expert weights. The converter splits its single BF16 n-gram table into 128 planes without changing the elements. The default MXFP8 serving profile still converts eligible dense projections; select `FLARE_PROFILE=dflash2` to avoid that conversion.
 - [Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/1b5a2e9eaf9d57d36a89038e9dfcf17cf603e10f) ships BF16 weights. Ignition quantizes its fused routed experts to NVFP4 **W4A16** at export. This is neither a BF16 inference run nor a calibrated W4A4 model.
 - `mako-pro` and `mako-speed` select the [Pro](https://huggingface.co/SharkQuant/Mako-Pro-Qwen4-35B-A3B-BF16) and [Speed](https://huggingface.co/SharkQuant/Mako-Speed-Qwen4-35B-A3B-BF16) derivatives of Swift. `qwen` selects [official Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B); `omp` merges the [OMP xhigh preview](https://huggingface.co/harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview) into that base, **not Unbound**. It changes 40 attention projections, not the template or the client's reasoning policy. These targets use the same expert conversion as Swift. Compare `omp` against `qwen` at matching effort and precision.
@@ -506,6 +506,22 @@ A vision slot is one **request** containing images, not one frame or page. The d
 For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a different batch export; use the same settings for preparation and launch. The slot count does not speed up a single request with multiple pictures.
 
 ## Benchmarks: Hyperflare vs TensorFold
+
+### Current default on 0.7.10
+
+The December 24 [full suite](BENCHMARKS.md#full-suite-on-the-shipped-0710-default) measured the installed default: the managed patched 0.7.10 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. Each benchmark used a fresh server, and no request failed in any panel. The suite had no control arm, so these numbers describe the current default rather than a measured speedup.
+
+| Measurement | Result |
+|---|---|
+| Single-request code / chat decode (`bench.py`, three servers) | 109.7 / 71.4 tok/s |
+| Uncached prefill and first token at 50,320 tokens | 6,561 tok/s, 7.68 s |
+| Cold first token at 128K / 256K / 980K tokens (1M server) | 20.54 / 44.68 / 257.77 s, 30/30 facts |
+| Cold mixed coding and prose, 1 / 8 clients | 102.2 / 337.6 tok/s |
+| 504-request mixed media panel | 359/360 and 357/360 exact |
+| 8-client media burst | 1,531/1,536 graded, 24.49 req/s |
+| AA AgentPerf 168-turn replay | 320.16 s, 168/168 turns |
+
+The tables below come from the December 16 profile comparison on single-lane cores and the 0.7.5 runtime. They are not directly comparable with this default.
 
 ### Choosing a profile on DGX Spark
 

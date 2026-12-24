@@ -11,7 +11,8 @@ The managed loopback default uses a patched Flare 0.7.10 runtime on an Ignition 
 - **One long message edited near its end:** the [upstream runtime fixes](#upstream-runtime-fixes-on-the-079-default) reused 99.7% of a ~29,850-token message on the third variant and answered in 0.11–0.15 s instead of 4.72–4.78 s. The second variant paid 1–4% more. Cold mixed traffic showed no established change.
 - **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
-- **Unbound v2.0:** [not a replacement for v1.4](#unbound-v20-against-v14). With thinking at the 1,024-token high budget it reasoned longer, hit the cap more often and solved fewer public cases. It was not consistently faster.
+- **Shipped default:** the [full suite on the managed 0.7.10 build](#full-suite-on-the-shipped-0710-default) completed every panel without a failed request and matched the earlier 0.7.10 candidate within its pass-to-pass ranges.
+- **Unbound v2.0:** [not a replacement for v1.4](#unbound-v20-against-v14). With thinking on it reasoned longer: 27% more completion tokens on the xhigh repair loops and more cap hits at the 1,024-token public budget. It solved fewer public cases in the paired run, but later v1.4 passes scored as low, so that gap is within run-to-run noise. It was not consistently faster.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
 Unless stated otherwise, the historical control is the signed uncached core from `971abc1` on stock Flare 0.7.5: Unbound v1.4 NVFP4, Dari Agent, seven proposals, MXFP8 projections, FP8 KV, packed 4,096-token prefill, eight lanes, two image slots and 262,144 tokens of total KV capacity. In earlier tables, “default” denotes the configuration at the time of the measurement, not the new cached deployment. We turned off saved scheduler timings on all arms. Runtime-only patches use Flare 0.7.7 and a separate unmodified 0.7.7 comparison. We measured startup separately, used one GPU exclusively, and did not combine the changes unless explicitly indicated.
@@ -171,6 +172,77 @@ One run per arm of the long panels:
 
 The 979K request waited over four minutes for its first token on 0.7.10 without hitting any of the new HTTP timeouts. **0.7.10 is now the managed attachment runtime** (`flare-0.7.10-vision`): it matched the control on every panel and brings the upstream HTTP and image-admission hardening. It is not a measured speedup.
 
+### Full suite on the shipped 0.7.10 default
+
+On December 24 we ran every documented panel against the installed default: the managed `flare-0.7.10-vision` build from `tools/qwen4_setup.py` (sha256 `48a83d18…`; the comparison above used a separately built patched binary, `59f2c54e…`), the signed v1.4 core `gb10-tp1-202612231840` and the launcher defaults: eight lanes, 393,216 KV tokens, balanced scheduling, `--no-scheduler-cost-cache` and eight attachment-cache entries. One GB10, driver `580.196.07`. Every block started a fresh server. The order was core panel, model protocol and full panel, then that sequence again, then a third core panel, the 1M-token context panel, and the single-request and replay benchmarks. **No request failed in any panel**; every non-zero exit was a grade miss. The suite had no control arm. Earlier figures quoted here are unpaired references from other days and builds, not measured differences. No profiler ran, so these tables describe the default without explaining its limits. Each fresh server reported 77–96% GPU utilization at readiness, as in the earlier protocol. Raw receipts are in the ignored `work/bench-20261224/` directory.
+
+The core panel is the one from the [runtime-fix comparison](#upstream-runtime-fixes-on-the-079-default) plus the 8-client media burst:
+
+| Three passes, median [range] | Shipped 0.7.10 |
+|---|---|
+| Cold mix wall, s | 69.28 [69.11, 69.90] |
+| Cold mix exact / 60 | 47, 50, 48 |
+| 1 / 8 clients, tok/s | 102.21 [98.18, 102.34] / 337.57 [337.21, 346.89] |
+| Emitted tokens per verification step | 3.431 [3.396, 3.442] |
+| Draft acceptance | 0.561, 0.545, 0.547 |
+| Retention loop, s | 6.73 [6.68, 7.20] |
+| Retention exact / 4 | 1, 1, 1 |
+| Prefix reuse after removing prior reasoning | 99.96% each |
+| Attachment replay correct | 48/48 each |
+| Tool / edit decode, tok/s | 191.16 [186.45, 195.67] / 113.79 [113.21, 120.31] |
+| Tool exact; edit exact / 16 | 16/16 each; 2, 5, 4 |
+| 8-client media burst graded | 1,531/1,536 |
+| 8-client media burst, summed req/s | 24.49 [24.41, 24.51] |
+
+Every row that has a range in the previous section overlaps the 0.7.10 candidate's three passes. The rows reported there only as medians or totals (1 / 8-client rates and media grades) are within 1.5%. The exception is retention exact answers: 1, 1, 1 here versus 2, 2, 2 for the candidate and 1–3 for the 0.7.9 controls.
+
+The model protocol from [Running a signed comparison](#running-a-signed-comparison) ran twice, followed each time by the 504-request full panel on its own server. The right column repeats the v1.4 column of the [v2.0 comparison](#unbound-v20-against-v14), measured on December 23 on the 0.7.9 runtime:
+
+| Two passes each | Dec 24, 0.7.10 | Dec 23, 0.7.9 (reference) |
+|---|---|---|
+| Cold mix wall, s | 69.82, 70.56 | 71.21, 69.99 |
+| Cold mix exact / 60 | 49, 47 | 46, 49 |
+| Cold mix draft acceptance | 0.566, 0.564 | 0.566, 0.561 |
+| Tool calls exact / 64 per pass (plain and `--auto-tools`, two seeds) | 63, 64 | 64, 64 |
+| Edit replay exact / 64 per pass | 15, 17 | 20, 18 |
+| xhigh repair loop solved / 24 | 23, 24 | 24, 24 |
+| xhigh repair loop completion tokens, both seeds | 6,057; 6,808 | 7,343; 7,674 |
+| xhigh repair loop seconds per success | 2.57, 3.24; 3.50, 2.68 | 3.27, 3.23; 3.67, 3.16 |
+| Repair loop high / low / off solved / 12 | 12, 12 / 11, 10 / 11, 10 | 11, 12 / 10, 11 / 10, 9 |
+| One-shot repairs off / high / 12 | 11, 9 / 12, 12 | 8, 10 / 12, 11 |
+| Public subsets off / 36 | 33, 32 | 30, 33 |
+| Public subsets high / 36 (hit cap) | 26 (7), 28 (6) | 30 (4), 29 (6) |
+| Public high median reasoning tokens | 107.5, 115.0 | 97.5, 141.5 |
+| Media screen exact / 80; burst s | 80, 80; 68.90, 68.29 | 80, 79; 69.11, 67.95 |
+| Full panel exact / 360; burst s | 359, 357; 333.30, 333.78 | 359, 359; 334.82, 330.32 |
+| Context facts / 30 (one pass) | 30 | 30 |
+| Cold 128K / 256K / 980K first token, s (one pass) | 20.54 / 44.68 / 257.77 | 21.17 / 49.49 / 283.54 |
+
+High-budget public scores were lower in both passes than in both December 23 passes. With 36 cases per pass, a gap of one to four answers is within the noise of this sample, so this is not an established quality change. Edit-replay exact counts also moved in both directions across earlier repeats. The 980K first token matched the 0.7.10 and 0.7.9 arms of the previous section (255.47 and 257.50 s); the December 23 value of 283.54 s is the outlier among those v1.4 runs. Source locality kept its usual direction: with the source next to the question, median edit time fell from 3.57 to 2.86 s and from 3.53 to 2.81 s (5/6 to 6/6 exact). In the cached variant it fell from 2.31 to 1.64 s and from 2.33 to 1.61 s (6/6 each).
+
+Single requests and replays, each on its own server:
+
+| Measurement | Shipped 0.7.10 |
+|---|---|
+| `bench.py --seed 8321`, three fresh servers: code / chat decode, tok/s | 109.7 [109.6, 113.5] / 71.4 [69.7, 77.0] |
+| Uncached prefill, tok/s / first token, s: 6,315 / 12,606 tokens | 5,828 / 1.09 · 6,360 / 1.99 |
+| Uncached prefill, tok/s / first token, s: 25,178 / 50,320 tokens | 6,621 / 3.81 · 6,561 / 7.68 |
+| AA AgentPerf 168-turn replay: wall; turns completed | 320.16 s; 168/168 |
+| AA replay first token p50 / p95; prompt tokens cached | 0.142 / 0.668 s; 92.8% |
+| Scheduler newcomer (one busy decoder): exact; first token p50 [range] | 12/12; 0.272 s [0.145, 0.551] |
+| Responses, stateless versus chained: branches exact; median branch; request bytes | 16/16 each; 0.127 versus 0.124 s; 880,640 versus 5,880 |
+
+The `bench.py` prefill rows are medians of the three runs; the first-token ranges were within 0.07 s. These rates use the eight-lane, two-slot default core, so they are not comparable to the single-lane cores in the [README profile tables](README.md#generation-speed). The AA replay used the exact output-token policy. Its earlier walls (336.53 s on 0.7.7, 353.96 s on 0.7.5) used uncached cores with 262,144 KV tokens, so the 320.16 s is a reference point, not a measured speedup. `visioncheck.py` and its `--tokens` check passed on each core pass; `videocheck.py`, `pdfcheck.py` and `thinkcheck.py --budget-only --budgets 8,32` passed at the end. The 29,850-token divergence probe from the earlier sections was not rerun; it used a temporary harness rather than a tracked tool.
+
+To repeat the suite, run the [core panel commands](#cold-requests-and-agent-replay) with `bench_media.py --clients 8 --reps 2 --seed 8271`, the model protocol from [Running a signed comparison](#running-a-signed-comparison) and the [mixed panels](#reproducing-the-panels), then these, each on a fresh default server:
+
+```bash
+python3 -B tools/bench.py --seed 8321
+python3 -B tools/bench_agentperf.py --prepare && python3 -B tools/bench_agentperf.py --port 8888 > work/aa.json
+python3 -B tools/bench_scheduler.py --receipt work/scheduler.json
+python3 -B tools/bench_responses.py --receipt work/responses.json
+```
+
 ### Unbound v2.0 against v1.4
 
 [Unbound v2.0](README.md#alternative-checkpoints-and-prefill) (`QWEN4_TARGET=unbound-v2`) republishes shards 6–10, which hold the routed experts and vision weights. Its configuration, index and FP8 embedding table are byte-identical to v1.4. We exported both from the verified snapshots with the managed `exporter-0.7.9-multi-vision`, with identical export flags and one state directory. The v2.0 export reused the kernel tuning cached by the v1.4 export, since every shape matches. Both cores were served by the managed `flare-0.7.9-vision-2` runtime with the default settings: eight lanes, 393,216 KV tokens, balanced scheduling, `--no-scheduler-cost-cache` and eight attachment-cache entries. We used the model protocol in [Running a signed comparison](#running-a-signed-comparison) and added the 504-request `--panel full` on a fresh server. Pass 1 ran v1.4 and then v2.0, including a 1M-token `--panel context` server for each. Pass 2 repeated the main panel in reverse order.
@@ -195,7 +267,7 @@ The 979K request waited over four minutes for its first token on 0.7.10 without 
 | Context facts / 30 (pass 1) | 30 | 30 |
 | Cold 128K / 256K / 980K first token, s (pass 1) | 21.17 / 49.49 / 283.54 | 20.45 / 44.30 / 254.72 |
 
-**v2.0 does not replace v1.4 as the default.** With thinking off it matched v1.4 on public cases and one-shot repairs. With thinking on, it used 27% more completion tokens on the xhigh repair loops (19,144 versus 15,017 over both passes), and the mean time per success rose 22% (4.08 versus 3.33 s). On the public subsets at the 1,024-token high budget, it hit the cap 9 times in each pass versus 4 and 6 times. It solved 26 and 24 cases versus 30 and 29. A larger reasoning budget might recover those answers, but we did not test one. Paired time per output token on the cold mix changed by −2.52% [−6.75, +0.71] in pass 1 and +0.58% [−1.85, +2.69] in pass 2, so no decode speedup is established. The full panel finished 1.2% sooner (medians). The single context pass was faster at every length, but repeated v1.4 runs have varied by about 6% at 980K. The thinking-off repair loop solved 16 of 24 versus 19 of 24, and edit replays matched 34 versus 38 of 128. Every other exact count differed by at most one per pass. The non-zero exits are benchmark grade misses written after each receipt, not request failures.
+**v2.0 does not replace v1.4 as the default.** With thinking off it matched v1.4 on public cases and one-shot repairs. With thinking on, it used 27% more completion tokens on the xhigh repair loops (19,144 versus 15,017 over both passes), and the mean time per success rose 22% (4.08 versus 3.33 s). On the public subsets at the 1,024-token high budget, it hit the cap 9 times in each pass versus 4 and 6 times. It solved 26 and 24 cases versus 30 and 29. Two later v1.4 passes on the 0.7.10 runtime solved 26 and 28 ([full suite](#full-suite-on-the-shipped-0710-default)), so the gap in solved cases is within run-to-run variation. The cap hits remain: 9 and 9 for v2.0 versus 4, 6, 7 and 6 across four v1.4 passes. So does the longer reasoning. A larger reasoning budget might recover those answers, but we did not test one. Paired time per output token on the cold mix changed by −2.52% [−6.75, +0.71] in pass 1 and +0.58% [−1.85, +2.69] in pass 2, so no decode speedup is established. The full panel finished 1.2% sooner (medians). The single context pass was faster at every length, but three later v1.4 runs took 255.47–257.77 s at 980K, close to v2.0's 254.72 s. The thinking-off repair loop solved 16 of 24 versus 19 of 24, and edit replays matched 34 versus 38 of 128. Every other exact count differed by at most one per pass. The non-zero exits are benchmark grade misses written after each receipt, not request failures.
 
 ### Shared KV capacity
 
