@@ -144,7 +144,9 @@ export PARALLEL=${PARALLEL:-1}
 export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
 export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
 case $DFLASH_DRAFTER in
-  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai) ;;
+  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai) attachment_drafter=0 ;;
+  # Pinned in the 0.7.9 attachment recipe only; the older exporters cannot verify them.
+  prexon|psionic) attachment_drafter=1 ;;
   *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
 esac
 case $PREFILL_CHUNK_SIZE in
@@ -245,7 +247,7 @@ fi
 export QWEN4_AUTO_VISION=0
 if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
       -z $recipe_variant && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
-      $DFLASH_DRAFTER == dari && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
+      ( $DFLASH_DRAFTER == dari || $attachment_drafter == 1 ) && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
       ${FLARE_VERSION:-0.7.9} == 0.7.9 && ! -v DFLASH_ALPHA &&
@@ -287,7 +289,8 @@ if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
   fi
   variant_suffix+="-bf12"
 elif [[ -n $variant_suffix ]]; then
-  [[ $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
+  [[ $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
+     ( $DFLASH_DRAFTER == dari || ( $recipe_variant == multi-vision && $attachment_drafter == 1 ) ) ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
@@ -296,6 +299,7 @@ elif [[ $recipe_variant == multi-vision ]]; then
   [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
   [[ $PREFILL_KERNELS == stock ]] || die "$recipe_variant requires PREFILL_KERNELS=stock"
   extended_exporter=exporter-0.7.9-multi-vision
+  if [[ $attachment_drafter == 1 ]]; then extended_exporter+=-drafters; fi
 elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
   [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
     die 'extended recipes require DFlash2 with B12X_PROFILE=pinned and FP8 KV'
@@ -307,6 +311,8 @@ elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == 
     extended_exporter+="-$PREFILL_KERNELS"
   fi
 fi
+[[ $attachment_drafter == 0 || $extended_exporter == exporter-0.7.9-multi-vision-drafters ]] ||
+  die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires the attachment-cache profile (the batch default or VISION_MULTI_IMAGE=1)"
 case $FLARE_PROFILE in
   mtp)
     [[ $DFLASH_DRAFTER == radixark && $PREFILL_CHUNK_SIZE == 4096 && $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 &&

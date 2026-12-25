@@ -71,6 +71,12 @@ EXPORTERS_079 = {
         'patches/hyperflare-qwen4-079-base.patch',
         'patches/hyperflare-qwen4-079-multi-vision.patch',
     ),
+    # The same recipe with two more pinned drafters. Dari installations keep their exporter.
+    'exporter-0.7.9-multi-vision-drafters': (
+        'patches/hyperflare-qwen4-079-base.patch',
+        'patches/hyperflare-qwen4-079-multi-vision.patch',
+        'patches/hyperflare-qwen4-079-drafters.patch',
+    ),
     'exporter-0.7.9-bf12': (
         'patches/hyperflare-recipes-bf12-csr.patch',
         'patches/hyperflare-qwen4-079-base.patch',
@@ -129,6 +135,7 @@ INPUTS = {
     'patches/hyperflare-forward-cache-python.patch': '3c66f5af7046faacd6ea00870d762679918fd028aa4a64a487614684d0165481',
     'patches/hyperflare-qwen4-079-base.patch': '76b924a8ef0589e074a76f9b50902d0cccfd65a14aec9a905fb2c55b71154db9',
     'patches/hyperflare-qwen4-079-multi-vision.patch': 'cf317eca110bece151252c3d573ddc132ecd799cc9077ece88086d8eb51d0fbf',
+    'patches/hyperflare-qwen4-079-drafters.patch': 'f82831a4e5d6411b1044360da2a73953be256cb37b01808e24ea5467d8da19dd',
     'patches/hyperflare-recipes-bf12-csr.patch': 'db8b564ec478d7e41df78afce69168fdb61fc331a84a6ec015a35a50f78b965e',
     'patches/hyperflare-qwen4-079-bf12-head.patch': '3d33e92bc9a533151ec741ff990542bd80f8230e7288eea540c8ad60f7ba6cc8',
     'requirements/uv.lock': '999ceb8e401414789fdc9dcbf97055d11c7d333937e6e7ec7a1180e66139aae2',

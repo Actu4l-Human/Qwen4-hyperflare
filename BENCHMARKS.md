@@ -13,6 +13,8 @@ The managed default uses a patched Flare 0.7.10 runtime on an Ignition 0.7.9 exp
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
 - **Shipped default:** the [full suite on the managed 0.7.10 build](#full-suite-on-the-shipped-0710-default) completed every panel without a failed request and matched the earlier 0.7.10 candidate within its pass-to-pass ranges.
 - **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
+- **Drafter choice:** [Prexon](#drafters-hugepages-and-three-upstream-changes) decoded tool calls 3–6% and edit replays 13–19% faster than Dari over six passes, and its one export prefilled prompts of 12,606 tokens and more 3–5% slower. It is opt-in (`DFLASH_DRAFTER=prexon`); Dari stays the default. Psionic took 9–11% more time per output token.
+- **Hugepages, a scheduler recheck, overlap schedules and newer kernels:** 2 MiB hugepages for the embedding table, upstream runtime PR #1416, recipes PR #713 and FlashInfer `4c58f170` each [tied their control](#drafters-hugepages-and-three-upstream-changes). None is applied.
 - **Unbound v2.0:** [not a replacement for v1.4](#unbound-v20-against-v14). With thinking on it reasoned longer: 27% more completion tokens on the xhigh repair loops and more cap hits at the 1,024-token public budget. It solved fewer public cases in the paired run, but later v1.4 passes scored as low, so that gap is within run-to-run noise. It was not consistently faster.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
@@ -333,6 +335,102 @@ We compared the old runtime (`flare-0.7.10-vision-2`, `f932e2b7…`) with the pa
 **The patch removes the mechanism; the failure count alone does not prove the fix.** The old runtime wrote prose before 11% of required calls and the patched runtime never did. Two failures against none is not significant by itself (one-sided Fisher exact p = 0.25), as expected at a base rate near 0.2%. The patched arm was faster in all 8 pairs, by a median 1.78 s per block (1.3%), in line with its 1.8% fewer tokens. The misses that did not fail were the same kind on both arms, 3 each: one call where two were expected, or wrong arguments.
 
 On the patched runtime with the shipped core, single runs: `visioncheck.py` passed. `toolcheck.py` passed 7/8, the same as the old runtime; `named-draft` fails on both because the server reports no token hash. The agent replay completed all 32 turns with 16/16 exact tool calls, 6/16 exact edits, and 208.17 tool and 120.28 edit decode tok/s. The cold mix graded 48/60 with no failed requests. Each of these sits inside OLD's range in the table above.
+
+### Drafters, hugepages and three upstream changes
+
+On December 25 we measured seven candidates against the shipped loopback default on one GB10 (driver `620.73.04`, kernel `7.3.0-1003-nvidia-64k`). **Only the Prexon drafter improved anything, and it stays opt-in.** Every arm started from a launcher copy of `d55ad24` without `.env`, so each used the managed defaults: `flare-0.7.10-vision-3` (sha256 `25d68cdb…`), eight lanes, 393,216 KV tokens, balanced scheduling, `--no-scheduler-cost-cache` and eight attachment-cache entries. One thing differed per arm:
+
+- **BASE:** the shipped core `gb10-tp1-202612231840`.
+- **CTRL:** the same exporter pins re-exported that day (`gb10-tp1-202612250858`).
+- **Prexon:** CTRL's recipe with [prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2/tree/08d6f11888d73745805e8869942b3aa4be5a2c81) as the drafter (`DFLASH_DRAFTER=prexon`, `gb10-tp1-202612250607`).
+- **Psionic:** the same with [OpenAgents/psionic-qwen4-dflash2](https://huggingface.co/OpenAgents/psionic-qwen4-dflash2/tree/5113d9cd09a25fcc1bf06bccd7ae8dd45d329231) (`DFLASH_DRAFTER=psionic`, `gb10-tp1-202612251001`). Both drafters have Dari's geometry, and their `config.json` is byte-identical to RadixArk's.
+- **Hugepages:** BASE with the host's transparent-hugepage `defrag` set to `never` before the server starts. Under Ubuntu's `defrag=madvise` the pinned runtime marks the 19.07 GiB embedding table `MADV_NOHUGEPAGE`; with `never` it asks for hugepages.
+- **#1416:** BASE's core on a runtime rebuilt with [a port](patches/hyperflare-pr1416-speculative-batch-recheck.patch) of upstream [#1416](https://github.com/NVIDIA/hyperflare-inference/pull/1416) (sha256 `9c910ffb…`). It reruns a slow first sample of a larger speculative batch once a smaller batch confirms a lower time per row.
+- **#713:** CTRL plus recipes [#713](https://github.com/local-inference-lab/hyperflare-recipes/pull/713) and the post-trial cleanup from [#686](https://github.com/local-inference-lab/hyperflare-recipes/pull/686) that it needs, as [`hyperflare-recipes-pr713-overlap-schedules.patch`](patches/hyperflare-recipes-pr713-overlap-schedules.patch) (`gb10-tp1-202612251313`). The export races `serial`, `overlap_immediate` and `overlap_deferred` shared-expert schedules per row count, where the pin allows overlap only up to two tokens.
+- **FlashInfer:** CTRL with `flashinfer/experimental/b12x` from [`4c58f170`](https://github.com/local-inference-lab/flashinfer/commit/4c58f17079fa300e4cf202cb35c41a263dc7efa2), 39 commits after the pin (tree digest `17781647…`, `gb10-tp1-202612251426`). Two of those commits take effect with the pinned recipes: #596 changes which GEMM configurations the export may race on SM121, and #728 changes the recurrent-state prefill kernel.
+
+Each block started a fresh server and ran the [December 24 A/B panel](#upstream-recipe-prs-on-the-new-host) followed by `bench_scheduler.py`. Three sessions of four arms ran three passes each, and the arm order moved one position per pass. One request failed in the 36 blocks, on Prexon (below); every other non-zero exit was a grade miss. Every block reused 99.96% of the prefix after removing prior reasoning and graded 48/48 on the attachment replay. Raw receipts, the scripts and the decision log are in the ignored `work/bench-20261225/`; `table.py SESSION 3 ARM…` there prints every row below.
+
+**Exports.** Prexon was exported first, from a copy of the shipped kernel cache (79 minutes; exporter and runtime builds ran on the CPU during its kernel tuning). The other four started from a copy of Prexon's cache and took 55–73 minutes. Ignition tunes kernel selections separately for each drafter revision: about 150 of 731 selections differed between any two of that day's Dari, Prexon and Psionic exports, and 176 between the shipped core and CTRL. The first #713 export stopped in `Tune shared-expert overlap` after 248 s with `CoreStorage.transient() exited with 2 pinned allocation(s)`. With the #686 cleanup the phase finished in 231 s and bound 31 schedule groups to `overlap_deferred`, 17 to `overlap_immediate` and 12 to `serial`.
+
+#### Prexon and Psionic against Dari
+
+| Median [range] over three passes, or per pass | CTRL (Dari) | BASE (Dari) | Prexon | Psionic |
+|---|---|---|---|---|
+| Cold mix wall, s | 66.78 [66.77, 67.88] | 66.78 [66.65, 68.28] | 66.38 [64.12, 66.51] | 74.06 [72.63, 76.01] |
+| Cold mix exact / 60 | 49, 46, 50 | 49, 50, 47 | 48, 51, 51 | 49, 48, 46 |
+| 1 / 8 clients, tok/s | 108.29 [108.25, 112.43] / 335.07 [333.43, 347.29] | 107.83 [107.75, 110.13] / 338.85 [334.54, 342.95] | 113.78 [110.58, 116.05] / 341.10 [340.30, 356.69] | 98.19 [97.05, 101.25] / 309.26 [297.30, 316.17] |
+| Emitted tokens per verification step | 3.420 [3.356, 3.426] | 3.405 [3.310, 3.428] | 3.496 [3.443, 3.596] | 3.089 [3.037, 3.097] |
+| Retention loop, s; exact / 4 | 7.03 [6.79, 7.42]; 3, 2, 2 | 6.79 [6.55, 7.26]; 2, 3, 2 | 7.04 [6.99, 7.10]; 1, 1, 3 | 6.75 [6.66, 6.86]; 1, 2, 2 |
+| Tool / edit decode, tok/s | 217.39 [207.51, 218.47] / 123.12 [119.84, 124.83] | 209.58 [202.54, 219.81] / 121.08 [118.17, 121.52] | 224.65 [223.18, 226.10] / 146.55 [145.30, 154.16] | 62.67 [61.86, 63.21] / 117.41 [112.61, 127.15] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 4, 6, 2 | 16, 16, 16; 5, 3, 6 | 16, 15 of 15 completed, 16; 5, 3, 5 | 16, 16, 16; 5, 6, 2 |
+| 8-client media burst graded; summed req/s | 1,528/1,536; 24.90 [24.71, 24.96] | 1,525/1,536; 24.67 [24.43, 25.05] | 1,532/1,536; 24.90 [24.38, 25.11] | 1,529/1,536; 24.51 [24.50, 25.12] |
+| `bench.py` code / chat decode, tok/s | 117.1 [114.7, 126.7] / 79.4 [78.2, 80.9] | 112.4 [109.1, 124.6] / 75.7 [74.4, 77.8] | 124.8 [114.6, 129.2] / 80.8 [79.7, 85.7] | 113.8 [107.1, 119.0] / 73.5 [72.8, 77.8] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,923 / 6,462 / 6,772 / 6,671 | 5,939 / 6,473 / 6,740 / 6,669 | 5,758 / 6,261 / 6,501 / 6,451 | 5,848 / 6,407 / 6,661 / 6,637 |
+| Newcomer first token p50 / p95, s | 0.173 / 0.519 | 0.171 / 0.501 | 0.173 / 0.508 | 0.177 / 0.515 |
+
+**The re-export matched the shipped core.** `compare_draft_mix.py` put BASE's time per output token at −0.1%, −1.8% and +2.3% of CTRL's, and every 95% paired-burst interval included zero. The drafter gaps are therefore not an effect of re-exporting on this host.
+
+**Prexon decodes faster than Dari.** It emitted 2.2% more tokens per verification step than CTRL, and no Prexon pass fell inside CTRL's range. Tool decode was 3.3% higher and edit decode 19.0% higher, again with no overlap. Time per output token on the cold mix changed by −0.5% [−3.5, +2.4], −2.1% [−5.1, +0.8] and −4.0% [−6.7, −1.0]. The first session, against BASE, agreed: 4.8% more tokens per step, tool decode +6.4%, edit decode +12.6%, and time per output token −4.1% [−7.1, −0.7], −4.5% [−8.2, −2.0] and −0.5% [−4.1, +4.3]. Both drafters are verified exactly, so this is a speed difference, not a change in what the model samples. The graded rows moved in both directions and none separates the arms.
+
+**Prexon's one export prefills slower.** Uncached prefill at 12,606 tokens and more was 3.1–4.6% below Dari's in all six Prexon passes, with no overlap, and a 50,320-token prompt waited 7.81 s for its first token instead of 7.56 s. We could not attribute this. Psionic sits between Prexon and Dari, each drafter gets its own kernel selections, and CPU builds ran while Prexon's were tuned. A second Prexon export would show whether the deficit is the drafter or that one export; we did not run it.
+
+**Psionic is slower than Dari.** It took 10.6% [3.7, 21.6], 10.8% [3.0, 22.8] and 8.8% [2.1, 19.0] more time per output token than CTRL, emitted 3.089 tokens per step, and decoded required tool calls at 62.67 tok/s against 217.39. It stays selectable so that the result can be reproduced.
+
+**The failed request did not recur.** In Prexon's second agent replay one required tool call ended with `required tool choice was not satisfied: the model did not produce a completed tool call`; that pass's decode rates cover the 31 completed turns. Afterwards we ran four alternating blocks per arm, each on a fresh server: 300 cold `tools` fixtures from `bench_draft_mix.py` at 4 clients, as in [the tool-call comparison](#required-qwen-tool-calls-start-at-the-call), then 15 replays of the default agent panel, which repeats the failed request each time.
+
+| Four blocks per arm | CTRL | Prexon |
+|---|---|---|
+| Required tool calls sent; failed | 2,160; 0 | 2,160; 0 |
+| Cold tool fixtures graded correct | 1,197/1,200 | 1,198/1,200 |
+| Cold tool fixtures, block wall, s | 130.1 [128.5, 131.9] | 123.9 [121.4, 125.7] |
+| Agent tool turns exact | 958/960 | 960/960 |
+| Agent edit turns exact; per replay / 16 | 279/960; 5 [1, 7] | 245/960; 4 [1, 8] |
+| Tool / edit decode over 60 replays, tok/s | 207.2 [195.9, 218.4] / 123.1 [111.4, 139.3] | 219.6 [209.3, 224.3] / 147.3 [132.8, 154.4] |
+
+One failure in six Prexon passes and none in 2,160 further requests does not separate the arms. Exact edits were lower on Prexon here and in the six panel passes (23/96 against 69/240 on the Dari arms). Per case the stress went both ways, lower in seven of the sixteen cases and higher in four, and the cold mix graded 297/360 on Prexon against 721/900. We do not count this as a measured quality change.
+
+**Prexon is available as an opt-in, not the default.** `DFLASH_DRAFTER=prexon` selects it on the attachment-cache profile through `exporter-0.7.9-multi-vision-drafters`, which adds [the two pins](patches/hyperflare-qwen4-079-drafters.patch) to the default recipe. The older exporters do not know either drafter, so a single lane and the legacy profiles refuse the setting. Every arm ran on a loopback bind; the bind address does not change the profile.
+
+#### Hugepages and the scheduler recheck
+
+| Median [range] over three passes, or per pass | BASE | Hugepages | #1416 | Prexon |
+|---|---|---|---|---|
+| Cold mix wall, s | 67.01 [64.72, 67.02] | 66.52 [65.86, 69.07] | 67.26 [66.64, 67.76] | 64.32 [64.21, 64.63] |
+| Cold mix exact / 60 | 46, 48, 48 | 49, 47, 48 | 47, 50, 47 | 50, 46, 51 |
+| 1 / 8 clients, tok/s | 107.90 [106.14, 111.59] / 348.89 [335.75, 366.61] | 109.94 [106.81, 111.10] / 335.78 [335.72, 352.38] | 107.80 [105.19, 112.77] / 343.53 [328.96, 345.06] | 114.21 [111.19, 115.54] / 355.68 [353.20, 360.95] |
+| Emitted tokens per verification step | 3.419 [3.386, 3.448] | 3.420 [3.335, 3.426] | 3.357 [3.338, 3.368] | 3.584 [3.503, 3.602] |
+| Retention loop, s; exact / 4 | 6.89 [6.76, 7.45]; 2, 2, 2 | 6.84 [6.55, 7.40]; 2, 2, 1 | 7.20 [6.47, 7.22]; 1, 1, 3 | 7.32 [6.65, 7.34]; 3, 2, 2 |
+| Tool / edit decode, tok/s | 212.30 [210.66, 212.84] / 127.47 [127.16, 130.22] | 209.83 [209.75, 210.17] / 118.26 [116.99, 121.19] | 211.52 [208.18, 212.92] / 124.95 [122.10, 133.01] | 225.86 [225.21, 226.04] / 143.56 [143.01, 153.90] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 4, 7, 4 | 16, 16, 16; 5, 4, 6 | 15, 16, 16; 4, 6, 5 | 16, 16, 16; 4, 2, 4 |
+| 8-client media burst graded; summed req/s | 1,526/1,536; 24.93 [24.76, 25.11] | 1,530/1,536; 25.09 [24.77, 25.40] | 1,528/1,536; 24.86 [24.76, 25.30] | 1,530/1,536; 25.16 [25.03, 25.36] |
+| `bench.py` code / chat decode, tok/s | 119.6 [116.6, 123.3] / 80.5 [73.1, 81.5] | 115.8 [113.8, 119.3] / 76.1 [72.2, 76.5] | 119.5 [109.9, 126.2] / 78.1 [74.6, 83.5] | 128.0 [118.0, 131.0] / 84.7 [82.6, 88.7] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,859 / 6,574 / 6,762 / 6,695 | 5,964 / 6,497 / 6,752 / 6,736 | 5,914 / 6,454 / 6,809 / 6,703 | 5,863 / 6,272 / 6,539 / 6,481 |
+| Newcomer first token p50 / p95, s | 0.173 / 0.516 | 0.171 / 0.578 | 0.174 / 0.490 | 0.172 / 0.503 |
+
+**Hugepages did not help.** With `defrag=never` the table's mapping carried the `hg` flag and the host gained 6,880, 9,935 and 9,971 two-mebibyte pages at the three starts; the table needs 9,765. Time per output token changed by −0.7% [−3.8, +2.4], +1.9% [−2.3, +6.8] and +2.0% [−1.3, +5.6], prefill did not move, and edit decode was 7.2% lower in all three passes. The host is back on `defrag=madvise`, and upstream's [#1434](https://github.com/NVIDIA/hyperflare-inference/pull/1434), which would populate hugepages without the host change, was not ported.
+
+**The scheduler recheck did not help.** The shipped catalog has speculative graphs at 1, 2, 4, 6 and 8 lanes with one draft depth and proportional packed rows, so the rule can fire. Time per output token changed by +0.3% [−3.8, +3.9], +1.1% [−2.1, +4.4] and +3.1% [+0.1, +7.4], and tokens per step were 1.8% lower with no overlap. The port passes the helios `scheduler::` tests (705, against 701 without it). It is not applied.
+
+#### Overlap schedules and newer kernels
+
+| Median [range] over three passes, or per pass | CTRL | BASE | #713 | FlashInfer `4c58f170` |
+|---|---|---|---|---|
+| Cold mix wall, s | 67.35 [66.41, 68.02] | 68.07 [67.53, 68.43] | 66.78 [66.21, 67.60] | 67.66 [66.70, 68.83] |
+| Cold mix exact / 60 | 48, 48, 48 | 48, 47, 49 | 48, 50, 46 | 51, 50, 48 |
+| 1 / 8 clients, tok/s | 109.70 [104.11, 110.99] / 346.87 [334.56, 348.85] | 107.01 [102.56, 113.96] / 336.10 [334.37, 354.97] | 107.68 [104.75, 112.98] / 339.87 [336.71, 353.36] | 103.58 [101.30, 112.83] / 340.85 [332.56, 344.02] |
+| Emitted tokens per verification step | 3.393 [3.383, 3.401] | 3.397 [3.385, 3.422] | 3.442 [3.395, 3.464] | 3.356 [3.328, 3.462] |
+| Retention loop, s; exact / 4 | 7.19 [6.59, 7.64]; 1, 2, 2 | 7.51 [6.64, 7.88]; 3, 2, 2 | 6.97 [6.81, 7.82]; 2, 2, 1 | 6.66 [6.63, 6.75]; 2, 2, 3 |
+| Tool / edit decode, tok/s | 209.49 [206.40, 212.87] / 121.96 [115.49, 127.18] | 207.14 [206.62, 214.80] / 124.42 [122.32, 127.75] | 210.42 [205.81, 212.16] / 119.37 [115.19, 121.35] | 207.34 [205.20, 210.07] / 123.92 [117.25, 127.37] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 3, 6, 4 | 16, 16, 16; 6, 6, 3 | 16, 16, 16; 7, 5, 6 | 16, 16, 16; 1, 4, 3 |
+| 8-client media burst graded; summed req/s | 1,526/1,536; 24.82 [24.69, 24.90] | 1,526/1,536; 25.02 [24.59, 25.18] | 1,530/1,536; 24.81 [24.61, 24.98] | 1,528/1,536; 24.95 [24.77, 25.26] |
+| `bench.py` code / chat decode, tok/s | 115.9 [115.6, 120.0] / 80.1 [74.3, 80.7] | 117.5 [116.6, 121.2] / 75.6 [74.4, 77.3] | 115.2 [114.6, 116.2] / 75.8 [75.0, 78.9] | 123.5 [119.5, 125.3] / 76.5 [74.1, 80.7] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,944 / 6,540 / 6,739 / 6,675 | 5,901 / 6,443 / 6,753 / 6,687 | 5,864 / 6,488 / 6,766 / 6,629 | 5,855 / 6,473 / 6,742 / 6,651 |
+| Newcomer first token p50 / p95, s | 0.173 / 0.530 | 0.169 / 0.516 | 0.174 / 0.451 | 0.170 / 0.493 |
+
+**Neither export beat CTRL.** For #713 the time per output token changed by +1.9% [−1.3, +4.7], −1.8% [−4.9, +0.5] and −1.3% [−5.5, +2.9]; for the newer kernels by +0.7% [−3.0, +4.2], −0.6% [−5.1, +3.8] and +2.8% [−1.8, +6.7]. The kernels' `bench.py` code decode sat 6.6% above CTRL's while their single-client rate on the cold mix sat 5.6% below it, with overlapping ranges on both, so there is no consistent direction. Upstream qualified #713 on SM120 and claims correctness, not speed; its race times the MoE block alone on random inputs. Neither change is applied.
+
+**Against December 24.** BASE is the OLD arm of the [December 24 comparison](#upstream-recipe-prs-on-the-new-host), now on `flare-0.7.10-vision-3` and after a reboot. This is an unpaired comparison, and no profiler ran. As session medians, its cold mix took 66.78–68.07 s (67.44 then), the single-client rate was 107.0–107.9 tok/s (111.07) and tokens per step were 3.397–3.419 (3.432). Tool decode was 207.1–212.3 tok/s (204.90), on a runtime whose required calls no longer start with prose. Uncached prefill at 50,320 tokens was 6,669–6,695 tok/s, and each of the nine passes was above 6,500, against 6,193 then; we did not find the cause.
 
 ### Unbound v2.0 against v1.4
 

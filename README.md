@@ -102,11 +102,14 @@ Both clients accept `--cache-session FILE`. In Python, use `Session().conversati
 
 **What to try first:** keep Unbound + Dari and the two image slots for concurrent images. The [earlier agent preset comparison](BENCHMARKS.md#agent-preset-versus-default) used uncached 0.7.7, not today's 0.7.9 preset. On 0.7.7 it cut replay time by 4.7% on average and solved 36/36 high-effort repairs, but one replay was slower, it lost two repairs with thinking off, and the mixed workload took 2.2% longer. For tool-heavy work on 0.7.5 try `agent-v3` separately. [The gains did not stack](BENCHMARKS.md#do-077-and-v3-work-better-together). [Chiseled](BENCHMARKS.md#chiseled-versus-unbound) gave shorter answers on a public subset but cost more per solved repair. [Full media results](BENCHMARKS.md#full-media-and-long-context-confirmation) favor keeping Unbound.
 
+**Agent and edit-heavy work on the default profile:** `DFLASH_DRAFTER=prexon` swaps Dari for the [Prexon drafter](BENCHMARKS.md#drafters-hugepages-and-three-upstream-changes). Over six passes it decoded tool calls 3–6% and edit replays 13–19% faster, and its one export prefilled uncached prompts of 12,606 tokens and more 3–5% slower. It needs its own download and export, and it is available only on the attachment-cache profile: `--parallel 1` and the older profiles refuse it.
+
 Keep the existing `STATE_DIR` for rollback, stop serving, and remove explicit core, model-name and executable overrides. Preview one change at a time; omit `--dry-run` to actually prepare and serve. Runtime-only switches reuse the signed core if the cache mode is unchanged. A different target, embedding precision, drafter or kernel profile gets a separate record.
 
 ```bash
 FLARE_VERSION=0.7.9 FLARE_SCHEDULER_POLICY=interactive ./start.sh --dry-run
 DFLASH_DRAFTER=agent-v3 ./start.sh --dry-run
+DFLASH_DRAFTER=prexon ./start.sh --dry-run
 PREFILL_KERNELS=accurate-hc ./start.sh --dry-run
 QWEN4_TARGET=chiseled ./start.sh --dry-run
 QWEN4_TARGET=swift PLE_DTYPE=fp8 ./start.sh --dry-run
@@ -222,6 +225,7 @@ For the default managed profile (`exporter-0.7.9-multi-vision`) and opt-in BF12 
 - [Forward cache per interpreter](patches/hyperflare-forward-cache-python.patch): the 0.7.9 exporters key cached compiled forwards by the exact Python build. Without it, a kernel cache left by Ubuntu's Python 3.12 makes the next export on the managed CPython 3.12.16 stop with `Compile package was created with a different Python version`. The tuned kernels in the same cache stay reusable.
 - [Qwen4 0.7.9 base](patches/hyperflare-qwen4-079-base.patch) and [multi-vision](patches/hyperflare-qwen4-079-multi-vision.patch): port PLE/NVFP4 scale checks, sparse KV tail safety, packed short-text prefill, pinned drafter selection, `PreparedPLE` short-conv binding compatibility with FlashInfer `040a51d9`, and the per-attachment vision cache graph to recipes `92d9f7f3`.
 - Opt-in [BF12+CSR target head](patches/hyperflare-qwen4-079-bf12-head.patch) with [recipe PR #552](patches/hyperflare-recipes-bf12-csr.patch): enables `--target-head-quantization bf12` on `exporter-0.7.9-bf12`.
+- Opt-in [Prexon and Psionic drafters](patches/hyperflare-qwen4-079-drafters.patch): pins both repositories by revision and SHA-256 for `DFLASH_DRAFTER=prexon` or `psionic` on `exporter-0.7.9-multi-vision-drafters`. Installations that keep Dari do not rebuild their exporter.
 - Legacy 0.7.5 exports retain [Qwen4 scale handling](patches/hyperflare-qwen4-ple.patch), [sparse attention](patches/hyperflare-qwen4-kv-tail.patch), [packed short-text prefill](patches/hyperflare-qwen4-packed.patch) and [drafter selection](patches/hyperflare-qwen4-drafters.patch).
 - Experimental [four-bit target KV](patches/hyperflare-qwen4-nvfp4-kv.patch) uses a separate exporter. It does not change an existing core.
 - [Experimental FlashInfer kernels](BENCHMARKS.md#flashinfer-kernel-trials) replace only the `b12x` subpackage inside a separate, unpublished build directory before installation. The installer checks the final tree digest. They do not upgrade the release environment in place.
@@ -665,7 +669,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |
 | `FLARE_PROFILE` | `dflash2-mxfp8` (default, all eligible target projections), `mtp` (lower memory), `dflash2` (original target precision), `dflash2-head` (MXFP8 target head only), or `tether-mxfp8` (experimental Tether). |
 | `DFLASH_ALPHA` | Flare 0.7.5 only. `1:1.5,2:1.5,4:1.0,8:0.8` on MXFP8 DFlash2 batches, `1.5` otherwise. Positive scalar or increasing `max_batch:alpha` pairs. First covering limit wins; larger batches use the last exponent. Apply with `./start.sh restart`. |
-| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy` or `incoai`. Changing drafters requires another download and export. |
+| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy` or `incoai`. `prexon` and `psionic` work only on the attachment-cache profile (the batch default or `VISION_MULTI_IMAGE=1`). Changing drafters requires another download and export. |
 | `DFLASH_HYBRID`, `DFLASH_CUTOFF_MODEL` | `off`, `copy`, `learned` or `both`. The last two require calibrated numeric coefficients. Each fit and mode selects its own signed export. |
 | `FLARE_QWEN4_DRAFT_TRACE` | Unset by default. Use a unique 1–64 character run ID (letters, digits, `.`, `-`, `_`) on a private calibration process. Requires the [hybrid runtime](#experimental-native-builds) and a dedicated trace export. |
 | `FLARE_QWEN4_GDN_REPLAY` | `0` by default. `1` selects the [experimental deferred-update graph](BENCHMARKS.md#recurrent-state-isolated-gpu-comparison). |

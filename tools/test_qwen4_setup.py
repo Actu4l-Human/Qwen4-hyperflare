@@ -23,7 +23,8 @@ class SetupTest(unittest.TestCase):
                                                    side_effect=AssertionError('unexpected Rust download')))
 
     def test_offline_missing_tools_never_prompt_or_download(self):
-        for component in ('runtime', 'runtime-0.7.9-vision', 'exporter', 'exporter-0.7.9-multi-vision', 'exporter-0.7.9-bf12'):
+        for component in ('runtime', 'runtime-0.7.9-vision', 'exporter', 'exporter-0.7.9-multi-vision',
+                          'exporter-0.7.9-multi-vision-drafters', 'exporter-0.7.9-bf12'):
             with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
                 setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_not_called()

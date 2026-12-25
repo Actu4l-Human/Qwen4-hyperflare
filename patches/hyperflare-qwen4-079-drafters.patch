@@ -1,0 +1,13 @@
+--- a/hyperflare_recipes/recipes/qwen38/draft_config.py
++++ b/hyperflare_recipes/recipes/qwen38/draft_config.py
+@@ -51,6 +51,10 @@
+                      _ORIGINAL, "3d235e14ccbd6d54ec4b82250d795a66e4ef271d169ec9c2f12001dcb8b47f16"),
+     "incoai": ("incoai/Qwen4-35B-A3B-DFlash2", "c5a9152602aa9af9165e518f1df3aa09688217fe",
+                _ORIGINAL, "9b707b7f542bedc150929ccaa303f1d9a86214d9ea8dabdb24f09189373881a1"),
++    "prexon": ("prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2", "08d6f11888d73745805e8869942b3aa4be5a2c81",
++               _ORIGINAL, "9c55b63472b41107b4e28af60ada591ef2d97ec615be159164c97ef144aa6e21"),
++    "psionic": ("OpenAgents/psionic-qwen4-dflash2", "5113d9cd09a25fcc1bf06bccd7ae8dd45d329231",
++                _ORIGINAL, "40dd3fc7aa8072e70ac5a47e1711b9690f22d0399b1a9040b0ec936b128e7e97"),
+ }
+ 
+ 

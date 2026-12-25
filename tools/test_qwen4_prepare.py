@@ -252,6 +252,35 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertNotIn('--vision-attachment-cache-entries', single.stdout)
         self.assertFalse(self.state.exists())
 
+    def test_attachment_only_drafters_get_their_own_exporter_and_core_or_are_refused(self):
+        del self.env['FLARE_PROFILE']
+        options = dict(DRY_RUN='1', IGNITION_BIN='')
+        for draft in ('prexon', 'psionic'):
+            with self.subTest(draft=draft):
+                result = self.prepare(**options, DFLASH_DRAFTER=draft)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for arg in ('/exporter-0.7.9-multi-vision-drafters/venv/bin/ignition', f'--dflash2-drafter {draft}',
+                            '--packed-prefill', '--no-gpu-kv-codec', '--vision-attachment-cache-entries 8',
+                            f'core-dflash2-mxfp8-{draft}-multi-vision8-batch-packed-images2.path'):
+                    self.assertIn(arg, result.stdout)
+                explicit = self.prepare(**options, DFLASH_DRAFTER=draft, VISION_MULTI_IMAGE='1',
+                                        VISION_EMBEDDING_CACHE_ENTRIES='16')
+                self.assertEqual(explicit.returncode, 0, explicit.stderr)
+                self.assertIn('/exporter-0.7.9-multi-vision-drafters/venv/bin/ignition', explicit.stdout)
+                self.assertIn(f'core-dflash2-mxfp8-{draft}-multi-vision16-batch-packed-images2.path', explicit.stdout)
+                network = self.prepare(**options, DFLASH_DRAFTER=draft, HOST='0.0.0.0')
+                self.assertEqual((network.returncode, network.stdout), (0, result.stdout), network.stderr)
+                # Every other profile exports with a recipe that does not pin these drafters.
+                for settings in (dict(PARALLEL='1'), dict(VISION_EMBEDDING_CACHE_ENTRIES='0'),
+                                 dict(FLARE_VERSION='0.7.5'), dict(FLARE_PROFILE='dflash2-head'),
+                                 dict(QWEN4_EXPERIMENT='mse-head'), dict(TARGET_HEAD_QUANTIZATION='bf12')):
+                    with self.subTest(settings=settings):
+                        refused = self.prepare(**options, DFLASH_DRAFTER=draft, **settings)
+                        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                        self.assertRegex(refused.stderr, 'DFLASH_DRAFTER|Dari')
+                        self.assertNotIn('Would run', refused.stdout)
+        self.assertFalse(self.state.exists())
+
     def test_single_lane_and_legacy_mxfp8_use_separate_markers(self):
         result = self.prepare(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='1')
         self.assertEqual(result.returncode, 0, result.stderr)
