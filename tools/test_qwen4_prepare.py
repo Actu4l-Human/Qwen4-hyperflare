@@ -235,8 +235,10 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                     '--no-gpu-kv-codec', 'bf12-batch-packed-images2.path'):
             self.assertIn(arg, bf12.stdout)
         self.assertNotIn('--language-model-only', default.stdout)
+        network = self.prepare(DRY_RUN='1', IGNITION_BIN='', HOST='0.0.0.0')
+        self.assertEqual((network.returncode, network.stdout), (0, default.stdout), network.stderr)
         for settings in (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(VISION_MULTI_IMAGE='0'),
-                         dict(FLARE_VERSION='0.7.5'), dict(DFLASH_ALPHA='1.5'), dict(HOST='0.0.0.0')):
+                         dict(FLARE_VERSION='0.7.5'), dict(DFLASH_ALPHA='1.5')):
             with self.subTest(settings=settings):
                 stock = self.prepare(DRY_RUN='1', IGNITION_BIN='', **settings)
                 self.assertEqual(stock.returncode, 0, stock.stderr)

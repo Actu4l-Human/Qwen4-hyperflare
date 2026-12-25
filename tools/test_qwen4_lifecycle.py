@@ -569,8 +569,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                         self.assertTrue(run[0].endswith('/flare-0.7.10-vision-3/flare'))
         self.env['PARALLEL'] = '8'
         for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
-                         dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(FLARE_VERSION='0.7.5'),
-                         dict(HOST='0.0.0.0', FLARE_API_KEY_FILE='/private/key')):
+                         dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(FLARE_VERSION='0.7.5')):
             with self.subTest(override=override):
                 plan = self.invoke('--dry-run', **override)
                 self.assertNotIn(flag, plan)
@@ -580,23 +579,30 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(self.core))
         self.assertFalse(self.state.exists())
 
-    def test_network_batch_uses_current_runtime_without_private_cache(self):
-        self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8', HOST='0.0.0.0',
-                        FLARE_API_KEY_FILE='/private/key')
-        plan = self.invoke('--dry-run')
-        run = shlex.split(plan.splitlines()[-1])
-        self.assertTrue(run[0].endswith('/flare-0.7.10-vision-3/flare'), run[0])
-        self.assertIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', run[2])
+    def test_bind_address_changes_only_the_listener_and_key(self):
+        self.env.update(FLARE_BIN='', FLARE_CORE='')
+        network = dict(HOST='0.0.0.0', FLARE_API_KEY_FILE='/private/key')
+
+        def plan(**settings):
+            *steps, run = self.invoke('--dry-run', **settings).splitlines()
+            run = shlex.split(run)
+            for flag in ('--host', '--api-key-file'):
+                if flag in run:
+                    del run[run.index(flag):run.index(flag) + 2]
+            return steps, run
+
+        for profile in (dict(PARALLEL='8'), dict(PARALLEL='1'),
+                        dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0'),
+                        dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0', FLARE_PRESET='agent'),
+                        dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='16', VISION_MULTI_IMAGE='1')):
+            with self.subTest(profile=profile):
+                self.assertEqual(plan(**profile, **network), plan(**profile))
+        run = shlex.split(self.invoke('--dry-run', PARALLEL='8', **network).splitlines()[-1])
+        self.assertEqual(run[run.index('--host') + 1], '0.0.0.0')
         self.assertEqual(run[run.index('--api-key-file') + 1], '/private/key')
-        self.assertNotIn('--vision-attachment-cache-entries', plan)
-        self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-        self.assertIn('--no-scheduler-cost-cache', run)
-        for override in (dict(FLARE_VERSION='0.7.5'), dict(PARALLEL='1'), dict(DFLASH_ALPHA='1.5')):
-            with self.subTest(override=override):
-                legacy = self.invoke('--dry-run', **override)
-                self.assertIn('--mtp-adaptive-verification-alpha', legacy)
-        self.invoke('--dry-run', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8',
-                    ok=False, errors=('trusted loopback',))
+        self.assertEqual(run[run.index('--vision-attachment-cache-entries') + 1], '8')
+        self.assertIn('core-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path', run[2])
+        self.assertTrue(run[0].endswith('/flare-0.7.10-vision-3/flare'), run[0])
 
     def test_single_lane_bf12_does_not_reuse_the_mxfp8_head(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')

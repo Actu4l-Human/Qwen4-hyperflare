@@ -315,7 +315,7 @@ The benchmark generates its own media. Use a fresh server and receipt path for e
 
 ### Reuse images in a private session
 
-The managed per-attachment cache is automatic for a trusted loopback service using concurrent Unbound + Dari `dflash2-mxfp8`, pinned B12X, FP8 KV and stock packed 4,096-token prefill. It holds eight image embeddings in memory and uses balanced 0.7.9 scheduling without saved scheduler timings unless overridden. Pair packing is off; it cut encoder launches but did not improve overall time in the [mixed replay](BENCHMARKS.md#independent-attachment-replay-and-eligible-pairs). `FLARE_VISION_PACK_PAIRS=1` opts into that experiment.
+The managed per-attachment cache is automatic for concurrent Unbound + Dari `dflash2-mxfp8`, pinned B12X, FP8 KV and stock packed 4,096-token prefill, on either bind address. It holds eight image embeddings in memory and uses balanced 0.7.9 scheduling without saved scheduler timings unless overridden. Pair packing is off; it cut encoder launches but did not improve overall time in the [mixed replay](BENCHMARKS.md#independent-attachment-replay-and-eligible-pairs). `FLARE_VISION_PACK_PAIRS=1` opts into that experiment.
 
 Reuse is private and opt-in per request: run either client twice with the same private `--cache-session FILE` and re-send the same image in each call. You can change the question or attachment order. A hit skips GPU image encoding, not HTTP upload, CPU preparation, prompt processing or generation. It requires the same prepared image and actual encoder capacity; entries can be evicted and do not survive a restart.
 
@@ -327,7 +327,7 @@ py=work/media/bin/python
 "$py" tools/client.py --cache-session work/image-session/project-a --image chart.png 'What is the title?'
 ```
 
-For raw API calls, send an explicit nonempty `cache_salt` within one trusted scope only. Unsalted requests cannot read or fill cache entries. There is no shared namespace across users; use separate private salts for separate scopes and never treat a salt as authorization. The in-memory image cache does not enable [disk prefix retention](#reuse-a-private-prefix-across-restarts).
+For raw API calls, send an explicit nonempty `cache_salt` within one trusted scope only. Unsalted requests cannot read or fill cache entries. There is no shared namespace across users; use separate private salts for separate scopes and never treat a salt as authorization. With `HOST=0.0.0.0` everyone who holds the API key is one trust group: a caller who learns another caller's salt can tell from timing whether an image was sent before. The in-memory image cache does not enable [disk prefix retention](#reuse-a-private-prefix-across-restarts).
 
 The pinned source build may report `0.0.0`; verify the attachment flag in `run --help`, not the version string. On a dedicated idle loopback server, check the ordinary vision path, then check attachment hit/miss counts, partial history, eviction and isolation. Use fresh receipt paths:
 
@@ -338,7 +338,7 @@ work/media/bin/python tools/bench_image_replay.py --mode cache --reps 1 --receip
 work/media/bin/python tools/bench_image_replay.py --mode cache --history --reps 1 --receipt work/image-cache-history.json
 ```
 
-Leave vision settings unset for automatic selection. To explicitly request the managed cache on the supported profile, set `VISION_MULTI_IMAGE=1` **and** `VISION_EMBEDDING_CACHE_ENTRIES=8`; no `agent` preset or manual binary is required. The matched exporter and runtime use `--vision-attachment-cache-entries`. Unsupported profiles, conflicting experiments, non-loopback binds, manual executables or cores, an explicit 0.7.5 pin, legacy `DFLASH_ALPHA` and single-lane launches do not inherit the cache automatically. `VISION_MULTI_IMAGE=0` also opts out of automatic per-attachment reuse.
+Leave vision settings unset for automatic selection. To explicitly request the managed cache on the supported profile, set `VISION_MULTI_IMAGE=1` **and** `VISION_EMBEDDING_CACHE_ENTRIES=8`; no `agent` preset or manual binary is required. The matched exporter and runtime use `--vision-attachment-cache-entries`. Unsupported profiles, conflicting experiments, manual executables or cores, an explicit 0.7.5 pin, legacy `DFLASH_ALPHA` and single-lane launches do not inherit the cache automatically. `VISION_MULTI_IMAGE=0` also opts out of automatic per-attachment reuse.
 
 **Roll back to the previous stock 0.7.5 batch setup:** stop the service and set `VISION_EMBEDDING_CACHE_ENTRIES=0` in `.env`. Leave `FLARE_PRESET` and `FLARE_VERSION` unset, or use the `default` preset and pin 0.7.5. Remove any explicit multi-image or pairing overrides first. Then run `./start.sh --dry-run` and `./start.sh`. The uncached core record is separate and is reused if it already exists. To opt out for one launch, prefix the command with `VISION_EMBEDDING_CACHE_ENTRIES=0`; set it in `.env` to keep the opt-out across restarts. To return to automatic selection, remove the override and start again after stopping the uncached server.
 
@@ -384,7 +384,7 @@ The default record is `$STATE_DIR/core-dflash2-mxfp8-dari-multi-vision8-batch-pa
 
 For **independent short text requests**, `PACKED_PREFILL=1` prepares a separate batch core. With eight simultaneous 93–97-token prompts, median time to first content fell from 466 ms to 181 ms and aggregate output rose from 143 to 312 tokens/s. The same improvement did not carry over to long prompts. See [packed short text](BENCHMARKS.md#packed-short-text) for queueing, quality and latency tradeoffs.
 
-[.env.example](.env.example) sets the profile, lane count and vision slots explicitly. Leave the drafter, packed prefill and vision cache settings commented so they adapt to profile and lane changes. The following shows the effective default on the supported loopback profile, not values to copy into `.env`. Leave `DFLASH_ALPHA` unset; the batch-dependent alpha schedule applies only to stock 0.7.5.
+[.env.example](.env.example) sets the profile, lane count and vision slots explicitly. Leave the drafter, packed prefill and vision cache settings commented so they adapt to profile and lane changes. The following shows the effective default on the supported batch profile, not values to copy into `.env`. Leave `DFLASH_ALPHA` unset; the batch-dependent alpha schedule applies only to stock 0.7.5.
 
 ```dotenv
 FLARE_VERSION=0.7.9
@@ -646,14 +646,14 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 
 | Setting | Default and meaning |
 |---|---|
-| `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. On the default batch profile it uses Flare 0.7.10 with the existing uncached core. Image reuse stays loopback-only. mDNS advertising is off. |
+| `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. The bind address does not change the profile, core or runtime. Only disk prefix retention and draft tracing require loopback. mDNS advertising is off. |
 | `FLARE_API_KEY_FILE` | Optional owner-only regular file (`chmod 600`) containing one printable bearer key. Use this setting rather than a separate `server.api_key` in Flare's config so the probe has the same credential. |
 | `SERVED_NAME` | Defaults to the selected checkpoint's name. Override only when intentionally using a different API alias. |
 | `QWEN4_TARGET`, `PLE_DTYPE` | `unbound`, `unbound-v2` and `nvidia` (FP8 only), `eidonix` (native NVFP4 only), or `chiseled`, `swift`, `mako-pro`, `mako-speed`, `qwen`, `unbound-bf16`, `omp`, `pi`, `kaio`, `super` (BF16 table by default, optional `fp8`). See [target and conversion notes](#alternative-checkpoints-and-prefill). |
 | `QWEN4_EXPERIMENT` | `stock` (default) or one [experimental export](#experimental-native-builds). Kernel-only variants require their own managed exporter and core record. Unset `IGNITION_BIN` and `FLARE_CORE`. |
 | `DFLASH_DRAFT_SCALE` | Unset by default. Set `1.00`, `1.05`, `1.10`, `1.15` or `1.20` to compile a specific proposal scale without changing target sampling. |
 | `FLARE_PRESET`, `--preset` | `default` or `agent`. The [agent runtime](#opt-in-agent-runtime) defaults to 0.7.9, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Runtime only. |
-| `FLARE_VERSION` | Leave unset for the managed batch default (Flare 0.7.10 on both binds). The `work/spark-0.7.5` parent directory is shared by all versions. The uncached `agent` fallback uses 0.7.9, other legacy profiles use 0.7.5. An explicit `0.7.5` or `0.7.7` opts out of automatic image caching. Set `0.7.9` (or `0.7.7` for legacy lab builds) explicitly for an untagged custom `FLARE_BIN`. |
+| `FLARE_VERSION` | Leave unset for the managed batch default (Flare 0.7.10). The `work/spark-0.7.5` parent directory is shared by all versions. The uncached `agent` fallback uses 0.7.9, other legacy profiles use 0.7.5. An explicit `0.7.5` or `0.7.7` opts out of automatic image caching. Set `0.7.9` (or `0.7.7` for legacy lab builds) explicitly for an untagged custom `FLARE_BIN`. |
 | `FLARE_SCHEDULER_POLICY` | `balanced` for the managed attachment cache or `agent` preset, otherwise Flare's settings. Explicit `balanced`, `interactive` or `throughput` overrides the default. Runtime only. |
 | `TARGET_HEAD_QUANTIZATION` | Unset by default. Set `bf12` to export the target vocabulary projection with BF12+CSR via `exporter-0.7.9-bf12` (Unbound with `dflash2` or `dflash2-mxfp8`, FP8 KV, pinned b12x and stock prefill). |
 | `PREFILL_KERNELS` | `stock` (default), `hc`, `accurate` or `accurate-hc`. Managed export only for the three alternatives. |
@@ -669,7 +669,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `DFLASH_HYBRID`, `DFLASH_CUTOFF_MODEL` | `off`, `copy`, `learned` or `both`. The last two require calibrated numeric coefficients. Each fit and mode selects its own signed export. |
 | `FLARE_QWEN4_DRAFT_TRACE` | Unset by default. Use a unique 1–64 character run ID (letters, digits, `.`, `-`, `_`) on a private calibration process. Requires the [hybrid runtime](#experimental-native-builds) and a dedicated trace export. |
 | `FLARE_QWEN4_GDN_REPLAY` | `0` by default. `1` selects the [experimental deferred-update graph](BENCHMARKS.md#recurrent-state-isolated-gpu-comparison). |
-| `VISION_EMBEDDING_CACHE_ENTRIES` | Eight GPU entries on the [eligible managed loopback profile](#reuse-images-in-a-private-session), otherwise `0` by default. `0` opts out. An explicit positive count (1–32) alone requests the original single-image cache and needs a matching custom runtime. |
+| `VISION_EMBEDDING_CACHE_ENTRIES` | Eight GPU entries on the [eligible managed batch profile](#reuse-images-in-a-private-session), otherwise `0` by default. `0` opts out. An explicit positive count (1–32) alone requests the original single-image cache and needs a matching custom runtime. |
 | `VISION_MULTI_IMAGE`, `FLARE_VISION_PACK_PAIRS` | Leave unset for automatic per-attachment caching, or set `VISION_MULTI_IMAGE=1` with a positive entry count to request it explicitly. `VISION_MULTI_IMAGE=0` opts out of automatic per-attachment caching. Pair packing is off for the managed default; use `FLARE_VISION_PACK_PAIRS=1` to opt in. |
 | `PREFILL_CHUNK_SIZE` | DFlash2 export: `4096` (default) or `8192`. `512` is a numerical reference for `dflash2` with one lane, pinned kernels and FP8 KV. This is the prompt work per step, not the context budget. |
 | `B12X_DYNAMIC_DETERMINISTIC_OUTPUT` | DFlash2 export: `0` (default) or `1` for deterministic dynamic MoE reductions. Not a guarantee of repeatable text. |
