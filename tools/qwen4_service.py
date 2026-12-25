@@ -111,7 +111,9 @@ def options():
         env.update(VISION_MULTI_IMAGE='0', VISION_EMBEDDING_CACHE_ENTRIES='0')
         env.pop('FLARE_VISION_PACK_PAIRS', None)
     args.attachments = env.get('VISION_MULTI_IMAGE') == '1'
-    agent = args.preset == 'agent' or args.attachments
+    network_batch = env['QWEN4_NETWORK_RUNTIME'] == '1' and args.parallel > 1 and not args.core
+    args.vision_runtime = args.attachments or network_batch
+    agent = args.preset == 'agent' or args.vision_runtime
     args.version = env.get('FLARE_VERSION') or (_MODERN_FLARE if agent else _LEGACY_FLARE)
     if args.attachments and args.version != _MODERN_FLARE:
         raise LaunchError(f'VISION_MULTI_IMAGE requires Flare {_MODERN_FLARE}; unset FLARE_VERSION or disable it')
@@ -159,11 +161,11 @@ def options():
         if args.managed or args.parallel == 1:
             raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
     suffix = '' if args.version == _LEGACY_FLARE else f'-{args.version}'
-    if args.attachments:
+    if args.vision_runtime:
         suffix += '-vision'
     args.runtime_component = f'runtime{suffix}'
     # Must match qwen4_setup.RUNTIMES: each vision-runtime source and patch set gets its own directory.
-    install = 'flare-0.7.10-vision-3' if args.attachments else f'flare{suffix}'
+    install = 'flare-0.7.10-vision-3' if args.vision_runtime else f'flare{suffix}'
     args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / install / 'flare')
     args.trust_store = env.get('FLARE_TRUST_STORE')
     if args.managed and not args.trust_store:
@@ -252,15 +254,17 @@ def check_runtime(args, env):
     reported = probe.stdout.strip() if probe.returncode == 0 else b''
     # Source builds report 0.0.0. Require the modern scheduler and the exact
     # attachment flag below; never accept that version for a release archive.
-    modern_source = ((args.attachments or not args.managed) and args.version in _MODERN_FLARES
+    modern_source = ((args.vision_runtime or not args.managed) and args.version in _MODERN_FLARES
                      and reported == b'flare 0.0.0')
+    if args.managed and args.vision_runtime and reported == b'flare 0.7.10':
+        modern_source = True
     if not modern_source and (args.managed or args.version in _MODERN_FLARES):
         if reported != f'flare {args.version}'.encode():
             raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
     elif reported in tuple(f'flare {v}'.encode() for v in _MODERN_FLARES):
         args.version = reported.decode().split()[1]
     check_retired_tuning(args)
-    if args.managed and not args.attachments:
+    if args.managed and not args.vision_runtime:
         return
 
     required = {}
@@ -774,8 +778,8 @@ def main():
             print(f'Stop the managed Flare process recorded in {record}')
         else:
             if args.managed and not Path(args.binary).is_file():
-                if args.attachments:
-                    print(f'Would build the pinned Flare {args.version} vision runtime at {args.binary}')
+                if args.vision_runtime:
+                    print(f'Would build the pinned Flare 0.7.10 vision runtime at {args.binary}')
                 else:
                     print(f'Would install the verified Flare {args.version} runtime at {args.binary}')
             if args.attachments:

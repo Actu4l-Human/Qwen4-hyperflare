@@ -646,14 +646,14 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 
 | Setting | Default and meaning |
 |---|---|
-| `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. mDNS advertising is off. |
+| `HOST`, `PORT` | `127.0.0.1`, `8888`. The only other bind is `0.0.0.0` with a key file. On the default batch profile it uses Flare 0.7.10 with the existing uncached core. Image reuse stays loopback-only. mDNS advertising is off. |
 | `FLARE_API_KEY_FILE` | Optional owner-only regular file (`chmod 600`) containing one printable bearer key. Use this setting rather than a separate `server.api_key` in Flare's config so the probe has the same credential. |
 | `SERVED_NAME` | Defaults to the selected checkpoint's name. Override only when intentionally using a different API alias. |
 | `QWEN4_TARGET`, `PLE_DTYPE` | `unbound`, `unbound-v2` and `nvidia` (FP8 only), `eidonix` (native NVFP4 only), or `chiseled`, `swift`, `mako-pro`, `mako-speed`, `qwen`, `unbound-bf16`, `omp`, `pi`, `kaio`, `super` (BF16 table by default, optional `fp8`). See [target and conversion notes](#alternative-checkpoints-and-prefill). |
 | `QWEN4_EXPERIMENT` | `stock` (default) or one [experimental export](#experimental-native-builds). Kernel-only variants require their own managed exporter and core record. Unset `IGNITION_BIN` and `FLARE_CORE`. |
 | `DFLASH_DRAFT_SCALE` | Unset by default. Set `1.00`, `1.05`, `1.10`, `1.15` or `1.20` to compile a specific proposal scale without changing target sampling. |
 | `FLARE_PRESET`, `--preset` | `default` or `agent`. The [agent runtime](#opt-in-agent-runtime) defaults to 0.7.9, balanced scheduling and `SCHEDULER_COST_CACHE=0`. Runtime only. |
-| `FLARE_VERSION` | `0.7.9` for the managed attachment cache and `agent` preset, otherwise `0.7.5` by default. An explicit `0.7.5` or `0.7.7` opts out of automatic image caching. Set `0.7.9` (or `0.7.7` for legacy lab builds) explicitly for an untagged custom `FLARE_BIN`. |
+| `FLARE_VERSION` | Leave unset for the managed batch default (Flare 0.7.10 on both binds). The `work/spark-0.7.5` parent directory is shared by all versions. The uncached `agent` fallback uses 0.7.9, other legacy profiles use 0.7.5. An explicit `0.7.5` or `0.7.7` opts out of automatic image caching. Set `0.7.9` (or `0.7.7` for legacy lab builds) explicitly for an untagged custom `FLARE_BIN`. |
 | `FLARE_SCHEDULER_POLICY` | `balanced` for the managed attachment cache or `agent` preset, otherwise Flare's settings. Explicit `balanced`, `interactive` or `throughput` overrides the default. Runtime only. |
 | `TARGET_HEAD_QUANTIZATION` | Unset by default. Set `bf12` to export the target vocabulary projection with BF12+CSR via `exporter-0.7.9-bf12` (Unbound with `dflash2` or `dflash2-mxfp8`, FP8 KV, pinned b12x and stock prefill). |
 | `PREFILL_KERNELS` | `stock` (default), `hc`, `accurate` or `accurate-hc`. Managed export only for the three alternatives. |

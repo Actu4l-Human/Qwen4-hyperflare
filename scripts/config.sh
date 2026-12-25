@@ -240,19 +240,22 @@ elif [[ -n $draft_suffix ]]; then
   select_variant hybrid-draft "$draft_suffix"
 fi
 
-# Only the managed loopback batch profile gets the automatic cache. start.sh
-# resolves --parallel and --core later, so keep the singleton marker intact.
-export QWEN4_AUTO_VISION=0
+# Network serving uses the same runtime but keeps the uncached core.
+export QWEN4_AUTO_VISION=0 QWEN4_NETWORK_RUNTIME=0
 if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
       -z $recipe_variant && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
       $DFLASH_DRAFTER == dari && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
-      ${HOST:-127.0.0.1} == 127.0.0.1 && ${FLARE_VERSION:-0.7.9} == 0.7.9 &&
-      ! -v DFLASH_ALPHA && -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
-  QWEN4_AUTO_VISION=1
-  VISION_MULTI_IMAGE=1
-  VISION_EMBEDDING_CACHE_ENTRIES=8
+      ${FLARE_VERSION:-0.7.9} == 0.7.9 && ! -v DFLASH_ALPHA &&
+      -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
+  if [[ ${HOST:-127.0.0.1} == 127.0.0.1 ]]; then
+    QWEN4_AUTO_VISION=1
+    VISION_MULTI_IMAGE=1
+    VISION_EMBEDDING_CACHE_ENTRIES=8
+  elif [[ $HOST == 0.0.0.0 && -z ${FLARE_VERSION:-} ]]; then
+    QWEN4_NETWORK_RUNTIME=1
+  fi
 fi
 export VISION_EMBEDDING_CACHE_ENTRIES=${VISION_EMBEDDING_CACHE_ENTRIES:-0}
 [[ $VISION_EMBEDDING_CACHE_ENTRIES =~ ^([0-9]|[12][0-9]|3[0-2])$ ]] ||
