@@ -495,25 +495,27 @@ For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a d
 
 ## Benchmarks: Hyperflare vs TensorFold
 
-### December 24 benchmarks on 0.7.10
+### December 26 benchmarks on 0.7.11
 
-The December 24 [full suite after the host update](BENCHMARKS.md#full-suite-after-the-host-update) measured the installed default on Ubuntu 26.04 with driver 620.73.04 and the 64 KiB-page kernel: the managed patched 0.7.10 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. Each benchmark used a fresh server, and no request failed in any panel. The right column is the [same suite](BENCHMARKS.md#full-suite-on-the-shipped-0710-default) on the previous host earlier that day. The two runs were not paired and the host changed several things at once, so the differences are not attributed to any one change.
+The December 26 [full suite on the 0.7.11 default](BENCHMARKS.md#full-suite-on-the-0711-default) measured the installed default: the managed 0.7.11 exporter and patched 0.7.11 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. The host ran Ubuntu 26.04 with driver 620.73.04 and the 64 KiB-page kernel. Each benchmark used a fresh server, and no request failed in any panel. The right column is the [same suite on December 24](BENCHMARKS.md#full-suite-after-the-host-update), which served a 0.7.9 export on the patched 0.7.10 runtime on the same host. The two runs were not paired.
 
-| Measurement | Updated host | Previous host |
+| Measurement | December 26, 0.7.11 | December 24, 0.7.10 |
 |---|---|---|
-| Single-request code / chat decode (`bench.py`, three servers) | 116.6 / 76.4 tok/s | 109.7 / 71.4 tok/s |
-| Uncached prefill and first token at 50,320 tokens | 6,574 tok/s, 7.67 s | 6,561 tok/s, 7.68 s |
-| Cold first token at 128K / 256K / 980K tokens (1M server) | 20.46 / 44.50 / 256.08 s, 30/30 facts | 20.54 / 44.68 / 257.77 s, 30/30 facts |
-| Cold mixed coding and prose, 1 / 8 clients | 108.2 / 352.5 tok/s | 102.2 / 337.6 tok/s |
-| 504-request mixed media panel | 357/360 and 359/360 exact | 359/360 and 357/360 exact |
-| 8-client media burst | 1,526/1,536 graded, 24.90 req/s | 1,531/1,536 graded, 24.49 req/s |
-| AA AgentPerf 168-turn replay | 321.59 s, 168/168 turns | 320.16 s, 168/168 turns |
+| Single-request code / chat decode (`bench.py`, three servers) | 120.5 / 78.9 tok/s | 116.6 / 76.4 tok/s |
+| Uncached prefill and first token at 50,320 tokens | 6,630 tok/s, 7.60 s | 6,574 tok/s, 7.67 s |
+| Cold first token at 128K / 256K / 980K tokens (1M server) | 19.83 / 43.38 / 250.96 s, 30/30 facts | 20.46 / 44.50 / 256.08 s, 30/30 facts |
+| Cold mixed coding and prose, 1 / 8 clients | 113.0 / 353.8 tok/s | 108.2 / 352.5 tok/s |
+| 504-request mixed media panel | 360/360 and 358/360 exact | 357/360 and 359/360 exact |
+| 8-client media burst | 1,524/1,536 graded, 25.40 req/s | 1,526/1,536 graded, 24.90 req/s |
+| AA AgentPerf 168-turn replay | 278.14 s, 168/168 turns | 321.59 s, 168/168 turns |
 
-Decode rates rose by 4–8% and moved outside the previous ranges. Prefill and the long-context first-token times did not change. On the shipped core, repeated AA replays on this host ranged from 286.69 to 337.45 s, so the single AA row cannot show a change under about 15%.
+Most rates are 2–5% higher than on December 24. The same 0.7.11 build, measured on December 25, differs from this run by 2–6% on several rows. The differences are therefore within the drift between sessions and are not attributed to the release. On this host, one AA replay cannot show a change under about 15%, so the 278.14 s row does not establish a gain.
+
+With reasoning off, the repair loop solved fewer cases on 0.7.11. In a [paired check](BENCHMARKS.md#repair-loop-with-reasoning-off) of 240 attempts per arm, it solved 70.0%, against 77.1% for the 0.7.9 export on the 0.7.10 runtime. The 95% interval for the difference is −13.3 to −1.2 points, and two of the twelve cases account for it. Repair loops with reasoning on and one-shot repairs did not change in the suite. We did not separate the runtime from the re-exported core as the cause.
 
 The five recipe PRs merged upstream since the pinned `92d9f7f3` (#662, #671, #673, #674 and #683: L2 cache hints and a vocabulary-sampling reduction) [tied a same-pins re-export](BENCHMARKS.md#upstream-recipe-prs-on-the-new-host) on every panel. The 0.7.10 setup kept its recipe pin and existing core at the time. The matched 0.7.11 exporter and runtime were [compared with that pair](BENCHMARKS.md#hyperflare-0711-for-the-exporter-and-the-runtime) afterwards, in three interleaved passes.
 
-The remaining tables cover historical comparisons on Hyperflare 0.7.5, including the December 16 single-lane profiles and separate batch trials. They are not results for 0.7.11 and are not directly comparable with the December 24 results.
+The remaining tables cover historical comparisons on Hyperflare 0.7.5, including the December 16 single-lane profiles and separate batch trials. They are not results for 0.7.11 and are not directly comparable with the December 26 results.
 
 ### Choosing a profile on DGX Spark
 

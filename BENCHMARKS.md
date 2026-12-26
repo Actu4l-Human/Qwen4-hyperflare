@@ -13,7 +13,7 @@ The managed default builds its Ignition exporter and its patched Flare runtime f
 - **One long message edited near its end:** the [upstream runtime fixes](#upstream-runtime-fixes-on-the-079-default) reused 99.7% of a ~29,850-token message on the third variant and answered in 0.11–0.15 s instead of 4.72–4.78 s. The second variant paid 1–4% more. Cold mixed traffic showed no established change.
 - **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
-- **Shipped default:** the [full suite on the managed 0.7.10 build](#full-suite-on-the-shipped-0710-default) completed every panel without a failed request and matched the earlier 0.7.10 candidate within its pass-to-pass ranges.
+- **Shipped default:** the [full suite on the 0.7.11 default](#full-suite-on-the-0711-default) completed every panel without a failed request. Its speed differences from the December 24 suite on 0.7.10 are within the 2–6% that one build shows between sessions, and the lower 8-client rate of the matched pair did not recur. With reasoning off, the repair loop solved 70.0% of 240 attempts against 77.1% on the previous pair in a [paired check](#repair-loop-with-reasoning-off).
 - **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
 - **Drafter choice:** [Prexon](#drafters-hugepages-and-three-upstream-changes) decoded tool calls 3–6% and edit replays 13–19% faster than Dari over six passes, and its one export prefilled prompts of 12,606 tokens and more 3–5% slower. It is opt-in (`DFLASH_DRAFTER=prexon`); Dari stays the default. Psionic took 9–11% more time per output token.
 - **Hugepages, a scheduler recheck, overlap schedules and newer kernels:** 2 MiB hugepages for the embedding table, upstream runtime PR #1416, recipes PR #713 and FlashInfer `4c58f170` each [tied their control](#drafters-hugepages-and-three-upstream-changes). None is applied.
@@ -470,6 +470,59 @@ On December 25 and 26 the managed default moved to one release. The Ignition exp
 **Three rows moved outside the other arm's range, in both directions.** The 8-client rate was lower in every pass (−4.9%, −4.9% and −3.3%). The newcomer's p95 first token was higher in every pass (0.457 to 0.652 s, 0.511 to 0.544 s and 0.503 to 0.515 s). Edit decode was 4.3% higher. We did not find the cause. The new core tuned its kernels from an empty cache, and [same-pins re-exports](#drafters-hugepages-and-three-upstream-changes) already differ in 150 to 176 of their 731 kernel selections. No same-pins control was exported this time and no profiler ran, so three passes cannot separate the release from that export's tuning.
 
 **On a network bind.** The operator's server binds `0.0.0.0` with an API key. Restarted on the matched pair, it rejected a request without the key, answered a streamed text request and `visioncheck.py`, ran eight requests on eight active lanes with 8/8 exact answers, and `bench_image_replay.py --mode cache --reps 1` graded 16/16 with 10 cache hits and no paired launches. These are single runs.
+
+### Full suite on the 0.7.11 default
+
+On December 26 we reran the [full suite](#full-suite-after-the-host-update) unchanged on the shipped default at `12f52ae`. The exporter and the runtime are both Hyperflare 0.7.11. `flare-0.7.11-vision` (sha256 `770f88a5…`) serves core `gb10-tp1-202612252329`. The panels, seeds, block order and commands are those of the December 24 suite. Each server started from a launcher copy of that commit without `.env`, so it used the managed loopback defaults. Its command matched the [December 25 matched arm](#hyperflare-0711-for-the-exporter-and-the-runtime) flag for flag. The host is the one from December 24: driver `620.73.04`, kernel `7.3.0-1003-nvidia-64k` and THP defrag `madvise`. **No request failed in any panel.** The suite ran 64 commands on 16 fresh servers. All 13 non-zero exits were grade misses, and every smoke check passed. Raw receipts are in the ignored `work/bench-20261226/`. There, `audit.py` counts failed and incomplete requests, `table.py` prints every row below, and `compare.py` prints the changes and the paired cold-mix intervals.
+
+**This is an unpaired comparison.** The earlier column is the 0.7.9 export on the patched 0.7.10 runtime (`flare-0.7.10-vision-2`, core `gb10-tp1-202612231840`), measured two days before. No profiler ran.
+
+| Median [range] or per pass | December 24, 0.7.9 export on 0.7.10 | December 26, 0.7.11 for both |
+|---|---|---|
+| Cold mix wall, s (three core passes) | 67.00 [66.69, 67.16] | 65.75 [65.38, 66.12] |
+| Cold mix exact / 60 | 49, 49, 49 | 49, 49, 49 |
+| 1 / 8 clients, tok/s | 108.17 [107.04, 109.19] / 352.47 [348.36, 352.94] | 113.00 [110.64, 117.72] / 353.79 [351.84, 361.44] |
+| Emitted tokens per verification step | 3.381 [3.338, 3.405] | 3.410 [3.391, 3.436] |
+| Draft acceptance | 0.547, 0.578, 0.558 | 0.563, 0.541, 0.583 |
+| Retention loop, s; exact / 4 | 6.69 [6.59, 7.00]; 2, 2, 2 | 6.72 [6.52, 6.81]; 3, 2, 2 |
+| Attachment replay correct | 48/48 each | 48/48 each |
+| Tool / edit decode, tok/s | 205.81 [201.52, 214.76] / 119.93 [116.51, 121.57] | 214.29 [214.00, 222.29] / 126.51 [121.23, 131.35] |
+| Tool exact; edit exact / 16 | 15, 16, 16; 5, 5, 4 | 16, 16, 16; 5, 3, 5 |
+| 8-client media burst graded; summed req/s | 1,526/1,536; 24.90 [24.78, 25.01] | 1,524/1,536; 25.40 [25.24, 25.75] |
+| Model protocol: tool calls / edit replay exact / 64 | 64, 64 / 21, 18 | 64, 64 / 16, 22 |
+| xhigh repair loop solved / 24; completion tokens | 24, 24; 6,928, 6,796 | 22, 24; 10,419, 7,683 |
+| Repair loop high / low / off solved / 12 | 11, 12 / 10, 12 / 10, 8 | 11, 12 / 12, 11 / 7, 6 |
+| One-shot repairs off / high / 12 | 8, 10 / 12, 12 | 10, 9 / 12, 12 |
+| Public subsets off; high / 36 (hit cap) | 33, 33; 28 (6), 29 (6) | 33, 32; 24 (9), 28 (7) |
+| Media screen exact / 80; burst s | 80, 80; 65.69, 66.57 | 80, 80; 65.89, 65.78 |
+| Full panel exact / 360; burst s | 357, 359; 320.24, 325.79 | 360, 358; 316.83, 312.72 |
+| Context facts / 30; cold 128K / 256K / 980K first token, s | 30; 20.46 / 44.50 / 256.08 | 30; 19.83 / 43.38 / 250.96 |
+| `bench.py` code / chat decode, tok/s (three servers) | 116.6 [114.3, 119.8] / 76.4 [75.5, 77.6] | 120.5 [116.8, 121.5] / 78.9 [78.4, 79.0] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,723 / 6,337 / 6,595 / 6,574 | 5,924 / 6,614 / 6,891 / 6,630 |
+| AA AgentPerf 168-turn replay: wall; first token p50 / p95 | 321.59 s; 0.142 / 0.670 s | 278.14 s; 0.140 / 0.639 s |
+| Scheduler newcomer exact; first token p50 [range] | 12/12; 0.261 s [0.138, 0.586] | 12/12; 0.287 s [0.137, 0.554] |
+| Responses branches exact; median branch, stateless / chained | 16/16 each; 0.121 / 0.119 s | 16/16 each; 0.124 / 0.117 s |
+
+**The speed differences are within what one build shows between sessions.** Against December 24, the cold mix wall fell by 1.9%. The single-client rate rose by 4.5%, tool and edit decode by 4.1% and 5.5%, and uncached prefill by 3.5–4.5% up to 25,178 tokens. The single runs of the long-context first token fell by 2.0–3.1%. The 8-client rate (+0.4%) and the 50,320-token prefill (+0.9%) barely moved. Several of the three-pass ranges do not overlap. The same binary and core, measured on December 25 as the [matched arm](#hyperflare-0711-for-the-exporter-and-the-runtime), differ from this run by as much. The 8-client rate was 333.53 tok/s then and is 353.79 now (+6.1%). The cold mix wall went from 67.27 to 65.75 s (−2.3%), chat decode from 75.7 to 78.9 tok/s (+4.2%), and prefill up to 25,178 tokens rose by 2.0–2.5%. Three passes inside one session understate the drift between sessions on this host. A difference under about 6% against an earlier suite therefore cannot be attributed to the release. `compare_draft_mix.py` agrees for the cold mix. Against the December 24 pass in the same position, time per output token changed by −1.6%, −1.1%, −2.0%, +1.1% and −1.5%, and every 95% paired-burst interval included zero. The lower 8-client rate that the matched pair showed on December 25 did not recur.
+
+**The AA replay is one run.** It took 278.14 s against 321.59 s (−13.5%) for identical work: 168/168 turns, 30,883 output tokens and a 92.8% cached-prompt fraction. The aggregate first-token p50 and p95 moved by under 5%, and two of the eight tasks account for 29.5 s of the 43.5 s saved. The run is 3.0% below the fastest earlier replay, 286.69 s on the previous core. [One AA replay cannot resolve differences under about 15%](#upstream-recipe-prs-on-the-new-host) on this host, so the row does not establish a gain.
+
+**Grade counts moved in both directions.** Three rows had a pass below both December 24 suites: the xhigh repair loop (22/24 against 23–24), the public subsets at high reasoning (24/36 with nine answers at the token cap, against 26–29), and the repair loop with reasoning off (7 and 6 of 12 against 8–11). The media burst total of 1,524/1,536 is also the lowest of the three suites, but each pass graded 508/512, inside the earlier 507–511. Only the repair loop with reasoning off moved in both passes, so we retested it.
+
+#### Repair loop with reasoning off
+
+One attempt per case is too few to judge, so we ran a paired check. Eight fresh servers alternated the previous pair and the 0.7.11 pair in the order BASE, NEW, NEW, BASE, BASE, NEW, NEW, BASE. BASE is the December 25 control arm: launcher copy `d55ad24`, `flare-0.7.10-vision-3` (sha256 `25d68cdb…`) and core `gb10-tp1-202612231840`. NEW is the server of the suite. Each block ran the suite's command, `tools/bench_repair_loop.py --effort off --max-tokens 3072`, once for each of five seeds: 61937, 71863, 30011, 30013 and 30029. Both arms used the same five. That gives 240 attempts per arm over 12 cases. No receipt was incomplete. `loop_ab.py` in `work/bench-20261226/` prints every figure below.
+
+| 240 attempts per arm | 0.7.9 export on 0.7.10 | 0.7.11 for both |
+|---|---|---|
+| Solved | 185 (77.1%) | 168 (70.0%) |
+| Solved per block / 60 | 47, 46, 45, 47 | 44, 41, 42, 41 |
+| `batches` solved / 20 | 18 | 11 |
+| `round-away` solved / 20 | 16 | 9 |
+| The other ten cases solved / 200 | 151 | 148 |
+| Completion tokens per turn; tool calls per attempt | 27.9; 2.89 | 28.6; 2.84 |
+
+**The 0.7.11 pair solved about 7 points fewer, and two cases account for it.** Paired over the 60 seed-and-case cells, the difference is −7.1 points with a 95% bootstrap interval of −13.3 to −1.2 and a sign-flip p of 0.036. Every 0.7.11 block scored below every 0.7.10 block. A Fisher exact test over attempts gives p = 0.098, but that test treats repeats of one case as independent. The suite's 7 and 6 of 12 overstated the gap. In the paired check, seed 61937 solved 8, 10, 8 and 10 of 12 on 0.7.11. The loop uses `tool_choice: "auto"`, so the [required-call grammar change](#required-qwen-tool-calls-start-at-the-call) does not apply, and turn lengths and call counts match. We did not separate the runtime from the re-exported core, which tuned its kernels from an empty cache. Loops with reasoning on and one-shot repairs did not move in the suite. This is evidence of a small drop in one setting, not of a general quality change.
 
 ### Unbound v2.0 against v1.4
 
