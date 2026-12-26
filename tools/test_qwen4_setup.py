@@ -1,5 +1,6 @@
 """Offline failure and recovery cases for the project-local installer."""
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -10,6 +11,10 @@ from unittest.mock import patch
 
 import qwen4_setup as setup
 
+DEFAULT_EXPORTER = 'exporter-0.7.11-multi-vision'
+DRAFTER_EXPORTER = 'exporter-0.7.11-multi-vision-drafters'
+RUNTIME = 'runtime-0.7.11-vision'
+
 
 class SetupTest(unittest.TestCase):
     def setUp(self):
@@ -18,17 +23,15 @@ class SetupTest(unittest.TestCase):
         self.enterContext(patch.object(setup, 'check_host'))
         self.prereqs = self.enterContext(patch.object(setup, 'ensure_prerequisites'))
         self.build = self.enterContext(patch.object(setup, 'build_exporter'))
-        self.download = self.enterContext(patch.object(setup, 'install_flare'))
         self.rust = self.enterContext(patch.object(setup, 'install_rust',
                                                    side_effect=AssertionError('unexpected Rust download')))
 
     def test_offline_missing_tools_never_prompt_or_download(self):
-        for component in ('runtime', 'runtime-0.7.11-vision', 'exporter', 'exporter-0.7.11-multi-vision',
-                          'exporter-0.7.11-multi-vision-drafters', 'exporter-0.7.11-bf12'):
-            with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
+        for component in setup.COMPONENTS:
+            with self.subTest(component=component), self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
                 setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_not_called()
-        self.download.assert_not_called()
+        self.rust.assert_not_called()
         self.build.assert_not_called()
 
     @staticmethod
@@ -40,12 +43,12 @@ class SetupTest(unittest.TestCase):
 
     def test_exporter_whose_interpreter_was_removed_is_not_reused(self):
         self.build.side_effect = self.provide_exporter
-        setup.ensure(self.root, 'exporter', offline=False)
-        python = self.root / 'exporter/venv/bin/python'
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
+        python = self.root / DEFAULT_EXPORTER / 'venv/bin/python'
         python.unlink()
         python.symlink_to(self.root / 'removed-by-os-upgrade/python3.12')
-        with self.assertRaisesRegex(RuntimeError, 'incomplete installation: move .*exporter aside'):
-            setup.ensure(self.root, 'exporter', offline=False)
+        with self.assertRaisesRegex(RuntimeError, rf'incomplete installation: move .*{DEFAULT_EXPORTER} aside'):
+            setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
         self.assertEqual(self.build.call_count, 1)
 
     def test_build_failure_cannot_publish_an_incomplete_environment(self):
@@ -57,46 +60,27 @@ class SetupTest(unittest.TestCase):
         self.build.side_effect = build
         complete = False
         with self.assertRaisesRegex(RuntimeError, 'failed build'):
-            setup.ensure(self.root, 'exporter', offline=False)
-        self.assertFalse((self.root / 'exporter').exists())
+            setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
+        self.assertFalse((self.root / DEFAULT_EXPORTER).exists())
         complete = True
-        setup.ensure(self.root, 'exporter', offline=False)
-        setup.ensure(self.root, 'exporter', offline=True)
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=True)
         self.assertEqual(self.build.call_count, 2)
-        self.assertTrue((self.root / 'exporter/venv/bin/ignition').is_file())
-        self.assertTrue((self.root / 'exporter/venv/bin/hf').is_file())
-        self.download.assert_not_called()
+        self.assertTrue((self.root / DEFAULT_EXPORTER / 'venv/bin/ignition').is_file())
+        self.assertTrue((self.root / DEFAULT_EXPORTER / 'venv/bin/hf').is_file())
+        self.rust.assert_not_called()
 
-    def test_alternative_drafter_exporter_never_replaces_or_reuses_stock(self):
+    def test_alternative_drafter_exporter_never_replaces_or_reuses_the_default(self):
         self.build.side_effect = self.provide_exporter
-        setup.ensure(self.root, 'exporter', offline=False)
-        stock = (self.root / 'exporter').resolve()
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
+        stock = (self.root / DEFAULT_EXPORTER).resolve()
         with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
-            setup.ensure(self.root, 'exporter-drafters', offline=True)
-        setup.ensure(self.root, 'exporter-drafters', offline=False)
-        self.assertNotEqual((self.root / 'exporter-drafters').resolve(), stock)
-        self.assertEqual((self.root / 'exporter').resolve(), stock)
-        setup.ensure(self.root, 'exporter-drafters', offline=True)
+            setup.ensure(self.root, DRAFTER_EXPORTER, offline=True)
+        setup.ensure(self.root, DRAFTER_EXPORTER, offline=False)
+        self.assertNotEqual((self.root / DRAFTER_EXPORTER).resolve(), stock)
+        self.assertEqual((self.root / DEFAULT_EXPORTER).resolve(), stock)
+        setup.ensure(self.root, DRAFTER_EXPORTER, offline=True)
         self.assertEqual(self.build.call_count, 2)
-
-    def test_kernel_tree_rejects_redirects_and_modified_payloads_before_activation(self):
-        import hashlib
-
-        source = self.root.parent / 'source'
-        source.mkdir()
-        payload = source / 'kernel.c'
-        payload.write_bytes(b'original')
-        expected = hashlib.sha256(b'kernel.c\0' + hashlib.sha256(b'original').digest()).hexdigest()
-        setup._verify_kernels(source, expected)
-        payload.write_bytes(b'modified')
-        with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
-            setup._verify_kernels(source, expected)
-        target = self.root.parent / 'outside'
-        target.write_bytes(b'original')
-        payload.unlink()
-        payload.symlink_to(target)
-        with self.assertRaisesRegex(RuntimeError, 'symlink'):
-            setup._verify_kernels(source, expected)
 
     def test_retry_reclaims_only_its_interrupted_builds(self):
         def interrupt(stage, lock_fd, component):
@@ -104,9 +88,9 @@ class SetupTest(unittest.TestCase):
             os.kill(os.getpid(), sig)
 
         self.build.side_effect = self.provide_exporter
-        setup.ensure(self.root, 'exporter', offline=False)
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
         previous = self.root / 'previous'
-        (self.root / 'exporter').rename(previous)
+        (self.root / DEFAULT_EXPORTER).rename(previous)
         unrelated = self.root / 'build-other'
         unrelated.mkdir()
         (unrelated / 'keep').touch()
@@ -116,7 +100,7 @@ class SetupTest(unittest.TestCase):
                 try:
                     signal.signal(signal.SIGHUP, signal.SIG_DFL)
                     self.build.side_effect = interrupt
-                    setup.ensure(self.root, 'exporter', offline=False)
+                    setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
                 finally:
                     os._exit(1)
             self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -sig)
@@ -128,34 +112,12 @@ class SetupTest(unittest.TestCase):
                 outside = self.root.parent / 'moved'
                 stages[0].rename(outside)
                 stages[0].symlink_to(outside)
-        setup.ensure(self.root, 'exporter', offline=False)
+        setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
         self.assertFalse(stages[0].exists())
         self.assertTrue((outside / 'partial').is_file())
         self.assertTrue((unrelated / 'keep').exists())
         self.assertTrue((previous / 'venv/bin/ignition').is_file())
-        self.assertTrue((self.root / 'exporter/venv/bin/ignition').is_file())
-
-    def test_runtime_only_publishes_a_matching_release_and_needs_no_compiler(self):
-        def download(stage):
-            cli = stage / 'flare/flare'
-            cli.parent.mkdir()
-            cli.write_text(f'#!/bin/sh\necho flare {reported}\n')
-            cli.chmod(0o700)
-            return cli
-
-        self.download.side_effect = download
-        reported = '0.0.0'
-        with self.assertRaisesRegex(RuntimeError, 'version'):
-            setup.ensure(self.root, 'runtime', offline=False)
-        self.assertFalse((self.root / 'flare').exists())
-        reported = '0.7.5'
-        setup.ensure(self.root, 'runtime', offline=False)
-        setup.ensure(self.root, 'runtime', offline=True)
-        self.assertEqual(self.download.call_count, 2)
-        self.prereqs.assert_not_called()
-        self.build.assert_not_called()
-        self.assertTrue(os.access(self.root / 'flare/flare', os.X_OK))
-        self.assertIn('flare 0.7.5', (self.root / 'flare/flare').read_text())
+        self.assertTrue((self.root / DEFAULT_EXPORTER / 'venv/bin/ignition').is_file())
 
     @staticmethod
     def provide_vision_runtime(binary, *, version='0.0.0', vision='--vision-attachment-cache-entries',
@@ -173,9 +135,9 @@ esac
         return binary
 
     def test_vision_runtime_can_be_reused_offline_without_build_tools(self):
-        def build(stage, lock_fd):
+        def build(stage, lock_fd, release):
             (stage / 'scratch').touch()
-            return self.provide_vision_runtime(stage / 'flare')
+            return self.provide_vision_runtime(stage / 'flare', version=release)
 
         component = 'runtime-0.7.11-vision'
         with patch.object(setup, 'build_vision_runtime', side_effect=build):
@@ -186,7 +148,7 @@ esac
         with patch.object(setup, 'build_vision_runtime', side_effect=AssertionError('offline build')):
             setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_called_once()
-        self.download.assert_not_called()
+        self.rust.assert_not_called()
         self.build.assert_not_called()
 
     def test_vision_runtime_rejects_incompatible_or_damaged_installations(self):
@@ -209,7 +171,7 @@ esac
                     setup.ensure(self.root, 'runtime-0.7.11-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
-        self.download.assert_not_called()
+        self.rust.assert_not_called()
 
     def test_vision_runtime_does_not_publish_a_failed_or_incompatible_build(self):
         self.root.mkdir(mode=0o700)
@@ -219,7 +181,7 @@ esac
         component = 'runtime-0.7.11-vision'
         target = self.root / 'flare-0.7.11-vision'
 
-        def build(stage, lock_fd):
+        def build(stage, lock_fd, release):
             binary = self.provide_vision_runtime(stage / 'flare', vision='--vision-embedding-cache-entries')
             if command_fails:
                 raise subprocess.CalledProcessError(1, ['cargo', 'build'])
@@ -305,7 +267,7 @@ esac
     def test_vision_runtime_retry_reclaims_an_interrupted_build(self):
         component = 'runtime-0.7.11-vision'
 
-        def interrupt(stage, lock_fd):
+        def interrupt(stage, lock_fd, release):
             (stage / 'partial').touch()
             raise KeyboardInterrupt
 
@@ -317,7 +279,7 @@ esac
         unrelated = self.root / 'build-external'
         unrelated.mkdir()
         with patch.object(setup, 'build_vision_runtime',
-                          side_effect=lambda stage, fd: self.provide_vision_runtime(stage / 'flare', version='0.7.11')):
+                          side_effect=lambda stage, fd, release: self.provide_vision_runtime(stage / 'flare', version=release)):
             setup.ensure(self.root, component, offline=False)
         self.assertFalse(stage.exists())
         self.assertTrue(unrelated.is_dir())
@@ -328,22 +290,22 @@ esac
         with (self.root / 'setup.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(RuntimeError, 'already running'):
-                setup.ensure(self.root, 'runtime', offline=False)
-        self.download.assert_not_called()
+                setup.ensure(self.root, RUNTIME, offline=False)
+        self.rust.assert_not_called()
 
     def test_shared_writable_install_root_is_not_used(self):
         self.root.mkdir()
         self.root.chmod(0o777)
         with self.assertRaisesRegex(RuntimeError, 'private'):
-            setup.ensure(self.root, 'runtime', offline=False)
-        self.download.assert_not_called()
+            setup.ensure(self.root, RUNTIME, offline=False)
+        self.rust.assert_not_called()
 
     def test_group_writable_work_directory_explains_how_to_secure_it(self):
         self.root.parent.chmod(0o775)
         with self.assertRaisesRegex(RuntimeError, 'chmod go-w work'):
-            setup.ensure(self.root, 'runtime', offline=False)
+            setup.ensure(self.root, RUNTIME, offline=False)
         self.assertFalse(self.root.exists())
-        self.download.assert_not_called()
+        self.rust.assert_not_called()
 
     def test_locally_modified_patch_blocks_build_before_downloading(self):
         with patch.object(setup, 'PROJECT', self.root.parent.parent):
@@ -351,6 +313,81 @@ esac
             patches.mkdir()
             (patches / 'hyperflare-prepare-deps.patch').write_bytes(b'not the pinned patch')
             with self.assertRaisesRegex(RuntimeError, 'SHA-256'):
-                setup.ensure(self.root, 'exporter', offline=False)
+                setup.ensure(self.root, DEFAULT_EXPORTER, offline=False)
         self.prereqs.assert_not_called()
         self.build.assert_not_called()
+
+
+class ReleaseSetupTest(unittest.TestCase):
+    def setUp(self):
+        self.checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.checkout / 'work' / 'spark-0.7.5'
+        self.enterContext(patch.object(setup, 'check_host'))
+        self.enterContext(patch.object(setup, 'ensure_prerequisites'))
+        self.enterContext(patch.object(setup, 'install_build_tools'))
+        self.enterContext(patch.object(setup, 'install_rust'))
+
+    def test_shell_and_installer_release_pins_agree(self):
+        config = setup.PROJECT / 'scripts/config.sh'
+        releases = subprocess.check_output(
+            ['bash', '-euc', 'source "$1" start; printf "%s\\n" "$latest_release" "${pinned_releases[@]}"',
+             'bash', str(config)], cwd=self.checkout, env={'HOME': str(self.checkout), 'PATH': os.defpath}, text=True,
+        ).splitlines()
+        latest, *pinned = releases
+        self.assertEqual(latest, setup.LATEST)
+        self.assertCountEqual(pinned, setup.RELEASES)
+
+    def test_all_pinned_exporter_inputs_exist_and_match_their_digests(self):
+        for name, digest in setup.INPUTS.items():
+            with self.subTest(name=name):
+                path = setup.PROJECT / name
+                self.assertTrue(path.is_file(), path)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+    def test_exporter_installs_from_release_pins_with_the_ordered_variant_stack(self):
+        ignition_patches = ('hyperflare-prepare-deps.patch', 'hyperflare-no-gpu-kv-codec.patch',
+                            'hyperflare-forward-cache-python.patch')
+
+        def build_command(command, *, cwd, **options):
+            if command[:3] == ('git', 'init', '-q'):
+                (cwd / command[3]).mkdir()
+            if command[1:2] == ('sync',):
+                SetupTest.provide_exporter(cwd, None, None)
+
+        for release, (runtime_rev, recipes_rev) in setup.RELEASES.items():
+            for variant, recipe_patches in setup.VARIANTS.items():
+                with self.subTest(release=release, variant=variant):
+                    component = f'exporter-{release}-{variant}'
+                    with patch.object(setup.subprocess, 'run', side_effect=build_command) as run:
+                        setup.ensure(self.root, component, offline=False)
+                        commands = [args[0] for args, _ in run.call_args_list]
+                        run.reset_mock()
+                        setup.ensure(self.root, component, offline=True)
+                        run.assert_not_called()
+                    self.assertTrue((self.root / component / 'venv/bin/ignition').is_file())
+                    fetches = [(cmd[2], *cmd[-2:]) for cmd in commands if cmd[:2] == ('git', '-C') and cmd[3] == 'fetch']
+                    self.assertEqual(fetches, [
+                        ('hyperflare', 'https://github.com/NVIDIA/hyperflare-inference.git', runtime_rev),
+                        ('recipes', 'https://github.com/local-inference-lab/hyperflare-recipes.git', recipes_rev),
+                    ])
+                    applied = [(cmd[2], Path(cmd[-1]).name) for cmd in commands if cmd[:2] == ('git', '-C') and cmd[3] == 'apply']
+                    self.assertEqual(applied, [('hyperflare', p) for p in ignition_patches] +
+                                     [('recipes', Path(p).name) for p in recipe_patches])
+
+    def test_first_failed_patch_aborts_build_without_publishing_tools(self):
+        for component, directory, patch_name in (
+            (DEFAULT_EXPORTER, DEFAULT_EXPORTER, 'hyperflare-qwen4-079-base.patch'),
+            (RUNTIME, 'flare-0.7.11-vision', 'hyperflare-vision-embeddings.patch'),
+        ):
+            with self.subTest(component=component):
+                def reject_patch(command, **options):
+                    if command[:2] == ('git', '-C') and command[3] == 'apply' and Path(command[-1]).name == patch_name:
+                        raise subprocess.CalledProcessError(1, command)
+
+                with patch.object(setup.subprocess, 'run', side_effect=reject_patch) as run:
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        setup.ensure(self.root, component, offline=False)
+                self.assertEqual(run.call_args.args[0], failure.exception.cmd)
+                self.assertEqual(Path(failure.exception.cmd[-1]).name, patch_name)
+                self.assertFalse((self.root / directory).exists())
+                self.assertEqual(list(self.root.glob('build-*')), [])

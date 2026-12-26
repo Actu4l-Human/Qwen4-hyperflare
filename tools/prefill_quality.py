@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Held-out quality of one prefill build setting, receipted so PREFILL_KERNELS=exact and =fast can be compared.
+"""Compare held-out quality for two prefill builds labeled exact and fast.
 
   tools/prefill_quality.py --profile exact --build BUILD --receipt EXACT.json
   tools/prefill_quality.py --profile fast  --build BUILD --receipt FAST.json --compare EXACT.json
@@ -11,7 +11,7 @@ Use --ledger-sweep instead for the same paired comparison across fixture seeds, 
 Run each on a fresh, dedicated server: one stream, 262,144-token window, vision on, PDF=1 and PROMPT_CACHE_GIB=0.
 To reproduce the published comparison, set DRAFTS=dflash2 explicitly on both launches; one lane now defaults to MTP.
 Requests are greedy. Keep the same drafter on both runs: the tool checks whether drafts were used, not which
-one ran. --profile labels the operator's PREFILL_KERNELS setting; --build must name the same image for both runs.
+one ran. --profile labels the two builds; --build must name the same image for both runs.
 The suite (tools/quality_cases.py) has fixed seeds and objective graders: SELECT statements run in a read-only
 SQLite sandbox, JSON and tool calls are checked by type, long-context cases bury facts in seeded prose, and
 image and PDF cases ask for values that no other check uses. No receipt holds generated text.
@@ -353,7 +353,7 @@ def print_report(status, report):
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    p.add_argument('--profile', choices=PROFILES, required=True, help="the operator's label for the server's PREFILL_KERNELS")
+    p.add_argument('--profile', choices=PROFILES, required=True, help='label this run as the reference or candidate')
     p.add_argument('--build', required=True, help='the image build ID; the exact and fast runs must name the same one')
     p.add_argument('--max-tokens', type=int, help='replace all per-case reply budgets, identically on both servers')
     suite = p.add_mutually_exclusive_group()

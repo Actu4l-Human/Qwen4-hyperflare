@@ -13,6 +13,8 @@ import time
 import tomllib
 import unittest
 
+import qwen4_setup as setup
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Only the external executable is substituted. Use a real listener, PID and signals.
@@ -34,29 +36,21 @@ if a[0] == 'inspect':
                       'preparation': {'reproduction_args': json.loads(os.getenv('PREP_FLAGS', 'null'))}}))
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert 'HF_TOKEN' not in os.environ
-version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
-new_runtime = version in ('0.7.7', '0.7.9', '0.7.11') or bool(os.getenv('MODERN_SOURCE_BUILD'))
-legacy = ('--mtp-max-verification-token-budget', '--mtp-adaptive-verification-alpha')
+version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.11')
 if a == ['--version']:
     print(f'flare {version}')
     sys.exit(0)
 assert a[0] == 'run'
-hidden_cost = new_runtime or bool(os.getenv('HIDDEN_COST_SUPPORT'))
 if a[-1] == '--help':
-    if a[1:-1] and (a[1:-1] != ['--no-scheduler-cost-cache'] or os.getenv('NO_SCHEDULER_SUPPORT')):
+    if a[1:-1] and (a[1:-1] != ['--no-scheduler-cost-cache'] or os.getenv('NO_COST_OPT_OUT')):
         sys.exit(2)
     if not os.getenv('NO_SCHEDULER_SUPPORT'):
         print('      --scheduler-policy <MODE>')
-        if not hidden_cost:
-            print('      --no-scheduler-cost-cache')
-    if not new_runtime:
-        for flag in legacy:
-            print(f'      {flag} <VALUE>')
+    if retired := os.getenv('RETIRED_SERVING_FLAG'):
+        print(f'      {retired} <VALUE>')
     if not os.getenv('NO_PREFIX_DISK'):
         for suffix in ('disk', 'memory', 'max-age', 'disk-limit'):
             print('      --prefix-cache-' + suffix + ' <VALUE>')
-    if os.getenv('SHARED_CUTS'):
-        print('      --shared-prefix-checkpoints')
     if os.getenv('VISION_ROWS') == 'multi':
         print('      --vision-attachment-cache-entries <N>')
     elif os.getenv('VISION_ROWS'):
@@ -64,8 +58,8 @@ if a[-1] == '--help':
     if os.getenv('COALESCE_SUPPORT'):
         print('      --scheduler-prefix-coalesce-max-wait-ms <MS>')
     sys.exit(0)
-if new_runtime:
-    assert not any(flag in a for flag in legacy)
+assert '--mtp-max-verification-token-budget' not in a
+assert '--mtp-adaptive-verification-alpha' not in a
 if '--vision-attachment-cache-entries' in a:
     assert os.getenv('FLARE_VISION_PACK_PAIRS') == os.getenv('EXPECTED_PAIRING', '0')
 arg = lambda flag: a[a.index(flag) + 1]
@@ -289,18 +283,18 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 
     def test_dflash_profile_never_reuses_an_mtp_export(self):
         self.state.mkdir(mode=0o700)
-        (self.state / 'core.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-0.7.11.path').write_text(str(self.core) + '\n')
         env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2')
         self.invoke('--dry-run', ok=False, **env)
         other = self.root / 'dflash model.safetensors'
-        (self.state / 'core-dflash2.path').write_text(str(other) + '\n')
+        (self.state / 'core-dflash2-0.7.11.path').write_text(str(other) + '\n')
         out = self.invoke('--dry-run', FLARE_TRUST_STORE=str(self.root / 'trust.toml'), **env)
         inspect, run = map(shlex.split, out.splitlines())
         for cmd in (inspect, run):
             self.assertEqual(cmd[2], str(other))
             self.assertEqual(cmd[cmd.index('--trust-store') + 1], str(self.root / 'trust.toml'))
-        self.assertEqual(run[run.index('--mtp-max-verification-token-budget') + 1], '7')
-        self.assertEqual(run[run.index('--mtp-adaptive-verification-alpha') + 1], '1.5')
+        self.assertNotIn('--mtp-max-verification-token-budget', run)
+        self.assertNotIn('--mtp-adaptive-verification-alpha', run)
         self.assertEqual(run[run.index('--embedding-table-storage') + 1], 'ram')
         self.invoke('--dry-run', '--parallel', '2', ok=False, **env)
         self.invoke('--dry-run', ok=False, FLARE_PROFILE='unknown')
@@ -308,8 +302,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
     def test_dflash_parallel_override_uses_batch_core_and_shared_budget(self):
         self.state.mkdir(mode=0o700)
         batch = self.root / 'multi-lane.safetensors'
-        (self.state / 'core-dflash2-batch.path').write_text(str(batch) + '\n')
-        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-0.7.11-batch.path').write_text(str(batch) + '\n')
+        (self.state / 'core-dflash2-0.7.11.path').write_text(str(self.core) + '\n')
         env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2')
         for lanes in ('2', '4', '8'):
             out = self.invoke('--dry-run', '--parallel', lanes, PARALLEL='1', **env)
@@ -326,41 +320,24 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         (self.root / '.env').write_text('FLARE_PROFILE=dflash2-head\nDFLASH_DRAFTER=agent-v1\n'
                                        'PREFILL_CHUNK_SIZE=8192\nB12X_DYNAMIC_DETERMINISTIC_OUTPUT=1\n')
         env = dict(FLARE_CORE='', PREPARE='0', PARALLEL='1')
-        (self.state / 'core-dflash2-head-batch.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-head-0.7.11-batch.path').write_text(str(self.core) + '\n')
         self.invoke('--dry-run', '--parallel', '4', ok=False, **env)
-        marker = self.state / 'core-dflash2-head-agent-v1-p8192-deterministic-batch.path'
+        marker = self.state / 'core-dflash2-head-agent-v1-0.7.11-p8192-deterministic-batch.path'
         marker.write_text(str(self.root / 'alternate core') + '\n')
         run = shlex.split(self.invoke('--dry-run', '--parallel', '4', **env).splitlines()[-1])
         self.assertEqual(run[2], str(self.root / 'alternate core'))
         self.assertNotIn('--mtp-max-verification-token-budget', run)
         self.invoke('--dry-run', ok=False, **env)
 
-    def test_verification_schedule_preserves_capacity_and_requires_restart(self):
-        (self.root / '.env').write_text('FLARE_PROFILE=dflash2-mxfp8\nDFLASH_ALPHA=1:1.5,2:1.5,4:1.0,8:0.8\n')
-        cmd = shlex.split(self.invoke('--dry-run', '--parallel', '8').splitlines()[-1])
-        self.assertEqual(cmd[cmd.index('--mtp-adaptive-verification-alpha') + 1], '1:1.5,2:1.5,4:1.0,8:0.8')
-        self.assertNotIn('--mtp-max-verification-token-budget', cmd)
-        self.addCleanup(self.invoke, stop=True)
-        self.invoke()
-        original = self.record.read_bytes()
-        self.invoke(ok=False, DFLASH_ALPHA='0.8', errors=('restart',))
-        for invalid in ('0', '-1', 'inf', 'nan', '1:1.2,1:1', '4:1,2:2', '0:1', '1:0', '2:', '1,2:1', '1:1,'):
-            with self.subTest(invalid=invalid):
-                self.invoke('restart', ok=False, DFLASH_ALPHA=invalid, errors=('DFLASH_ALPHA',))
-                self.assertEqual(self.record.read_bytes(), original)
-        self.invoke('restart', DFLASH_ALPHA='0.8')
-        cmd = json.loads(self.record.read_bytes())['command']
-        self.assertEqual(cmd[cmd.index('--mtp-adaptive-verification-alpha') + 1], '0.8')
-
     def test_packed_marker_follows_cli_lanes_and_never_substitutes_singleton_graphs(self):
         self.state.mkdir(mode=0o700)
         env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2', PARALLEL='1')
         (self.root / '.env').write_text('PACKED_PREFILL=1\n')
-        (self.state / 'core-dflash2-batch.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-0.7.11-batch.path').write_text(str(self.core) + '\n')
         self.invoke('--dry-run', ok=False, errors=('PACKED_PREFILL',), **env)
         self.invoke('--dry-run', '--parallel', '8', ok=False, **env)
         packed = self.root / 'packed'
-        (self.state / 'core-dflash2-batch-packed.path').write_text(str(packed) + '\n')
+        (self.state / 'core-dflash2-0.7.11-batch-packed.path').write_text(str(packed) + '\n')
         launch = self.invoke('--dry-run', '--parallel', '8', **env)
         self.assertEqual(shlex.split(launch.splitlines()[-1])[2], str(packed))
         self.invoke('--dry-run', '--parallel', '8', ok=False, PACKED_PREFILL='0',
@@ -373,10 +350,10 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                    DFLASH_DRAFTER='radixark', PACKED_PREFILL='0')
         batch = self.root / 'one-vision-slot.safetensors'
         media = self.root / 'four-vision-slots.safetensors'
-        (self.state / 'core-dflash2-mxfp8.path').write_text(str(self.core) + '\n')
-        (self.state / 'core-dflash2-mxfp8-batch.path').write_text(str(batch) + '\n')
+        (self.state / 'core-dflash2-mxfp8-0.7.11.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-mxfp8-0.7.11-batch.path').write_text(str(batch) + '\n')
         self.invoke('--dry-run', '--parallel', '8', ok=False, **env)
-        (self.state / 'core-dflash2-mxfp8-batch-images4.path').write_text(str(media) + '\n')
+        (self.state / 'core-dflash2-mxfp8-0.7.11-batch-images4.path').write_text(str(media) + '\n')
         for lanes, override, expected in [('8', {}, media), ('8', {'DFLASH_IMAGE_SLOTS': '1'}, batch),
                                            ('1', {}, self.core)]:
             with self.subTest(lanes=lanes, override=override):
@@ -388,7 +365,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         args = dict(FLARE_PROFILE='dflash2', PARALLEL='8', FLARE_CORE='', PREFILL_CHUNK_SIZE='512')
         self.invoke('--dry-run', ok=False, **args, errors=('512',))
         plan = self.invoke('--dry-run', '--parallel', '1', **args)
-        self.assertIn('core-dflash2-p512.path', plan)
+        self.assertIn('core-dflash2-0.7.11-p512.path', plan)
         self.assertIn('--prefill-chunk-size 512', plan)
 
     def test_alternate_target_and_embedding_must_match_before_restart(self):
@@ -426,87 +403,65 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.addCleanup(self.invoke, stop=True)
         self.invoke()
         original = self.record.read_bytes()
-        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', VISION_EMBEDDING_CACHE_ENTRIES='8')
-        old, new = '--vision-embedding-cache-entries', '--vision-attachment-cache-entries'
-        # A custom binary declares its release; the attachment cache exists only on 0.7.11.
-        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi', FIXTURE_FLARE_VERSION='0.7.11',
-                    PREP_FLAGS=json.dumps([new, '8']), ok=False, errors=('FLARE_VERSION=0.7.11',))
-        self.assertEqual(self.record.read_bytes(), original)
-        for enabled, binary, core, required in (
-                ('1', 'single', new, new), ('0', 'multi', old, old),
-                ('1', 'multi', old, new), ('0', 'single', new, old)):
-            release = dict(FLARE_VERSION='0.7.11', FIXTURE_FLARE_VERSION='0.7.11') if enabled == '1' else dict(
-                FIXTURE_FLARE_VERSION='0.7.9')
-            self.invoke('restart', **options, **release, VISION_MULTI_IMAGE=enabled, VISION_ROWS=binary,
-                        PREP_FLAGS=json.dumps([core, '8']), ok=False, errors=(required,))
-            self.assertEqual(self.record.read_bytes(), original)
-        options['FLARE_VERSION'] = '0.7.11'
-        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi', FIXTURE_FLARE_VERSION='0.7.9',
-                    PREP_FLAGS=json.dumps([new, '8']), ok=False, errors=('Flare 0.7.11 binary',))
-        self.assertEqual(self.record.read_bytes(), original)
-        options['FIXTURE_FLARE_VERSION'] = '0.7.11'
-        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi',
-                    PREP_FLAGS=json.dumps([new, '8']))
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8')
+        new = '--vision-attachment-cache-entries'
+        for binary, core in (('single', [new, '8']), ('multi', ['--vision-embedding-cache-entries', '8']),
+                             ('multi', [new, '4'])):
+            with self.subTest(binary=binary, core=core):
+                self.invoke('restart', **options, VISION_ROWS=binary, PREP_FLAGS=json.dumps(core),
+                            ok=False, errors=(new,))
+                self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', **options, VISION_ROWS='multi', PREP_FLAGS=json.dumps([new, '8']))
         self.assertIn(new, json.loads(self.record.read_text())['command'])
         record = self.record.read_bytes()
-        self.invoke(**options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi')
+        self.invoke(**options, VISION_ROWS='multi')
         self.assertEqual(self.record.read_bytes(), record)
-        self.invoke(**options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi', FLARE_VISION_PACK_PAIRS='1',
+        self.invoke(**options, VISION_ROWS='multi', FLARE_VISION_PACK_PAIRS='1',
                     ok=False, errors=('restart',))
         self.assertEqual(self.record.read_bytes(), record)
-        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi',
-                    FLARE_VISION_PACK_PAIRS='1', EXPECTED_PAIRING='1', PREP_FLAGS=json.dumps([new, '8']))
+        self.invoke('restart', **options, VISION_ROWS='multi', FLARE_VISION_PACK_PAIRS='1',
+                    EXPECTED_PAIRING='1', PREP_FLAGS=json.dumps([new, '8']))
         self.assertNotEqual(json.loads(record)['pid'], json.loads(self.record.read_bytes())['pid'])
 
     def test_patched_kernel_build_cannot_be_selected_with_a_stock_override(self):
         self.addCleanup(self.invoke, stop=True)
         self.invoke()
         original = self.record.read_bytes()
-        for kind in ('grouped-qsa', 'mse-head', 'compact-verify', 'sorted-head'):
+        for kind in ('compact-verify', 'sorted-head'):
             self.invoke('restart', QWEN4_EXPERIMENT=kind, FLARE_PROFILE='dflash2-mxfp8',
                         ok=False, errors=('FLARE_CORE',))
         self.assertEqual(self.record.read_bytes(), original)
 
-    def test_pdl_requires_dependency_readback_before_replacing_a_server(self):
-        self.addCleanup(self.invoke, stop=True)
-        self.invoke()
-        original = self.record.read_bytes()
-        options = dict(FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='pdl')
-        self.invoke('restart', **options, PREP_FLAGS='["--qwen4-pdl"]', ok=False, errors=('0.7.7',))
-        self.invoke('restart', **options, FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.9',
-                    PREP_FLAGS='[]', ok=False, errors=('--qwen4-pdl',))
-        self.assertEqual(self.record.read_bytes(), original)
-
     def test_dflash_batch_cold_launch_checks_capacity_before_replacing_single_core(self):
         self.state.mkdir(mode=0o700)
-        single = self.state / 'core-dflash2.path'
+        single = self.state / 'core-dflash2-0.7.11.path'
         single.write_text(str(self.core) + '\n')
         activity = self.configure_prepare()
         self.env.update(FLARE_CORE='', FLARE_PROFILE='dflash2')
         self.invoke('--parallel', '4', ok=False, errors=('capacity',))
         self.assertEqual(activity.read_text(), 'export\n')
         self.assertEqual(single.read_text(), str(self.core) + '\n')
-        self.assertEqual((self.state / 'core-dflash2-batch.path').read_text().strip(),
+        self.assertEqual((self.state / 'core-dflash2-0.7.11-batch.path').read_text().strip(),
                          str(self.root / 'export/model.safetensors'))
         self.assertFalse(self.record.exists())
 
-    def test_legacy_mxfp8_export_does_not_shadow_original_weights(self):
+    def test_mxfp8_export_does_not_shadow_original_weights(self):
         self.state.mkdir(mode=0o700)
-        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-0.7.11.path').write_text(str(self.core) + '\n')
         env = dict(FLARE_CORE='', PREPARE='0', FLARE_PROFILE='dflash2-mxfp8',
                    DFLASH_DRAFTER='radixark', PACKED_PREFILL='0', DFLASH_IMAGE_SLOTS='1')
         self.invoke('--dry-run', ok=False, **env)
         target = self.root / 'fast model.safetensors'
-        (self.state / 'core-dflash2-mxfp8.path').write_text(str(target) + '\n')
+        (self.state / 'core-dflash2-mxfp8-0.7.11.path').write_text(str(target) + '\n')
         out = self.invoke('--dry-run', **env)
         run = shlex.split(out.splitlines()[-1])
         self.assertEqual(run[2], str(target))
         self.assertIn('--verify-weights', run)
         self.assertEqual(run[run.index('--embedding-table-storage') + 1], 'ram')
-        (self.state / 'core-dflash2-batch.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-0.7.11-batch.path').write_text(str(self.core) + '\n')
         self.invoke('--dry-run', '--parallel', '2', ok=False, **env)
         batch = self.root / 'fast batch.safetensors'
-        (self.state / 'core-dflash2-mxfp8-batch.path').write_text(str(batch) + '\n')
+        (self.state / 'core-dflash2-mxfp8-0.7.11-batch.path').write_text(str(batch) + '\n')
         out = self.invoke('--dry-run', '--parallel', '8', **env)
         run = shlex.split(out.splitlines()[-1])
         self.assertEqual(run[2], str(batch))
@@ -516,7 +471,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 
     def test_table_read_ahead_cannot_block_launch_on_a_nonregular_companion(self):
         self.state.mkdir(mode=0o700)
-        (self.state / 'core-dflash2.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-dflash2-0.7.11.path').write_text(str(self.core) + '\n')
         weights = self.core.parent / 'weights'
         weights.mkdir()
         os.mkfifo(weights / 'engram-0-weights.safetensors')
@@ -538,23 +493,20 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 for cmd in (args, run):
                     self.assertEqual(cmd[cmd.index('--max-concurrency') + 1], lanes)
                 self.assertEqual(args[args.index('--dflash2-drafter') + 1], 'dari')
-                alpha = run[run.index('--mtp-adaptive-verification-alpha') + 1]
                 if lanes == '1':
                     self.assertNotIn('--packed-prefill', args)
                     self.assertNotIn('--image-concurrency', args)
-                    self.assertIn('core-dflash2-mxfp8-dari.path', run[2])
-                    self.assertIn('--mtp-max-verification-token-budget', run)
-                    self.assertEqual(alpha, '1.5')
+                    self.assertIn('core-dflash2-mxfp8-dari-0.7.11.path', run[2])
                 else:
                     self.assertIn('--packed-prefill', args)
                     self.assertEqual(args[args.index('--image-concurrency') + 1], '2')
-                    self.assertIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', run[2])
-                    self.assertNotIn('--mtp-max-verification-token-budget', run)
-                    self.assertEqual(alpha, '1:1.5,2:1.5,4:1.0,8:0.8')
+                    self.assertIn('core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path', run[2])
+                self.assertNotIn('--mtp-max-verification-token-budget', run)
+                self.assertNotIn('--mtp-adaptive-verification-alpha', run)
                 self.assertNotIn('--scheduler-prefix-coalesce-max-wait-ms', run)
         self.assertFalse(self.state.exists())
 
-    def test_automatic_cache_respects_effective_lanes_manual_paths_and_stock_rollback(self):
+    def test_automatic_cache_respects_effective_lanes_and_manual_paths(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='1')
         flag = '--vision-attachment-cache-entries'
         for template in (False, True):
@@ -582,14 +534,12 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     self.assertNotIn('--mtp-adaptive-verification-alpha', run)
                     self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'))
         self.env['PARALLEL'] = '8'
-        stock, uncached = 'core-dflash2-mxfp8-dari-batch-packed-images2.path', \
-            'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'
-        for override, record in ((dict(FLARE_BIN='/manual/flare'), stock), (dict(IGNITION_BIN='/manual/ignition'), stock),
-                                 (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), uncached), (dict(FLARE_VERSION='0.7.5'), stock)):
+        for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
+                         dict(VISION_EMBEDDING_CACHE_ENTRIES='0')):
             with self.subTest(override=override):
                 plan = self.invoke('--dry-run', **override)
                 self.assertNotIn(flag, plan)
-                self.assertIn(record, plan)
+                self.assertIn('core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path', plan)
         plan = self.invoke('--dry-run', '--core', str(self.core))
         self.assertNotIn(flag, plan)
         self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(self.core))
@@ -609,7 +559,6 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 
         for profile in (dict(PARALLEL='8'), dict(PARALLEL='1'),
                         dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0'),
-                        dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0', FLARE_PRESET='agent'),
                         dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='16', VISION_MULTI_IMAGE='1')):
             with self.subTest(profile=profile):
                 self.assertEqual(plan(**profile, **network), plan(**profile))
@@ -631,15 +580,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         run = shlex.split(plan.splitlines()[-1])
         self.assertIn('core-dflash2-mxfp8-dari-0.7.11-bf12.path', run[2])
         self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'), run[0])
-        # The BF12 head exists only in the newest exporter; never pair it with the 0.7.5 runtime.
-        self.invoke('--dry-run', TARGET_HEAD_QUANTIZATION='bf12', FLARE_VERSION='0.7.5', ok=False,
-                    errors=('TARGET_HEAD_QUANTIZATION=bf12 requires Hyperflare 0.7.11',))
         self.assertFalse((self.root / 'work').exists())
 
-    def test_attachment_cache_rejects_unavailable_kernel_profile(self):
-        self.invoke('--dry-run', FLARE_BIN='', FLARE_CORE='', PARALLEL='8',
-                    VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8',
-                    B12X_PROFILE='gb10-dec19', ok=False, errors=('B12X_PROFILE',))
     def test_packing_in_dotenv_is_runtime_only_when_switching_to_one_lane(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
         (self.root / '.env').write_text('FLARE_VISION_PACK_PAIRS=1\n')
@@ -654,7 +596,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     errors=('FLARE_VISION_PACK_PAIRS',))
         self.invoke('--dry-run', FLARE_VISION_PACK_PAIRS='always', ok=False, errors=('FLARE_VISION_PACK_PAIRS',))
 
-    def test_old_stock_record_is_served_only_by_its_own_release(self):
+    def test_untagged_records_are_not_reused_or_removed(self):
         self.state.mkdir(mode=0o700)
         stock = self.state / 'core-dflash2-mxfp8-dari-batch-packed-images2.path'
         stock.write_text(str(self.core) + '\n')
@@ -662,74 +604,186 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.invoke('--dry-run', ok=False, errors=('no prepared core',))
         # Turning the image cache off keeps the release, so the 0.7.5 core still has no 0.7.11 runtime.
         self.invoke('--dry-run', VISION_EMBEDDING_CACHE_ENTRIES='0', ok=False, errors=('no prepared core',))
-        run = shlex.split(self.invoke('--dry-run', FLARE_VERSION='0.7.5').splitlines()[-1])
-        self.assertEqual(run[2], str(self.core))
-        self.assertTrue(run[0].endswith('/work/spark-0.7.5/flare/flare'), run[0])
+        tagged = self.root / 'tagged core.safetensors'
+        (self.state / 'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path').write_text(str(tagged) + '\n')
+        plan = self.invoke('--dry-run', VISION_EMBEDDING_CACHE_ENTRIES='0')
+        self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(tagged))
         self.assertEqual(stock.read_text(), str(self.core) + '\n')
 
-    def test_one_release_builds_the_exporter_the_runtime_and_the_record(self):
+    def test_one_release_builds_every_exporter_variant_runtime_and_record(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
-        new, multi, bf12 = 'flare-0.7.11-vision', 'exporter-0.7.11-multi-vision', 'exporter-0.7.11-bf12'
         cases = (
-            ({}, (), '0.7.11', multi, new, 'core-dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2.path'),
-            (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), (), '0.7.11', multi, new,
-             'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'),
-            ({}, ('--parallel', '1'), '0.7.11', multi, new, 'core-dflash2-mxfp8-dari-0.7.11.path'),
-            (dict(TARGET_HEAD_QUANTIZATION='bf12'), (), '0.7.11', bf12, new,
-             'core-dflash2-mxfp8-dari-multi-vision8-0.7.11-bf12-batch-packed-images2.path'),
-            (dict(TARGET_HEAD_QUANTIZATION='bf12', VISION_EMBEDDING_CACHE_ENTRIES='0'), (), '0.7.11', bf12, new,
-             'core-dflash2-mxfp8-dari-0.7.11-bf12-batch-packed-images2.path'),
-            (dict(TARGET_HEAD_QUANTIZATION='bf12', FLARE_PROFILE='dflash2'), (), '0.7.11', bf12, new,
-             'core-dflash2-0.7.11-bf12-batch.path'),
-            (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), ('--preset', 'agent'), '0.7.11', multi, new,
-             'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'),
-            (dict(FLARE_VERSION='0.7.11', VISION_EMBEDDING_CACHE_ENTRIES='0'), (), '0.7.11', multi, new,
-             'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'),
-            (dict(FLARE_VERSION='0.7.5'), (), '0.7.5', 'exporter-packed', 'flare',
-             'core-dflash2-mxfp8-dari-batch-packed-images2.path'),
-            (dict(FLARE_PROFILE='dflash2'), (), '0.7.5', 'exporter', 'flare', 'core-dflash2-batch.path'),
-            (dict(FLARE_PROFILE='mtp', PARALLEL='1'), (), '0.7.5', 'exporter', 'flare', 'core.path'),
-            (dict(QWEN4_EXPERIMENT='mse-head'), (), '0.7.5', 'exporter-next-mse-head', 'flare',
-             'core-dflash2-mxfp8-dari-mse-head-batch-packed-images2.path'),
+            ('multi-vision', {}, 'dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2'),
+            ('multi-vision-drafters', dict(DFLASH_DRAFTER='prexon'),
+             'dflash2-mxfp8-prexon-multi-vision8-0.7.11-batch-packed-images2'),
+            ('bf12', dict(TARGET_HEAD_QUANTIZATION='bf12'), 'dflash2-mxfp8-dari-multi-vision8-0.7.11-bf12-batch-packed-images2'),
+            ('native', dict(QWEN4_TARGET='qwen'), 'qwen-bf16-dflash2-mxfp8-dari-0.7.11-batch-packed-images2'),
+            ('hybrid-experts', dict(QWEN4_TARGET='eidonix'), 'eidonix-nvfp4-dflash2-mxfp8-dari-0.7.11-batch-packed-images2'),
+            ('agent-merge', dict(DFLASH_DRAFTER='agent-merge'), 'dflash2-mxfp8-agent-merge-0.7.11-batch-packed-images2'),
+            ('sorted-head', dict(QWEN4_EXPERIMENT='sorted-head'), 'dflash2-mxfp8-dari-sorted-head-0.7.11-batch-packed-images2'),
+            ('compact-verify', dict(QWEN4_EXPERIMENT='compact-verify'),
+             'dflash2-mxfp8-dari-compact-verify-0.7.11-batch-packed-images2'),
+            ('replay', dict(FLARE_QWEN4_GDN_REPLAY='1'), 'dflash2-mxfp8-dari-replay-0.7.11-batch-packed-images2'),
+            ('hybrid-draft', dict(DFLASH_HYBRID='copy'), 'dflash2-mxfp8-dari-copy-0.7.11-batch-packed-images2'),
+            ('adaptive-draft', dict(DFLASH_DRAFT_SCALE='1.15'), 'dflash2-mxfp8-dari-scale115-0.7.11-batch-packed-images2'),
+            ('nvfp4-kv', dict(FLARE_PROFILE='dflash2', KV_CACHE_FORMAT='nvfp4_4o6kv'), 'dflash2-0.7.11-kv4-batch'),
         )
-        for settings, flags, release, exporter, runtime, record in cases:
-            with self.subTest(settings=settings, flags=flags):
-                plan = self.invoke('--dry-run', *flags, **settings)
+        selected = set()
+        for variant, settings, record in cases:
+            with self.subTest(variant=variant):
+                plan = self.invoke('--dry-run', **settings)
                 export = next(line for line in plan.splitlines() if line.startswith('Would run:'))
+                exporter = Path(shlex.split(export.removeprefix('Would run:'))[0]).parents[2].name
+                selected.add(exporter.removeprefix('exporter-0.7.11-'))
+                self.assertEqual(exporter, f'exporter-0.7.11-{variant}')
                 run = shlex.split(plan.splitlines()[-1])
-                self.assertIn(f'/work/spark-0.7.5/{exporter}/venv/bin/ignition', export)
-                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5' / runtime / 'flare'))
-                self.assertEqual(run[2], f'<core recorded in {self.state / record}>')
-                if settings.get('FLARE_PROFILE') != 'mtp':
-                    self.assertEqual('--mtp-adaptive-verification-alpha' in run, release == '0.7.5')
-                unset = '' if 'FLARE_VERSION' in settings else ' (FLARE_VERSION unset)'
-                self.assertIn(f'Hyperflare {release}: exporter and runtime{unset}\n', plan)
+                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare'))
+                self.assertEqual(run[2], f'<core recorded in {self.state / ("core-" + record + ".path")}>')
+                self.assertIn('Hyperflare 0.7.11: exporter and runtime (FLARE_VERSION unset)', plan.splitlines())
+                self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
+                self.assertIn('--no-scheduler-cost-cache', run)
+                self.assertNotIn('--mtp-adaptive-verification-alpha', run)
+                self.assertNotIn('--mtp-max-verification-token-budget', run)
+        self.assertEqual(selected, setup.VARIANTS.keys())
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / 'work').exists())
 
-    def test_settings_a_release_cannot_build_are_refused_not_downgraded(self):
-        self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
-        for settings, flags, error in (
-                (dict(FLARE_VERSION='0.7.5', TARGET_HEAD_QUANTIZATION='bf12'), (), 'requires Hyperflare 0.7.11'),
-                (dict(FLARE_VERSION='0.7.5', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8'), (),
-                 'requires Hyperflare 0.7.11'),
-                # The message names what blocks the newest release, not settings that are already unset.
-                (dict(DFLASH_DRAFTER='prexon', FLARE_PROFILE='dflash2'), (), 'builds only Unbound dflash2-mxfp8'),
-                (dict(VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8', DFLASH_ALPHA='1.5'), (),
-                 'unset DFLASH_ALPHA'),
-                (dict(FLARE_BIN='/custom/flare', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8'), (),
-                 'unset IGNITION_BIN and FLARE_BIN'),
-                (dict(FLARE_VERSION='0.7.5'), ('--preset', 'agent'), 'agent preset'),
-                (dict(FLARE_PROFILE='mtp', PARALLEL='1'), ('--preset', 'agent'), 'agent preset'),
-                (dict(FLARE_VERSION='0.7.11', FLARE_PROFILE='mtp', PARALLEL='1'), (), 'FLARE_VERSION=0.7.11 builds only'),
-                (dict(FLARE_VERSION='0.7.11', QWEN4_TARGET='nvidia'), (), 'FLARE_VERSION=0.7.11 builds only'),
-                (dict(FLARE_VERSION='0.7.11', QWEN4_EXPERIMENT='mse-head'), (), 'FLARE_VERSION=0.7.11 builds only'),
-                (dict(FLARE_VERSION='0.7.11', DFLASH_ALPHA='1.5'), (), 'DFLASH_ALPHA'),
-                (dict(FLARE_VERSION='0.7.7'), (), 'no matching managed exporter'),
-                (dict(FLARE_VERSION='0.7.9'), (), 'no matching managed exporter'),
-                (dict(FLARE_VERSION='0.7.10'), (), 'FLARE_VERSION must be')):
-            with self.subTest(settings=settings, flags=flags):
-                self.invoke('--dry-run', *flags, **settings, ok=False, errors=(error,))
+    def test_profiles_and_manual_paths_do_not_change_release(self):
+        self.env.update(FLARE_BIN='', FLARE_CORE='')
+        cases = (
+            ({}, 'core-dflash2-mxfp8-dari-0.7.11.path'),
+            (dict(FLARE_PROFILE='mtp'), 'core-0.7.11.path'),
+            (dict(FLARE_PROFILE='dflash2'), 'core-dflash2-0.7.11.path'),
+            (dict(FLARE_PROFILE='dflash2-head'), 'core-dflash2-head-0.7.11.path'),
+            (dict(FLARE_PROFILE='tether-mxfp8'), 'core-tether-mxfp8-0.7.11.path'),
+            (dict(QWEN4_TARGET='nvidia'), 'core-nvidia-fp8-dflash2-mxfp8-dari-0.7.11.path'),
+            (dict(DFLASH_DRAFTER='agent-v3'), 'core-dflash2-mxfp8-agent-v3-0.7.11.path'),
+            (dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0'), 'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'),
+            (dict(PARALLEL='8'), 'core-dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2.path'),
+            (dict(FLARE_CORE=str(self.core)), None),
+            (dict(FLARE_BIN='/manual/flare'), 'core-dflash2-mxfp8-dari-0.7.11.path'),
+            (dict(IGNITION_BIN='/manual/ignition'), 'core-dflash2-mxfp8-dari-0.7.11.path'),
+        )
+        for settings, record in cases:
+            with self.subTest(settings=settings):
+                default = self.invoke('--dry-run', **settings)
+                explicit = self.invoke('--dry-run', FLARE_VERSION='0.7.11', **settings)
+                self.assertEqual(self.invoke('--dry-run', FLARE_VERSION='', **settings), default)
+                self.assertEqual(default.replace(' (FLARE_VERSION unset)', ''), explicit)
+                run = shlex.split(explicit.splitlines()[-1])
+                self.assertEqual(run[0], settings.get('FLARE_BIN', str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare')))
+                if settings.get('FLARE_BIN') or settings.get('IGNITION_BIN'):
+                    self.assertNotIn('Hyperflare 0.7.11:', explicit)
+                elif record is None:
+                    self.assertIn('Hyperflare 0.7.11: runtime (FLARE_CORE supplies the core)', explicit.splitlines())
+                else:
+                    self.assertIn('Hyperflare 0.7.11: exporter and runtime', explicit.splitlines())
+                if record is None:
+                    self.assertEqual(run[2], str(self.core))
+                    self.assertNotIn('Would run:', explicit)
+                else:
+                    self.assertEqual(run[2], f'<core recorded in {self.state / record}>')
+                    self.assertIn(settings.get('IGNITION_BIN', '/exporter-0.7.11-multi-vision/venv/bin/ignition'), explicit)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_distinct_export_identities_never_share_a_core_record(self):
+        self.env.update(FLARE_BIN='', FLARE_CORE='', FLARE_PROFILE='dflash2')
+        cases = (
+            ({}, 'dflash2-0.7.11'),
+            (dict(FLARE_PROFILE='mtp'), '0.7.11'),
+            (dict(FLARE_PROFILE='mtp', QWEN4_TARGET='unbound-v2'), 'unbound-v2-fp8-0.7.11'),
+            (dict(FLARE_PROFILE='tether-mxfp8'), 'tether-mxfp8-0.7.11'),
+            (dict(QWEN4_TARGET='qwen'), 'qwen-bf16-dflash2-0.7.11'),
+            (dict(QWEN4_TARGET='qwen', PLE_DTYPE='fp8'), 'qwen-fp8-dflash2-0.7.11'),
+            (dict(DFLASH_DRAFTER='dari'), 'dflash2-dari-0.7.11'),
+            (dict(FLARE_PROFILE='dflash2-mxfp8'), 'dflash2-mxfp8-dari-0.7.11'),
+            (dict(FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='sorted-head'), 'dflash2-mxfp8-dari-sorted-head-0.7.11'),
+            (dict(PARALLEL='4'), 'dflash2-0.7.11-batch'),
+            (dict(PARALLEL='4', PACKED_PREFILL='1'), 'dflash2-0.7.11-batch-packed'),
+            (dict(KV_CACHE_FORMAT='nvfp4_4o6kv'), 'dflash2-0.7.11-kv4'),
+            (dict(PREFILL_CHUNK_SIZE='8192'), 'dflash2-0.7.11-p8192'),
+        )
+        records = {}
+        for settings, stem in cases:
+            with self.subTest(settings=settings):
+                plan = self.invoke('--dry-run', **settings)
+                prefix = '[prepare.sh] Would record the exported model.safetensors path in '
+                line, = (line for line in plan.splitlines() if line.startswith(prefix))
+                record = line.removeprefix(prefix)
+                self.assertNotIn(record, records, f'{settings} shares a record with {records.get(record)}')
+                records[record] = settings
+                self.assertEqual(record, str(self.state / f'core-{stem}.path'))
+                self.assertEqual(shlex.split(plan.splitlines()[-1])[2], f'<core recorded in {record}>')
+        self.assertFalse(self.state.exists())
+
+    def test_alternate_targets_and_exporters_require_dflash2_before_setup(self):
+        generic = 'alternate targets, agent-v2, agent-v3 and the other exporter variants require a DFlash2 profile'
+        cases = (
+            (dict(QWEN4_TARGET='swift'), generic),
+            (dict(QWEN4_TARGET='nvidia'), generic),
+            (dict(QWEN4_TARGET='eidonix'), generic),
+            (dict(DFLASH_DRAFTER='agent-v2'), generic),
+            (dict(DFLASH_DRAFTER='agent-v3'), generic),
+            (dict(DFLASH_DRAFTER='agent-merge'), generic),
+            (dict(KV_CACHE_FORMAT='nvfp4_4o6kv'), generic),
+            (dict(QWEN4_EXPERIMENT='sorted-head'), 'sorted-head requires Unbound with dflash2-mxfp8 and Dari'),
+            (dict(TARGET_HEAD_QUANTIZATION='bf12'), 'TARGET_HEAD_QUANTIZATION=bf12 requires Unbound with dflash2 or dflash2-mxfp8'),
+            (dict(DFLASH_DRAFTER='prexon'), 'DFLASH_DRAFTER=prexon requires Unbound dflash2-mxfp8'),
+        )
+        for profile in ('mtp', 'tether-mxfp8'):
+            for settings, message in cases:
+                with self.subTest(profile=profile, settings=settings):
+                    self.invoke(FLARE_PROFILE=profile, **settings, ok=False, errors=(message,))
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_unpinned_releases_fail_before_creating_state_or_tools(self):
+        for release in ('0.7.5', '0.7.7', '0.7.9', '0.7.10', 'garbage'):
+            for overrides in ({'FLARE_BIN': '', 'FLARE_CORE': ''}, {}):
+                with self.subTest(release=release, overrides=overrides):
+                    error = (f'FLARE_VERSION={release} is not pinned in this checkout; '
+                             'the shipped patches apply to Hyperflare 0.7.11')
+                    self.invoke(FLARE_VERSION=release, **overrides, ok=False, errors=(error,))
+                    self.assertFalse(self.state.exists())
+                    self.assertFalse((self.root / 'work').exists())
+
+    def test_removed_settings_are_refused_with_migration_messages(self):
+        removed = (
+            ('B12X_PROFILE', ('qsa', 'gb10', 'gb10-tc', 'gb10-pipeline', 'gb10-dec19'),
+             'the pinned FlashInfer kernels already contain those revisions'),
+            ('PREFILL_KERNELS', ('hc', 'accurate', 'accurate-hc'),
+             'the hyperconnection and accurate prefill kernels are part of the pinned recipes'),
+            ('DFLASH_ALPHA', ('0', '1.5'), 'Flare schedules speculative verification itself'),
+            ('SHARED_PREFIX_CHECKPOINTS', ('1',), 'the managed runtime already checkpoints where prompts diverge'),
+            ('FLARE_PRESET', ('agent',), 'balanced scheduling without saved timings is the default'),
+            ('QWEN4_EXPERIMENT', ('mse-head', 'pdl', 'grouped-qsa', 'parallel-topk', 'grouped-topk'),
+             'Hyperflare 0.7.11 provides it natively'),
+        )
+        for setting, values, reason in removed:
+            for value in values:
+                with self.subTest(setting=setting, value=value):
+                    name = f'{setting}={value}' if setting == 'QWEN4_EXPERIMENT' else setting
+                    self.invoke(ok=False, errors=(f'{name} was removed: {reason}. Delete it from .env and the shell.',),
+                                **{setting: value})
+        self.invoke('--dry-run', '--preset=agent', ok=False, errors=('unrecognized arguments: --preset=agent',))
+        self.invoke(ok=False, VISION_EMBEDDING_CACHE_ENTRIES='8', VISION_MULTI_IMAGE='0', errors=(
+            'VISION_EMBEDDING_CACHE_ENTRIES requires VISION_MULTI_IMAGE=1; the single-image cache was replaced by the attachment cache',))
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_old_neutral_settings_leave_the_plan_unchanged(self):
+        self.env.update(FLARE_BIN='', FLARE_CORE='')
+        baseline = self.invoke('--dry-run', '--parallel', '8')
+        (self.root / '.env').write_text('B12X_PROFILE=pinned\nPREFILL_KERNELS=stock\nSHARED_PREFIX_CHECKPOINTS=0\n'
+                                       'FLARE_PRESET=default\nDFLASH_ALPHA=\n')
+        self.assertEqual(self.invoke('--dry-run', '--parallel', '8'), baseline)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_two_exporter_variants_cannot_be_combined(self):
+        self.invoke(QWEN4_EXPERIMENT='sorted-head', DFLASH_HYBRID='copy', ok=False, errors=(
+            'cannot combine the sorted-head and hybrid-draft exporter variants; each is a separately qualified patch stack',))
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / 'work').exists())
 
@@ -760,7 +814,7 @@ if not target.exists():
 ''')
         (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nVISION_EMBEDDING_CACHE_ENTRIES=0\n')
         self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
-        self.env.update(PATH=os.defpath, CAPACITY='8', FIXTURE_FLARE_VERSION='0.0.0', MODERN_SOURCE_BUILD='1')
+        self.env.update(PATH=os.defpath, CAPACITY='8', FIXTURE_FLARE_VERSION='0.0.0')
         self.state = self.root / '.local/state/qwen4-hyperflare'
         self.addCleanup(self.invoke, stop=True)
         started = self.invoke()
@@ -853,7 +907,7 @@ if not target.exists():
         (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nHF_TOKEN=fixture-only\n')
         self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
         fixture = dict(PATH=os.defpath, CAPACITY='8', FIXTURE_FLARE_VERSION='0.0.0',
-                       MODERN_SOURCE_BUILD='1', VISION_ROWS='multi',
+                       VISION_ROWS='multi',
                        PREP_FLAGS=json.dumps(['--vision-attachment-cache-entries', '8']))
         self.env.update(fixture)
         self.state = self.root / '.local/state/qwen4-hyperflare'
@@ -917,7 +971,7 @@ if not target.exists():
         self.state.mkdir(mode=0o700)
         profile = self.state / 'development-publisher.json'
         profile.write_text('[]')
-        marker = self.state / 'core.path'
+        marker = self.state / 'core-0.7.11.path'
         marker.write_text(str(self.core))
         self.env.update(FLARE_CORE='', FLARE_PROFILE='mtp')
         for line in self.invoke('--dry-run').splitlines():
@@ -956,116 +1010,28 @@ if not target.exists():
         self.invoke('--dry-run', ok=False, SCHEDULER_COST_CACHE='never', errors=('SCHEDULER_COST_CACHE',))
         self.assertFalse(self.state.exists())
 
-    def test_managed_runtime_dry_run_names_the_release_without_running_flare(self):
-        for settings, directory, step, legacy in (
-                (dict(FLARE_VERSION='0.7.5', FLARE_PROFILE='dflash2'), 'flare', 'Would install the verified Flare 0.7.5', True),
-                ({}, 'flare-0.7.11-vision', 'Would build the pinned, patched Flare 0.7.11', False)):
-            with self.subTest(settings=settings):
-                out = self.invoke('--dry-run', FLARE_BIN='', **settings)
-                run = shlex.split(out.splitlines()[-1])
-                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5' / directory / 'flare'))
-                self.assertIn(step, out)
-                self.assertEqual('--mtp-max-verification-token-budget' in run, legacy)
-                self.assertEqual('--mtp-adaptive-verification-alpha' in run, legacy)
-                self.assertIn('--verify-weights', run)
+    def test_managed_runtime_dry_run_names_the_pinned_build_without_running_flare(self):
+        out = self.invoke('--dry-run', FLARE_BIN='', FLARE_VERSION='0.7.11')
+        run = shlex.split(out.splitlines()[-1])
+        self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare'))
+        self.assertIn('Would build the pinned, patched Flare 0.7.11', out)
+        self.assertIn('--verify-weights', run)
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / 'work').exists())
 
-    def test_agent_preset_adds_nothing_on_the_newest_release_and_is_refused_on_the_older_one(self):
-        self.state.mkdir(mode=0o700)
-        marker = self.state / 'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'
-        marker.write_text(str(self.core) + '\n')
-        options = dict(FLARE_BIN='', FLARE_CORE='', PARALLEL='8', PREPARE='0', VISION_EMBEDDING_CACHE_ENTRIES='0')
-
-        def plan(*args, **env):
-            return shlex.split(self.invoke('--dry-run', *args, **options, **env).splitlines()[-1])
-
-        original = plan()
-        (self.root / '.env').write_text('FLARE_PRESET=agent\n')
-        agent = plan()
-        self.assertEqual(agent, original)
-        self.assertEqual(agent, plan('--preset', 'agent', FLARE_PRESET='default'))
-        self.assertEqual(original, plan('--preset', 'default'))
-        self.assertEqual(agent[2], str(self.core))
-        self.assertTrue(agent[0].endswith('/flare-0.7.11-vision/flare'))
-        self.assertIn('--verify-weights', agent)
-        self.assertNotIn('--mtp-adaptive-verification-alpha', agent)
-        self.assertIn('--no-scheduler-cost-cache', agent)
-        self.assertEqual(agent[agent.index('--scheduler-policy') + 1], 'balanced')
-        override = plan(SCHEDULER_COST_CACHE='1', FLARE_SCHEDULER_POLICY='interactive')
-        self.assertNotIn('--no-scheduler-cost-cache', override)
-        self.assertEqual(override[override.index('--scheduler-policy') + 1], 'interactive')
-        # The preset never selects a release, so it is refused where the release is 0.7.5.
-        for older in (dict(FLARE_VERSION='0.7.5'), dict(FLARE_PROFILE='dflash2')):
-            with self.subTest(older=older):
-                self.invoke('--dry-run', **options, **older, ok=False, errors=('agent preset needs Hyperflare 0.7.11',))
-        self.assertEqual(marker.read_text(), str(self.core) + '\n')
-        self.assertFalse((self.root / 'work').exists())
-
-    def test_invalid_agent_preset_or_conflicting_tuning_cannot_stop_a_running_server(self):
-        self.addCleanup(self.invoke, stop=True)
-        self.invoke()
-        original = self.record.read_bytes()
-        for options, field in [({'FLARE_PRESET': 'fastest'}, 'FLARE_PRESET'),
-                               ({'FLARE_PRESET': 'agent', 'FLARE_VERSION': '0.7.5'}, 'FLARE_VERSION'),
-                               ({'FLARE_PRESET': 'agent', 'DFLASH_ALPHA': '1.0'}, 'DFLASH_ALPHA')]:
-            self.invoke('restart', ok=False, errors=(field,), **options)
-            self.assertEqual(self.record.read_bytes(), original)
-        self.invoke('restart', '--preset', 'agent', FIXTURE_FLARE_VERSION='0.7.9')
-        self.assertIn('--no-scheduler-cost-cache', json.loads(self.record.read_text())['command'])
-        self.invoke('restart', '--preset', 'default')
-        self.assertEqual(json.loads(self.record.read_text())['command'], json.loads(original)['command'])
-
-    def test_managed_release_switch_needs_a_restart_and_serves_with_its_own_runtime(self):
-        # Replace only the download boundary; real staging paths and lifecycle
-        # operations must use the runtime of the release selected for each launch.
-        flare = Path(self.env['FLARE_BIN'])
-        setup = self.root / 'tools/qwen4_setup.py'
-        setup.write_text(f'''import os, shutil, sys
-from pathlib import Path
-root = Path(os.environ['QWEN4_TOOLS'])
-path = root / {{'runtime': 'flare', 'runtime-0.7.11-vision': 'flare-0.7.11-vision'}}[sys.argv[1]] / 'flare'
-path.parent.mkdir(parents=True, exist_ok=True)
-shutil.copy2({str(flare)!r}, path)
-''')
-        self.addCleanup(self.invoke, stop=True)
-        older = dict(FLARE_BIN='', FLARE_VERSION='0.7.5')
-        self.invoke(**older)
-        original = json.loads(self.record.read_text())
-        self.assertTrue(original['command'][0].endswith('/work/spark-0.7.5/flare/flare'))
-        self.assertIn('--mtp-adaptive-verification-alpha', original['command'])
-        newest = dict(FLARE_BIN='', FIXTURE_FLARE_VERSION='0.7.11')
-        self.invoke(ok=False, errors=('restart',), **newest)
-        self.assertEqual(json.loads(self.record.read_text()), original)
-        # The installed binary must be the selected release before the live server is replaced.
-        self.invoke('restart', FLARE_BIN='', ok=False, errors=('requires a Flare 0.7.11 binary',))
-        self.assertEqual(json.loads(self.record.read_text()), original)
-        self.invoke('restart', **newest)
-        updated = json.loads(self.record.read_text())
-        self.assertNotEqual(updated['pid'], original['pid'])
-        self.assertEqual(updated['command'][2], original['command'][2])
-        self.assertTrue(updated['command'][0].endswith('/work/spark-0.7.5/flare-0.7.11-vision/flare'))
-        self.assertNotIn('--mtp-adaptive-verification-alpha', updated['command'])
-        self.assertEqual(updated['command'][updated['command'].index('--scheduler-policy') + 1], 'balanced')
-        reused = self.invoke(**newest)
-        self.assertIn('Hyperflare ready', reused)
-        self.assertIn('Hyperflare 0.7.11: runtime (FLARE_CORE supplies the core) (FLARE_VERSION unset)\n', reused)
-        self.invoke('restart', **older)
-        self.assertEqual(json.loads(self.record.read_text())['command'], original['command'])
-
     def test_custom_runtime_dry_run_uses_selected_version_without_probing(self):
         path = self.root / 'unavailable-flare'
-        run = shlex.split(self.invoke('--dry-run', FLARE_VERSION='0.7.7', FLARE_BIN=str(path),
+        run = shlex.split(self.invoke('--dry-run', FLARE_VERSION='0.7.11', FLARE_BIN=str(path),
                                      FLARE_PROFILE='dflash2').splitlines()[-1])
         self.assertEqual(run[0], str(path))
         self.assertNotIn('--mtp-max-verification-token-budget', run)
         self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-        self.invoke('--dry-run', FLARE_VERSION='0.7.7', DFLASH_ALPHA='1.5', ok=False, errors=('DFLASH_ALPHA',))
+        self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.state.exists())
 
     def test_native_new_runtime_omits_retired_flags_and_accepts_hidden_timing_opt_out(self):
         self.addCleanup(self.invoke, stop=True)
-        settings = dict(FIXTURE_FLARE_VERSION='0.7.7', SCHEDULER_COST_CACHE='0', FLARE_PROFILE='dflash2',
+        settings = dict(FLARE_VERSION='0.7.11', SCHEDULER_COST_CACHE='0', FLARE_PROFILE='dflash2',
                         FLARE_SCHEDULER_POLICY='interactive')
         self.invoke(**settings)
         cmd = json.loads(self.record.read_text())['command']
@@ -1077,44 +1043,39 @@ shutil.copy2({str(flare)!r}, path)
         self.assertNotIn('--mtp-adaptive-verification-alpha', cmd)
         self.assertIn('Hyperflare ready', self.invoke(**settings))
 
-    def test_unversioned_source_requires_explicit_new_cli_and_matching_flags(self):
+    def test_unversioned_source_build_must_support_the_selected_release_cli(self):
         self.addCleanup(self.invoke, stop=True)
         settings = dict(FIXTURE_FLARE_VERSION='0.0.0', FLARE_PROFILE='dflash2')
-        self.invoke(**settings, FLARE_VERSION='0.7.7', ok=False, errors=('FLARE_VERSION',))
-        self.invoke(**settings, MODERN_SOURCE_BUILD='1', ok=False, errors=('DFlash2',))
-        self.invoke(**settings, FLARE_VERSION='0.7.7', MODERN_SOURCE_BUILD='1', SCHEDULER_COST_CACHE='0')
+        self.invoke(**settings, NO_SCHEDULER_SUPPORT='1', ok=False, errors=('--scheduler-policy',))
+        self.assertFalse(self.record.exists())
+        self.invoke(**settings)
         cmd = json.loads(self.record.read_text())['command']
         self.assertNotIn('--mtp-max-verification-token-budget', cmd)
         self.assertNotIn('--mtp-adaptive-verification-alpha', cmd)
         self.assertIn('--verify-weights', cmd)
 
-    def test_custom_runtime_can_accept_timing_opt_out_without_listing_it_in_help(self):
-        self.addCleanup(self.invoke, stop=True)
-        self.invoke(FIXTURE_FLARE_VERSION='0.7.5-custom', HIDDEN_COST_SUPPORT='1', SCHEDULER_COST_CACHE='0')
-        cmd = json.loads(self.record.read_text())['command']
-        self.assertIn('--no-scheduler-cost-cache', cmd)
-        self.assertIn('--mtp-max-verification-token-budget', cmd)
-        self.assertIn('--mtp-adaptive-verification-alpha', cmd)
-
-    def test_unsupported_explicit_tuning_cannot_replace_an_active_service(self):
+    def test_incompatible_custom_runtime_cannot_replace_an_active_service(self):
         self.addCleanup(self.invoke, stop=True)
         self.invoke()
         original = self.record.read_bytes()
-        for settings, setting in [
-            ({'FIXTURE_FLARE_VERSION': '0.7.7', 'DFLASH_ALPHA': '1.5'}, 'DFLASH_ALPHA'),
-            ({'NO_SCHEDULER_SUPPORT': '1', 'SCHEDULER_COST_CACHE': '0'}, 'SCHEDULER_COST_CACHE'),
-            ({'FIXTURE_FLARE_VERSION': '0.7.7', 'NO_SCHEDULER_SUPPORT': '1',
-              'SCHEDULER_COST_CACHE': '0'}, 'SCHEDULER_COST_CACHE'),
-            ({'NO_SCHEDULER_SUPPORT': '1', 'FLARE_SCHEDULER_POLICY': 'balanced'}, 'FLARE_SCHEDULER_POLICY'),
-        ]:
-            with self.subTest(setting=setting):
-                self.invoke('restart', ok=False, errors=(setting,), **settings)
+        cases = (
+            (dict(FIXTURE_FLARE_VERSION='0.7.9'), 'FLARE_VERSION=0.7.11 requires a Flare 0.7.11 binary'),
+            (dict(RETIRED_SERVING_FLAG='--mtp-adaptive-verification-alpha'), 'serving flags of an older release'),
+            (dict(RETIRED_SERVING_FLAG='--mtp-max-verification-token-budget'), 'serving flags of an older release'),
+            (dict(NO_SCHEDULER_SUPPORT='1'), '--scheduler-policy'),
+            (dict(NO_COST_OPT_OUT='1'), 'SCHEDULER_COST_CACHE=0'),
+        )
+        for settings, error in cases:
+            with self.subTest(settings=settings):
+                self.invoke('restart', ok=False, errors=(error,), **settings)
                 self.assertEqual(self.record.read_bytes(), original)
-        self.assertIn('Hyperflare ready', self.invoke())
+                self.assertIn('Hyperflare ready', self.invoke())
+                self.assertEqual(self.record.read_bytes(), original)
 
-    def test_only_explicit_scheduler_policy_overrides_runtime_configuration(self):
+    def test_scheduler_policy_is_balanced_by_default_and_configurable(self):
         run = shlex.split(self.invoke('--dry-run').splitlines()[-1])
-        self.assertNotIn('--scheduler-policy', run)
+        self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
+        self.assertIn('--no-scheduler-cost-cache', run)
         for policy in ('balanced', 'interactive', 'throughput'):
             with self.subTest(policy=policy):
                 run = shlex.split(self.invoke('--dry-run', FLARE_SCHEDULER_POLICY=policy).splitlines()[-1])
@@ -1129,22 +1090,14 @@ shutil.copy2({str(flare)!r}, path)
         self.assertFalse(activity.exists())
         self.assertFalse(self.record.exists())
 
-    def test_checkpoint_and_encoder_options_require_capable_local_runtimes_before_restart(self):
+    def test_draft_trace_and_replay_preflight_keep_the_running_service(self):
         self.addCleanup(self.invoke, stop=True)
-        settings = dict(FIXTURE_FLARE_VERSION='0.7.9', FLARE_PRESET='agent', PARALLEL='8', CAPACITY='8')
-        self.invoke(**settings)
+        self.invoke()
         original = self.record.read_text()
-        for name, value in [('SHARED_PREFIX_CHECKPOINTS', '1'), ('VISION_EMBEDDING_CACHE_ENTRIES', '4'),
-                            ('FLARE_QWEN4_DRAFT_TRACE', 'train-01')]:
-            self.invoke('restart', **settings, **{name: value}, ok=False, errors=(name,))
-            self.assertEqual(self.record.read_text(), original)
-            self.invoke('--dry-run', **settings, FLARE_BIN='', **{name: value}, ok=False, errors=('FLARE_BIN',))
-        self.invoke('restart', **settings, SHARED_PREFIX_CHECKPOINTS='1', SHARED_CUTS='1')
-        self.assertIn('--shared-prefix-checkpoints', json.loads(self.record.read_text())['command'])
-        active = self.record.read_text()
+        self.invoke('restart', FLARE_QWEN4_DRAFT_TRACE='train-01', ok=False, errors=('FLARE_QWEN4_DRAFT_TRACE',))
+        self.invoke('--dry-run', FLARE_BIN='', FLARE_QWEN4_DRAFT_TRACE='train-01', ok=False, errors=('FLARE_BIN',))
         self.invoke('restart', FLARE_QWEN4_GDN_REPLAY='1', ok=False, errors=('preparation metadata',))
-        self.assertEqual(self.record.read_text(), active)
-        self.invoke('--dry-run', SHARED_PREFIX_CHECKPOINTS='on', ok=False, errors=('SHARED_PREFIX_CHECKPOINTS',))
+        self.assertEqual(self.record.read_text(), original)
 
     def test_prefix_wait_requires_capable_runtime_before_replacing_a_live_process(self):
         self.addCleanup(self.invoke, stop=True)
@@ -1325,7 +1278,7 @@ shutil.copy2({str(flare)!r}, path)
 
     def test_cached_core_and_foreign_pid_protection(self):
         self.state.mkdir(mode=0o700)
-        (self.state / 'core.path').write_text(str(self.core) + '\n')
+        (self.state / 'core-0.7.11.path').write_text(str(self.core) + '\n')
         self.env.update(FLARE_CORE='', FLARE_PROFILE='mtp')
         self.addCleanup(self.invoke, stop=True)
         self.invoke(PREPARE='0')

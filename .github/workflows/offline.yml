@@ -46,12 +46,26 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu 'torch==2.14.1+cpu'
           python -m pip install --only-binary=:all: --index-url https://pypi.org/simple 'pytest==9.2.0'
-      - name: Apply pinned recipe patch and run the numeric regressions
+      - name: Apply the pinned recipe stack and run the numeric regressions
         run: |
+          recipe_rev=$(PYTHONPATH=tools python -B -c 'from qwen4_setup import LATEST, RELEASES; print(RELEASES[LATEST][1])')
           recipe_dir=$(mktemp -d "$RUNNER_TEMP/qwen4-recipes.XXXXXXXX")
           git -C "$recipe_dir" init -q
-          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git 8b3f1bccb15081df973e6d62da1f382de5937c57
+          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git "$recipe_rev"
           git -C "$recipe_dir" checkout --detach FETCH_HEAD
-          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-ple.patch" \
-            "$PWD/patches/hyperflare-qwen4-kv-tail.patch"
+          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-079-base.patch"
+          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-079-multi-vision.patch"
           python -B scripts/check-recipe.py "$recipe_dir"
+
+  patches:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check patch stacks against every pinned release
+        run: python scripts/check-patches.py
