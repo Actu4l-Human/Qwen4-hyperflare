@@ -1,5 +1,7 @@
 # Qwen4 Hyperflare: media and serving experiments
 
+Sections recorded on Hyperflare 0.7.5 through 0.7.10 keep their original commands and settings. Exporters, settings, patches and lab tools that have since been removed are linked at [the last commit that shipped them](https://github.com/Actu4l-Human/Qwen4-hyperflare/tree/b3be7d0e4719002b62db2ca06085880ae69a81cb); check out that commit to reproduce those sections.
+
 ## Draft, serving and model experiments on GB10
 
 The managed default builds its Ignition exporter and its patched Flare runtime from one release, Hyperflare 0.7.11, and serves Unbound with Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
@@ -714,7 +716,7 @@ We used a fresh 32 GiB disk tier for each 0.7.7 binary, no in-memory host cache,
 
 These are **restores**, not fresh prefills. Each reader confirmed 39/39 host hits with actual inbound bytes, zero fetch failures, and 39 correct answers. All arrivals overlapped the active stream through their first visible token. The cold primes scored 39/39 and 37/39 respectively; the isolated reruns both scored 37/39 with no cached tokens. At eight arrivals, the isolated median was 8.95 s on stock and 8.08 s on the patch.
 
-The [read scheduling backport](patches/hyperflare-restore.patch) did not clearly outperform existing restoration. Native p99 pools the decoder's committing-step histogram across repetitions, not emitted tokens. Client gaps include network and buffering effects, and a maximum is not a percentile. In particular, the worst gap grew at eight lookups despite slightly faster p95 arrival times. Retaining eligible prefixes mattered much more than changing the reader.
+The [read scheduling backport](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-restore.patch) did not clearly outperform existing restoration. Native p99 pools the decoder's committing-step histogram across repetitions, not emitted tokens. Client gaps include network and buffering effects, and a maximum is not a percentile. In particular, the worst gap grew at eight lookups despite slightly faster p95 arrival times. Retaining eligible prefixes mattered much more than changing the reader.
 
 ### Both caches under load
 
@@ -776,7 +778,7 @@ The compact build initially failed because the compiled graph for eight lanes, w
 
 ### Grouped QSA scoring and parallel selection
 
-We compared the pinned B12X compressed-index kernels with [request-aligned scoring and parallel radix selection](patches/flashinfer-grouped-qsa.patch). The scorer reads a tile of compressed BF16 keys for multiple rows of the **same** request. The selector parallelizes the histogram and scatter, preserving lower-ID ties and the canonical output order. It does not change downstream FP8 attention. The first 65,536 groups are eligible in a large plan, with later chunks using B12X's normal top-k carry.
+We compared the pinned B12X compressed-index kernels with [request-aligned scoring and parallel radix selection](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/flashinfer-grouped-qsa.patch). The scorer reads a tile of compressed BF16 keys for multiple rows of the **same** request. The selector parallelizes the histogram and scatter, preserving lower-ID ties and the canonical output order. It does not change downstream FP8 attention. The first 65,536 groups are eligible in a large plan, with later chunks using B12X's normal top-k carry.
 
 All **108 CUDA comparisons** matched exactly: 1/4/8 lanes × 4/8 verification rows × four context sizes × ordinary, tied, short and ragged/padded inputs, plus 3/5/7 rows at one lane and 1M. We checked causal counts, merge lengths, scores, IDs and values, including four consecutive chunks at 1M. The table shows one full index pass for eight verification rows per lane, in microseconds (median of five blocks, alternating order).
 
@@ -789,7 +791,7 @@ All **108 CUDA comparisons** matched exactly: 1/4/8 lanes × 4/8 verification ro
 
 The improvement came mainly from selection. For example, at one lane and 262,144 tokens the scorer ratio was 1.00× and selection was 2.79×. At four lanes and 32,768 tokens both were slower (0.81× and 0.99×). These tests allocate only the index. Eight independent 256K contexts **do not** fit the default 256K aggregate KV pool, and a short live prompt inside a 1M-capable graph need not cost the same as a graph planned for a short context.
 
-Separate GPU allocations hid an alignment problem in the first build. At 35 packed rows with 129 blocks per row, two arrays of counts leave the result addresses eight bytes off a 16-byte boundary. The compiler had assumed 16-byte alignment. The new kernels avoid that assumption for packed views. These measurements use the native scratch offsets. A [prepared-kernel regression](tools/test_bench_qsa_grouped.py) also replays the compile-only program on those live views, checking exact IDs and scores for empty, short and long rows together.
+Separate GPU allocations hid an alignment problem in the first build. At 35 packed rows with 129 blocks per row, two arrays of counts leave the result addresses eight bytes off a 16-byte boundary. The compiler had assumed 16-byte alignment. The new kernels avoid that assumption for packed views. These measurements use the native scratch offsets. A [prepared-kernel regression](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/tools/test_bench_qsa_grouped.py) also replays the compile-only program on those live views, checking exact IDs and scores for empty, short and long rows together.
 
 ### Does the faster index reduce application wait?
 
@@ -819,7 +821,7 @@ We also primed independent salted histories with about 213K total tokens per bur
 
 ### Programmatic dependent launch
 
-`QWEN4_EXPERIMENT=pdl` needs a newly compiled core, the [static launcher backport](patches/hyperflare-pdl.patch) and `--preset agent`. The [recipe](patches/hyperflare-qwen4-pdl.patch) sets `triton.enable_pdl` only on the experimental build. Reading the signed execution graphs found 43,464 programmatic edges versus 37,052 on the otherwise unmodified NEXT build. There were **6,412 additional edges** across all 91 computation graphs, 5,103 of them in speculative graphs. No extra core allocation was reported. These counts confirm activation, not actual hardware overlap.
+`QWEN4_EXPERIMENT=pdl` needs a newly compiled core, the [static launcher backport](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-pdl.patch) and `--preset agent`. The [recipe](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-pdl.patch) sets `triton.enable_pdl` only on the experimental build. Reading the signed execution graphs found 43,464 programmatic edges versus 37,052 on the otherwise unmodified NEXT build. There were **6,412 additional edges** across all 91 computation graphs, 5,103 of them in speculative graphs. No extra core allocation was reported. These counts confirm activation, not actual hardware overlap.
 
 We ran the following four arms top to bottom and then bottom to top, each on a fresh server. These are separate runs from the scale sweep. Totals cover 180 cold requests and 48 xhigh repair attempts per arm; first delta is the 95th percentile for the cold mix.
 
@@ -836,7 +838,7 @@ The original core on 0.7.7 took 85.55 and 72.35 seconds for the same cold panel.
 
 ### Retrieving distant pages for Dari
 
-The [HiDraft experiment](tools/bench_hidraft.py) keeps the full target context intact and replaces part of the drafter's 2,048-token ring. It keeps 512 recent tokens plus 24 selected 64-token pages, in chronological order with the original rotary positions. We compared dense attention mass at target layer 19 (zero-based) with votes from that layer's actual QSA selections. Both need an extra FP8 archive: 10.16 MiB per request at 4K, 40.16 MiB at 16K with the 64-step output budget.
+The [HiDraft experiment](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/tools/bench_hidraft.py) keeps the full target context intact and replaces part of the drafter's 2,048-token ring. It keeps 512 recent tokens plus 24 selected 64-token pages, in chronological order with the original rotary positions. We compared dense attention mass at target layer 19 (zero-based) with votes from that layer's actual QSA selections. Both need an extra FP8 archive: 10.16 MiB per request at 4K, 40.16 MiB at 16K with the 64-step output budget.
 
 | Workload | Native ring | Dense retrieval | Reused QSA selections |
 |---|---:|---:|---:|
@@ -915,7 +917,7 @@ The rewrites covered **all eight** corresponding bursts and 7,094 output tokens 
 
 ### Can we adapt Dari to Unbound?
 
-We ran an in-memory [distillation pilot](tools/bench_draft_training.py) using the frozen Unbound teacher. It captures mixed inputs from layers 19/23/27/31/35 and seven greedy next-token distributions per synthetic anchor. We updated 49,305,856 of 395,158,784 parameters (last Dari decoder layer and final norm), not the selector or shared BF16 vocabulary head. Three different examples supplied one AdamW step each at `1e-5`. Five other examples were held out. No trained weights were saved or served.
+We ran an in-memory [distillation pilot](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/tools/bench_draft_training.py) using the frozen Unbound teacher. It captures mixed inputs from layers 19/23/27/31/35 and seven greedy next-token distributions per synthetic anchor. We updated 49,305,856 of 395,158,784 parameters (last Dari decoder layer and final norm), not the selector or shared BF16 vocabulary head. Three different examples supplied one AdamW step each at `1e-5`. Five other examples were held out. No trained weights were saved or served.
 
 | Teacher projections | Training KL, nats | Held-out KL, nats | Held-out accepted prefix tokens / 35 |
 |---|---:|---:|---:|
@@ -1024,7 +1026,7 @@ The previous eight-client result had two template-only waves. This time all seve
 
 ### Learning where a long prompt branches
 
-We applied [the shared-cuts patch](patches/hyperflare-shared-cuts.patch) to [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a) and compared the **same binary** disabled and enabled, with the standard 5% extra-work allowance. This is not the gateway test above. Each of four groups included a roughly 31K-token stem inside one user message, an initial question, another that exposed a fork, two new branches and three more branches each preceded by unrelated 24K traffic. A final identical question used a different salt. Timings include those unrelated and isolated controls. Pairing checked the question hash, generation seed and rendered length for all 44 requests in each configuration.
+We applied [the shared-cuts patch](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-shared-cuts.patch) to [0.7.7](https://github.com/NVIDIA/hyperflare-inference/tree/7af47681272586bf3d106b432e8cfc7f54444a2a) and compared the **same binary** disabled and enabled, with the standard 5% extra-work allowance. This is not the gateway test above. Each of four groups included a roughly 31K-token stem inside one user message, an initial question, another that exposed a fork, two new branches and three more branches each preceded by unrelated 24K traffic. A final identical question used a different salt. Timings include those unrelated and isolated controls. Pairing checked the question hash, generation seed and rendered length for all 44 requests in each configuration.
 
 | Shared KV / snapshot slots | Off → on total | Exact off → on | Immediate restores | After pressure | Promotions | Storage refusals |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1057,7 +1059,7 @@ The individual pairs were 348.04 → 327.03 s and 350.08 → 329.03 s (second pa
 
 Each enabled run recorded **198 GPU replays, 42 encoder misses and 26 evictions** across 240 single-image requests with 42 distinct sources. The other 120 media requests had multiple images. All four runs had zero ordinary prefix hits and zero reported sampling clamps. This workload deliberately reuses sources; expect less on unrelated uploads.
 
-The separate position-shift test changed the text *before* the same image. All 24 eligible lookups hit with zero cached prompt tokens. Median first token fell from 408 to 320 ms. New namespaces and replacement images always missed; unsalted inputs and image pairs bypassed the cache. Cold primes took 417 → 433 ms. Both arms gave all 64 correct answers; only 41 raw answer hashes matched. “Exact” refers to the cached feature bytes, **not** identical sampled replies. The [CUDA graph test](patches/hyperflare-qwen4-vision-embeddings.patch) compared the BF16 bits across request slots, generations and feature rows.
+The separate position-shift test changed the text *before* the same image. All 24 eligible lookups hit with zero cached prompt tokens. Median first token fell from 408 to 320 ms. New namespaces and replacement images always missed; unsalted inputs and image pairs bypassed the cache. Cold primes took 417 → 433 ms. Both arms gave all 64 correct answers; only 41 raw answer hashes matched. “Exact” refers to the cached feature bytes, **not** identical sampled replies. The [CUDA graph test](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-vision-embeddings.patch) compared the BF16 bits across request slots, generations and feature rows.
 
 To reproduce, build the signed `VISION_EMBEDDING_CACHE_ENTRIES=16` variant. Keep that explicit `FLARE_CORE` and binary while switching the runtime count between 0 and 16. Run `work/media/bin/python tools/bench_mixed.py --panel full --shared-namespace --receipt work/vision-full.json`, then `work/media/bin/python tools/bench_reuse.py --mode images --reps 4 --receipt work/vision-probes.json`. Add `--require-hits` to the second command only with replay enabled. Use new receipt names and a fresh process per arm.
 
@@ -1082,7 +1084,7 @@ All 19 stalls overlapped the interval from newcomer dispatch to first content. W
 
 `tools/bench_layers.py` actually suspends prefill between groups of decoder layers, services a decode round on separate request state, then continues the same prefill. It does **not** divide the prompt into token chunks or replay earlier layers. The stock serving scheduler launches whole signed graphs, so this test uses the prepared **eager** Unbound text target. It is not a stock Flare flag. Do not compare its absolute rates with DFlash2 serving.
 
-With the [layer-pacing recipe](patches/hyperflare-qwen4-layer-pacing.patch), one ordered CUDA stream, deterministic dynamic MoE reductions, FP8 KV and MXFP8 target projections, we alternated whole/sliced execution order. Three background streams each ran 48 greedy steps after 128-token prompts. Each 4,096-token arrival was followed by four more decode steps to check continuation state. The first, unsliced 512-token qualification with ordinary dynamic reductions had a token mismatch across schedules. We did not accept that comparison. The deterministic 512-token check and all three 4,096-token pairs matched both their own warmup outputs and each other, for the arrival and background streams.
+With the [layer-pacing recipe](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-layer-pacing.patch), one ordered CUDA stream, deterministic dynamic MoE reductions, FP8 KV and MXFP8 target projections, we alternated whole/sliced execution order. Three background streams each ran 48 greedy steps after 128-token prompts. Each 4,096-token arrival was followed by four more decode steps to check continuation state. The first, unsliced 512-token qualification with ordinary dynamic reductions had a token mismatch across schedules. We did not accept that comparison. The deterministic 512-token check and all three 4,096-token pairs matched both their own warmup outputs and each other, for the arrival and background streams.
 
 | 4,096-token arrival | Whole prefill | Four-layer slices |
 |---|---:|---:|
@@ -1788,7 +1790,7 @@ The activation check used a clean local clone of the release with the candidate 
 
 ### DFlash2-v2 and v3 on Unbound
 
-The two new [draft pins](patches/hyperflare-qwen4-next.patch) are [v2](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v2/tree/902d3d6dde868ccff08da134b47889a023ed1ce6) and [v3](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v3/tree/4c7e1c7a86dfa934d8f7b74081807740d4adf964), both listed as Apache-2.0. We verified all three configs and weights, including finite BF16 values, the same 81 tensor names and shapes, and 395,158,784 parameters each. These are **eight-lane, two-vision-slot, packed, stock 0.7.5** measurements, not the earlier single-lane screen or the publishers' Basalt numbers. Each core had 106 verified graphs.
+The two new [draft pins](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-next.patch) are [v2](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v2/tree/902d3d6dde868ccff08da134b47889a023ed1ce6) and [v3](https://huggingface.co/omkardamame/Qwen4-35B-A3B-DFlash2-v3/tree/4c7e1c7a86dfa934d8f7b74081807740d4adf964), both listed as Apache-2.0. We verified all three configs and weights, including finite BF16 values, the same 81 tensor names and shapes, and 395,158,784 parameters each. These are **eight-lane, two-vision-slot, packed, stock 0.7.5** measurements, not the earlier single-lane screen or the publishers' Basalt numbers. Each core had 106 verified graphs.
 
 | Drafter | 168-turn AA wall | AA median first token | Tool accepted | Tool time | Tool tok/s | Exact replay edits / 32 | All 64 turns |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1997,7 +1999,7 @@ The fresh control was exported with a new kernel and core cache. Even unchanged 
 
 ### Agent drafters and terms
 
-The [drafter patch](patches/hyperflare-qwen4-drafters.patch) pins revisions and SHA-256 digests. All five alternatives match RadixArk's 81 tensor names, shapes and dtypes, with 395,158,784 finite BF16 values each. They are not the same weights. The target, draft head (NVFP4), draft projections (MXFP8), seven proposals, single-lane seven-row limit and adaptive exponent 1.5 stay fixed. No model weights are distributed here.
+The [drafter patch](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-drafters.patch) pins revisions and SHA-256 digests. All five alternatives match RadixArk's 81 tensor names, shapes and dtypes, with 395,158,784 finite BF16 values each. They are not the same weights. The target, draft head (NVFP4), draft projections (MXFP8), seven proposals, single-lane seven-row limit and adaptive exponent 1.5 stay fixed. No model weights are distributed here.
 
 | `DFLASH_DRAFTER` | Source | Terms declared on the pinned Hub revision |
 |---|---|---|
@@ -2185,7 +2187,7 @@ These are **opt-in experiments**, not a new release pin. `B12X_PROFILE` selects 
 | `pinned` | [03328b4](https://github.com/local-inference-lab/flashinfer/commit/03328b4a663864ef233962fa633f28043ef5acdd) | Release control |
 | `qsa` | [6ef5eec](https://github.com/local-inference-lab/flashinfer/commit/6ef5eec05c32efae57d29138401d9c89e6d78ccb) | Intermediate revision, including [QSA workspace](https://github.com/local-inference-lab/flashinfer/pull/174) and [GDN decode](https://github.com/local-inference-lab/flashinfer/pull/266) changes |
 | `gb10` | [2a609f3](https://github.com/local-inference-lab/flashinfer/commit/2a609f33da9d1704204503b8eb5a30cceb9d9133) | Later bundle including [256-bit NVFP4/BF16 GEMV and short-convolution work](https://github.com/local-inference-lab/flashinfer/pull/551) and follow-on ABI fixes |
-| `gb10-tc` | `gb10` + [#538](https://github.com/local-inference-lab/flashinfer/pull/538) | [Rebased tuning delta](patches/flashinfer-gb10-tc.patch) from `ef81af9a`, with its own tuning contract version |
+| `gb10-tc` | `gb10` + [#538](https://github.com/local-inference-lab/flashinfer/pull/538) | [Rebased tuning delta](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/flashinfer-gb10-tc.patch) from `ef81af9a`, with its own tuning contract version |
 | `gb10-pipeline` | `gb10` + [#547](https://github.com/local-inference-lab/flashinfer/pull/547) | MXFP8 kernel delta only, `c3cd65bd` to `2b9fc91e` |
 | `gb10-dec19` | [b0e67f2](https://github.com/local-inference-lab/flashinfer/commit/b0e67f2f8c58be337a13abf65f81694fd95370a9) | [Separate packed Dari experiment](#december-19-flashinfer-on-the-signed-control), not in the earlier five-arm comparison |
 
@@ -2325,7 +2327,7 @@ python3 tools/bench_prefill.py --mode shared --clients 4 --reps 3 --seed 14123 -
 
 ### Packed short text
 
-The [packed-prefill port](patches/hyperflare-qwen4-packed.patch) is based on [recipes #349](https://github.com/local-inference-lab/hyperflare-recipes/pull/349) at `3f03e4ca5611609329c05bac18df44df8ba281a3`. Both signed cores used that same recipe, `dflash2-mxfp8`, RadixArk, seven proposals, eight lanes, one image slot and the release kernels. Only `--packed-prefill` changed. It added two terminal graphs (4 × 128 and 8 × 128 tokens), taking the catalog from 104 to 106 graphs and adding 4 MiB to the device allocation. The ordinary 4,096-token prefill path remains available.
+The [packed-prefill port](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-packed.patch) is based on [recipes #349](https://github.com/local-inference-lab/hyperflare-recipes/pull/349) at `3f03e4ca5611609329c05bac18df44df8ba281a3`. Both signed cores used that same recipe, `dflash2-mxfp8`, RadixArk, seven proposals, eight lanes, one image slot and the release kernels. Only `--packed-prefill` changed. It added two terminal graphs (4 × 128 and 8 × 128 tokens), taking the catalog from 104 to 106 graphs and adding 4 MiB to the device allocation. The ordinary 4,096-token prefill path remains available.
 
 We reversed the order in the second seed block (14123 and 23171). Each row compares 192 different prompts per arm, 92–97 tokens **including** the template, 20 output tokens per answer. These are individual requests, not multiple answers to a shared prompt. More than eight clients means some requests queue. All **576/576 per arm** were exact, with no foreign labels. Each row processed the same number of tokens on both sides.
 
@@ -2769,7 +2771,7 @@ Reproduction environment: driver 580.196.07, `nvcc` build 13.0.88-series toolkit
 
 **19:02–19:06 UTC, attention padding.** The merged recipe passed 91 existing attention and GDN recovery cases. A separate device check supplied the same live keys/values and changed only **unused** FP8 V-cache entries from zero to NaN. The last four query rows changed to non-finite values for all eight cases (BF16 and MXFP8 outputs × starting positions 2200–2203). The four-row sparse attention step masked scores but still loaded values beyond the last live query; zero times NaN is NaN. No claim that a real user's cache contained such values.
 
-The [local tail-mask patch](patches/hyperflare-qwen4-kv-tail.patch) bounds the actual loads. Extended the upstream 2,048-row reference test with NaN padding and confirmed it failed on the unmodified kernel at `torch.isfinite`. With the fix, all 91 checks passed including the extended regression, and all eight independent comparisons were identical with zero non-finite elements. Checks: `tests/components/test_sm121_fp8_sparse_attn_cuda.py`, `tests/recipes/test_qwen38_gdn_recovery_cuda.py` with `FLARE_RUN_CUDA_TESTS=1 CUDA_VISIBLE_DEVICES=0` on the GB10. `first-gpu214.log`, `tail-without-fix.log`, `fixed-gpu214.log`, `fixed-gpu214-tail.log`.
+The [local tail-mask patch](https://github.com/Actu4l-Human/Qwen4-hyperflare/blob/b3be7d0e4719002b62db2ca06085880ae69a81cb/patches/hyperflare-qwen4-kv-tail.patch) bounds the actual loads. Extended the upstream 2,048-row reference test with NaN padding and confirmed it failed on the unmodified kernel at `torch.isfinite`. With the fix, all 91 checks passed including the extended regression, and all eight independent comparisons were identical with zero non-finite elements. Checks: `tests/components/test_sm121_fp8_sparse_attn_cuda.py`, `tests/recipes/test_qwen38_gdn_recovery_cuda.py` with `FLARE_RUN_CUDA_TESTS=1 CUDA_VISIBLE_DEVICES=0` on the GB10. `first-gpu214.log`, `tail-without-fix.log`, `fixed-gpu214.log`, `fixed-gpu214-tail.log`.
 
 ### Checks and remaining limits
 

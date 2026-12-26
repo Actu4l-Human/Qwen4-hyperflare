@@ -384,7 +384,8 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                 trial = self.prepare(**opts, QWEN4_TARGET=target)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
                 self.assertIn(f'core-{target}-fp8-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path', trial.stdout)
-                self.assertIn('/exporter-0.7.11-multi-vision/venv/bin/ignition', trial.stdout)
+                # These views keep fused BF16 experts, which only the BF16 layout recipe loads.
+                self.assertIn('/exporter-0.7.11-native/venv/bin/ignition', trial.stdout)
                 if target in ('qwen', 'omp', 'pi', 'kaio', 'super'):
                     self.assertIn('Qwen/Qwen4-35B-A3B@', trial.stdout)
                     invocation = trial.stdout.split('Would run:')[1].splitlines()[0]

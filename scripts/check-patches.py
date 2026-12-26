@@ -82,6 +82,7 @@ def main() -> int:
         if hashlib.sha256((ROOT / "patches" / name).read_bytes()).hexdigest() != digest:
             failures.append(f"patches/{name}: SHA-256 differs from tools/qwen4_setup.py")
     stacks = 0
+    applied = set()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for release, (hyperflare, recipes) in setup.RELEASES.items():
@@ -101,14 +102,13 @@ def main() -> int:
             for index, (label, origin, revision, patches) in enumerate(cases):
                 error = apply_stack(origin, revision, root / f"tree-{release}-{index}", patches)
                 stacks += 1
+                applied.update(patch.name for patch in patches)
                 print(f"{'ok  ' if error is None else 'FAIL'} Hyperflare {release}: {label} ({len(patches)} patches)"
                       + (f": {error}" if error else ""))
                 if error:
                     failures.append(f"Hyperflare {release}: {label}: {error}")
     shipped = {p.name for p in (ROOT / "patches").glob("*.patch")}
-    used = {Path(p).name for p in (*IGNITION, *setup.INPUTS, *setup._VISION_PATCHES)}
-    used |= {Path(p).name for stack in (*RUNTIME_LAB.values(), *RECIPE_LAB.values()) for p in stack}
-    for name in sorted(shipped - used):
+    for name in sorted(shipped - applied):
         failures.append(f"patches/{name}: shipped but not part of any checked stack")
     print(f"{stacks} stacks, {len(shipped)} shipped patches, {len(failures)} failures")
     for failure in failures:

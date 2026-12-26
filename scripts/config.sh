@@ -49,8 +49,13 @@ export DRY_RUN=${DRY_RUN-0}
 latest_release=0.7.11
 pinned_releases=(0.7.11)
 release=${FLARE_VERSION:-$latest_release}
-[[ " ${pinned_releases[*]} " == *" $release "* ]] ||
+pinned=0
+for candidate in "${pinned_releases[@]}"; do
+  if [[ $candidate == "$release" ]]; then pinned=1; fi
+done
+[[ $pinned == 1 ]] ||
   die "FLARE_VERSION=$release is not pinned in this checkout; the shipped patches apply to Hyperflare ${pinned_releases[*]}"
+unset pinned candidate
 export QWEN4_RELEASE=$release
 # Settings that existed only for Hyperflare 0.7.5. Each is standard in the pinned release.
 removed() { die "$1 was removed: $2. Delete it from .env and the shell."; }
@@ -127,6 +132,11 @@ esac
 # Both Unbound NVFP4 releases share one ModelOpt layout, so they share recipes and the managed exporter.
 unbound_layout=0
 if [[ $QWEN4_TARGET == unbound || $QWEN4_TARGET == unbound-v2 ]]; then unbound_layout=1; fi
+# Views converted from BF16 sources keep fused BF16 routed experts at any table precision.
+bf16_experts=0
+case $QWEN4_TARGET in
+  swift|mako-pro|mako-speed|unbound-bf16|qwen|omp|pi|kaio|super) bf16_experts=1 ;;
+esac
 export PLE_DTYPE=${PLE_DTYPE:-bf16}
 [[ $PLE_DTYPE == bf16 || $PLE_DTYPE == fp8 || $QWEN4_TARGET == eidonix ]] || die 'PLE_DTYPE must be bf16 or fp8'
 export HF_CACHE=${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}
@@ -197,9 +207,13 @@ case $QWEN4_EXPERIMENT in
     removed "QWEN4_EXPERIMENT=$QWEN4_EXPERIMENT" "Hyperflare $release provides it natively" ;;
   *) die 'unsupported QWEN4_EXPERIMENT; see .env.example' ;;
 esac
-# A BF16 n-gram table needs its own recipe patch; FP8 and NVFP4 tables do not.
-if [[ $PLE_DTYPE == bf16 ]]; then select_variant native; fi
-if [[ $DFLASH_DRAFTER == agent-merge ]]; then select_variant agent-merge; fi
+# Fused BF16 experts and a BF16 n-gram table need the BF16 layout recipe patch. The
+# Agent-Merge stack includes it, so that drafter exports for those targets too.
+if [[ $DFLASH_DRAFTER == agent-merge ]]; then
+  select_variant agent-merge
+elif [[ $bf16_experts == 1 || $PLE_DTYPE == bf16 ]]; then
+  select_variant native
+fi
 if [[ $QWEN4_TARGET == eidonix ]]; then select_variant hybrid-experts; fi
 export FLARE_QWEN4_GDN_REPLAY=${FLARE_QWEN4_GDN_REPLAY:-0}
 [[ $FLARE_QWEN4_GDN_REPLAY =~ ^[01]$ ]] || die 'FLARE_QWEN4_GDN_REPLAY must be 0 or 1'

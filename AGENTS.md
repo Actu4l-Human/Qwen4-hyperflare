@@ -4,7 +4,7 @@
 
 `Qwen4-hyperflare` prepares, locally signs, serves, and benchmarks **Qwen4-35B-A3B-Unbound-NVFP4** (and pinned alternative Qwen4 checkpoints/adapters) on a single **NVIDIA DGX Spark (GB10 / SM121, Ubuntu `aarch64`, Python 3.12)** using **NVIDIA Hyperflare** (`Ignition` for core export and native Rust `flare` for OpenAI-compatible serving on `127.0.0.1:8888/v1`).
 
-The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and an eight-entry scoped attachment cache. The launcher uses one pinned release for the exporter, runtime, and core record. `FLARE_VERSION` unset or empty selects the latest pin, currently the only one, 0.7.11. The managed exporter passes `--no-gpu-kv-codec`. The managed Flare source build includes stacked turn retention. Only the default profile has been exported and served on the GPU on 0.7.11. Other profiles, targets, drafters, and experiments have CPU checks only.
+The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and an eight-entry scoped attachment cache. The launcher uses one pinned release for the exporter, runtime, and core record. `FLARE_VERSION` unset or empty selects the latest pin, currently the only one, 0.7.11. Every export passes `--no-gpu-kv-codec`, which exists only through `patches/hyperflare-no-gpu-kv-codec.patch`. The managed Flare source build includes stacked turn retention. Only the default profile has been exported and served on the GPU on 0.7.11. Other profiles, targets, drafters, and experiments have CPU checks only.
 
 ## Directory & File Map
 

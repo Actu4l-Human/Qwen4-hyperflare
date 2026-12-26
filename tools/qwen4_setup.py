@@ -54,11 +54,12 @@ VARIANTS = {
     # The same recipe with two more pinned drafters. Dari installations keep their exporter.
     'multi-vision-drafters': (*_BASE, 'patches/hyperflare-qwen4-079-drafters.patch'),
     'bf12': ('patches/hyperflare-recipes-bf12-csr.patch', *_BASE, 'patches/hyperflare-qwen4-079-bf12-head.patch'),
-    # BF16 n-gram tables of the BF16 targets.
+    # BF16 layout: fused BF16 routed experts of the BF16 sources and merged adapters, and BF16 n-gram tables.
     'native': (*_BASE, 'patches/hyperflare-qwen4-native.patch'),
     # Eidonix: NVFP4 and MXFP8 routed experts in one checkpoint.
     'hybrid-experts': (*_BASE, 'patches/hyperflare-qwen4-hybrid-experts.patch'),
-    'agent-merge': (*_BASE, 'patches/hyperflare-qwen4-agent-merge.patch'),
+    # Carries the BF16 layout so the drafter exports for every target except Eidonix.
+    'agent-merge': (*_BASE, 'patches/hyperflare-qwen4-native.patch', 'patches/hyperflare-qwen4-agent-merge.patch'),
     'sorted-head': (*_BASE, 'patches/hyperflare-qwen4-sorted-head.patch'),
     'compact-verify': (*_BASE, 'patches/hyperflare-qwen4-compact-verify.patch'),
     # Deferred recurrent updates kept across speculative rounds.
