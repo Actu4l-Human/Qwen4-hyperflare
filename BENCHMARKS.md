@@ -13,7 +13,7 @@ The managed default builds its Ignition exporter and its patched Flare runtime f
 - **One long message edited near its end:** the [upstream runtime fixes](#upstream-runtime-fixes-on-the-079-default) reused 99.7% of a ~29,850-token message on the third variant and answered in 0.11–0.15 s instead of 4.72–4.78 s. The second variant paid 1–4% more. Cold mixed traffic showed no established change. [Chunk-end checkpoints (PR #1352)](#chunk-end-checkpoints-pr-1352) let 6 of 18 first edits with a short tail reuse the message, answering in 0.08–0.17 s instead of 1.9–3.2 s, with no measurable cost elsewhere. They are in the managed runtime.
 - **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
-- **Shipped default:** the [full suite on the 0.7.11 default](#full-suite-on-the-0711-default) completed every panel without a failed request. Its speed differences from the December 24 suite on 0.7.10 are within the 2–6% that one build shows between sessions, and the lower 8-client rate of the matched pair did not recur. With reasoning off, a [paired check](#repair-loop-with-reasoning-off) of the repair loop solved 70.0% of 240 attempts against 77.1% on the previous pair, but a [runtime and core crossover](#runtime-and-core-crossover) did not reproduce the drop.
+- **Shipped default:** the [full suite on the 0.7.11 default](#full-suite-on-the-0711-default) completed every panel without a failed request. Its speed differences from the December 24 suite on 0.7.10 are within the 2–6% that one build shows between sessions, and the lower 8-client rate of the matched pair did not recur. With reasoning off, a [paired check](#repair-loop-with-reasoning-off) of the repair loop solved 70.0% of 240 attempts against 77.1% on the previous pair, but a [runtime and core crossover](#runtime-and-core-crossover) did not reproduce the drop. The [rerun with #1352 and the code-focus default](#full-suite-with-chunk-end-checkpoints-and-code-focus) matched the first run. Its lower cold-mix edit score did not hold up over eight alternating servers.
 - **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
 - **Drafter choice:** [Prexon](#drafters-hugepages-and-three-upstream-changes) decoded tool calls 3–6% and edit replays 13–19% faster than Dari over six passes, and its one export prefilled prompts of 12,606 tokens and more 3–5% slower. It is opt-in (`DFLASH_DRAFTER=prexon`); Dari stays the default. Psionic took 9–11% more time per output token.
 - **Hugepages, a scheduler recheck, overlap schedules and newer kernels:** 2 MiB hugepages for the embedding table, upstream runtime PR #1416, recipes PR #713 and FlashInfer `4c58f170` each [tied their control](#drafters-hugepages-and-three-upstream-changes). None is applied.
@@ -562,6 +562,59 @@ Four fresh servers ran the shipped core `gb10-tp1-202612252329` with the default
 | 504-request mixed panel exact / 360; burst s | 359, 358; 312.48, 309.31 | 359, 357; 312.89, 312.83 |
 
 **No measurable difference elsewhere.** No request failed in any panel. Tool and edit decode were 3–6% lower on both B servers, but those prompts have about 500 tokens, far below the 8,193-token minimum for a chunk-end cut, and their accepted drafts matched (1,501–1,521 per server). The shipped build alone spread 214.0–222.3 / 121.2–131.4 tok/s over three servers of the December 26 suite. On the mixed panel both arms did the same checkpoint work: 913–938 snapshot publications and 2.01–2.04 s of extra checkpoint work per server. The managed runtime now includes #1352. The installed runtime is a fresh build of the same source and patches (sha256 `2b161f71…`); these builds are not byte-for-byte reproducible.
+
+### Full suite with chunk-end checkpoints and code focus
+
+On December 26, after the #1352 port and the `--focus auto` client default landed, we reran the [full suite](#full-suite-on-the-0711-default) at `16088d7`. The runtime is `flare-0.7.11-vision-6558b584f94c` (sha256 `2b161f71…`). The core is still `gb10-tp1-202612252329`. The panels, seeds, block order and commands are those of the first December 26 run, and each server again started from a launcher copy without `.env`. **No request failed in any panel.** The suite ran 64 commands on 16 fresh servers. All 13 non-zero exits were grade misses. Raw receipts are in the ignored `work/bench-20261226b/`. The `audit.py`, `table.py` and `compare.py` scripts in `work/bench-20261226/` take a suite directory, so `python3 -B compare.py ../bench-20261226 ../bench-20261226b` prints the comparison below.
+
+**This is an unpaired comparison of two runs on one day.** The earlier column is the first December 26 run, on `flare-0.7.11-vision` (sha256 `770f88a5…`) without #1352. No profiler ran.
+
+| Median [range] or per pass | First run, 0.7.11 | Rerun, 0.7.11 with #1352 |
+|---|---|---|
+| Cold mix wall, s (three core passes) | 65.75 [65.38, 66.12] | 66.91 [66.12, 67.10] |
+| Cold mix exact / 60 | 49, 49, 49 | 45, 47, 48 |
+| 1 / 8 clients, tok/s | 113.00 [110.64, 117.72] / 353.79 [351.84, 361.44] | 113.17 [100.79, 113.96] / 355.49 [348.72, 362.42] |
+| Emitted tokens per verification step | 3.410 [3.391, 3.436] | 3.398 [3.368, 3.411] |
+| Retention loop, s; exact / 4 | 6.72 [6.52, 6.81]; 3, 2, 2 | 6.60 [6.55, 6.73]; 2, 2, 2 |
+| Attachment replay correct | 48/48 each | 48/48 each |
+| Tool / edit decode, tok/s | 214.29 [214.00, 222.29] / 126.51 [121.23, 131.35] | 215.78 [214.61, 219.47] / 125.05 [120.28, 126.10] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 5, 3, 5 | 16, 16, 16; 3, 7, 4 |
+| 8-client media burst graded; summed req/s | 1,524/1,536; 25.40 [25.24, 25.75] | 1,530/1,536; 25.51 [25.41, 25.71] |
+| Model protocol: tool calls / edit replay exact / 64 | 64, 64 / 16, 22 | 64, 63 / 21, 18 |
+| xhigh repair loop solved / 24; completion tokens | 22, 24; 10,419, 7,683 | 24, 24; 6,759, 5,994 |
+| Repair loop high / low / off solved / 12 | 11, 12 / 12, 11 / 7, 6 | 10, 11 / 10, 11 / 7, 9 |
+| One-shot repairs off / high / 12 | 10, 9 / 12, 12 | 10, 10 / 12, 12 |
+| Public subsets off; high / 36 (hit cap) | 33, 32; 24 (9), 28 (7) | 32, 33; 29 (4), 30 (4) |
+| Media screen exact / 80; burst s | 80, 80; 65.89, 65.78 | 80, 80; 64.61, 65.11 |
+| Full panel exact / 360; burst s | 360, 358; 316.83, 312.72 | 359, 359; 317.48, 319.67 |
+| Context facts / 30; cold 128K / 256K / 980K first token, s | 30; 19.83 / 43.38 / 250.96 | 30; 19.87 / 43.42 / 250.84 |
+| `bench.py` code / chat decode, tok/s (three servers) | 120.5 [116.8, 121.5] / 78.9 [78.4, 79.0] | 113.5 [113.4, 114.7] / 77.6 [77.5, 82.4] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,924 / 6,614 / 6,891 / 6,630 | 6,018 / 6,606 / 6,865 / 6,833 |
+| AA AgentPerf 168-turn replay: wall; first token p50 / p95 | 278.14 s; 0.140 / 0.639 s | 301.83 s; 0.140 / 0.634 s |
+| Scheduler newcomer exact; first token p50 [range] | 12/12; 0.287 s [0.137, 0.554] | 12/12; 0.304 s [0.137, 0.592] |
+| Responses branches exact; median branch, stateless / chained | 16/16 each; 0.124 / 0.117 s | 16/16 each; 0.126 / 0.117 s |
+
+**Most rows did not move.** The cold mix wall rose by 1.8% with overlapping ranges, and `compare_draft_mix.py` puts every pass's change in time per output token inside a 95% paired-burst interval that includes zero (+0.6%, +1.3%, +2.4%, −1.1% and +2.0%). The 1- and 8-client rates, tool and edit decode, the media burst and the long-context first tokens changed by 1.2% or less. Two three-pass ranges do not overlap: `bench.py` code decode fell by 5.8% and the 50,320-token prefill rose by 3.1%. The other three prefill sizes changed by 1.6% or less. In its own trial #1352 added a checkpoint copy that made a cold prompt up to 1.1% slower, so we do not credit it with the faster 50,320-token row.
+
+**The AA replay is one run.** It took 301.83 s against 278.14 s (+8.6%) for identical work: 168/168 turns, 30,883 output tokens and a 92.8% cached-prompt fraction. Its first-token p50 and p95 moved by under 1%. One AA replay cannot resolve differences under about 15% on this host.
+
+**Some counts were lower.** Cold-mix exact scores were 45, 47 and 48 of 60, where the first run scored 49 in every pass. The whole drop came from the edit task, at 0–4 of 15 per pass. The control servers of the [#1352 trial](#chunk-end-checkpoints-pr-1352), on the first run's runtime, had already scored 49 and 45. Single passes also scored lower on tool calls (63/64) and on the repair loop at high reasoning (10 and 11 of 12, against 11 and 12). Each of these rows rests on 12 to 64 attempts per pass, and we did not retest them. Fewer public answers at high reasoning hit the token cap (4 against 7–9), and the xhigh loops used 29.5% fewer completion tokens. Both rows measure how long the model reasons, not how fast the server runs.
+
+#### Alternating checks of the runtime
+
+We tested the cold-mix edit score, code decode and the scheduler with the two runtimes taking turns. Eight fresh servers ran each check in the order O, N, N, O, O, N, N, O. O is the first run's runtime (`770f88a5…`, launcher copy `12f52ae`). N is the #1352 runtime (`2b161f71…`, launcher copy `16088d7`). Both served the same core with the same flags. The first check ran `tools/bench_draft_mix.py --split benchmark` once per server; all 720 requests succeeded. The second ran `tools/bench.py --seed 8321` and then `tools/bench_scheduler.py`. `work/bench-20261226b/ab_report.py` prints every row; `mix_ab.sh` and `dec_ab.sh` in the same directory ran the checks.
+
+| Four servers per arm | O, first run's runtime | N, #1352 runtime |
+|---|---|---|
+| Cold mix exact / 60 | 50, 49, 47, 48 | 46, 46, 48, 50 |
+| Edit task exact / 15 | 5, 4, 2, 3 | 1, 1, 3, 5 |
+| Config, Python and tool tasks exact / 45 | 45 each | 45 each |
+| Cold mix wall, s | 67.79 [66.47, 68.76] | 68.31 [67.76, 68.97] |
+| `bench.py` code / chat decode, tok/s | 116.3 [112.2, 120.7] / 81.15 [78.4, 82.8] | 118.6 [114.4, 134.3] / 77.45 [74.8, 81.0] |
+| `bench.py` uncached prefill at 50,320 tokens, tok/s | 6,766 [6,517, 6,845] | 6,759 [6,495, 6,855] |
+| Scheduler newcomer exact; first token p50 | 12/12 each; 0.237 s [0.235, 0.245] | 12/12 each; 0.237 s [0.182, 0.257] |
+
+**None of the three differences held up in the alternating checks.** The edit task scored 14/60 on O and 10/60 on N (Fisher p = 0.49), and the whole cold mix 194 and 190 of 240 (p = 0.73). #1352 acts only on one message of at least 8,193 tokens, and the longest cold-mix edit prompt has 450 tokens. The larger edit samples of the suite also did not move: edit replay scored 39/128 against 38/128 in the first run, and the tool-loop edits 14/48 against 13/48. Code decode was 2.0% higher on N with overlapping ranges, so the suite's −5.8% did not recur. Chat decode was 4.6% lower on N, but O alone spread from 78.4 to 82.8 tok/s. The scheduler newcomer p50 was identical. The managed default stays as shipped at `16088d7`.
 
 ### Unbound v2.0 against v1.4
 

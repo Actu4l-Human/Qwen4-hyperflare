@@ -498,19 +498,21 @@ For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a d
 
 ### December 26 benchmarks on 0.7.11
 
-The December 26 [full suite on the 0.7.11 default](BENCHMARKS.md#full-suite-on-the-0711-default) measured the installed default: the managed 0.7.11 exporter and patched 0.7.11 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. The host ran Ubuntu 26.04 with driver 620.73.04 and the 64 KiB-page kernel. Each benchmark used a fresh server, and no request failed in any panel. The right column is the [same suite on December 24](BENCHMARKS.md#full-suite-after-the-host-update), which served a 0.7.9 export on the patched 0.7.10 runtime on the same host. The two runs were not paired.
+On December 26 we ran the [full suite](BENCHMARKS.md#full-suite-on-the-0711-default) twice on the installed default: the managed 0.7.11 exporter and patched 0.7.11 runtime, the signed Unbound v1.4 + Dari `dflash2-mxfp8` core, eight lanes, two image slots and 393,216 KV tokens. The [rerun](BENCHMARKS.md#full-suite-with-chunk-end-checkpoints-and-code-focus) added [chunk-end checkpoints (PR #1352)](BENCHMARKS.md#chunk-end-checkpoints-pr-1352) to the runtime and made `--focus auto` the client default. The host ran Ubuntu 26.04 with driver 620.73.04 and the 64 KiB-page kernel. Each benchmark used a fresh server, and no request failed in any panel of either run. The right column is the [same suite on December 24](BENCHMARKS.md#full-suite-after-the-host-update), which served a 0.7.9 export on the patched 0.7.10 runtime on the same host. The runs were not paired.
 
-| Measurement | December 26, 0.7.11 | December 24, 0.7.10 |
-|---|---|---|
-| Single-request code / chat decode (`bench.py`, three servers) | 120.5 / 78.9 tok/s | 116.6 / 76.4 tok/s |
-| Uncached prefill and first token at 50,320 tokens | 6,630 tok/s, 7.60 s | 6,574 tok/s, 7.67 s |
-| Cold first token at 128K / 256K / 980K tokens (1M server) | 19.83 / 43.38 / 250.96 s, 30/30 facts | 20.46 / 44.50 / 256.08 s, 30/30 facts |
-| Cold mixed coding and prose, 1 / 8 clients | 113.0 / 353.8 tok/s | 108.2 / 352.5 tok/s |
-| 504-request mixed media panel | 360/360 and 358/360 exact | 357/360 and 359/360 exact |
-| 8-client media burst | 1,524/1,536 graded, 25.40 req/s | 1,526/1,536 graded, 24.90 req/s |
-| AA AgentPerf 168-turn replay | 278.14 s, 168/168 turns | 321.59 s, 168/168 turns |
+| Measurement | December 26 rerun, 0.7.11 with #1352 | December 26, 0.7.11 | December 24, 0.7.10 |
+|---|---|---|---|
+| Single-request code / chat decode (`bench.py`, three servers) | 113.5 / 77.6 tok/s | 120.5 / 78.9 tok/s | 116.6 / 76.4 tok/s |
+| Uncached prefill and first token at 50,320 tokens | 6,833 tok/s, 7.38 s | 6,630 tok/s, 7.60 s | 6,574 tok/s, 7.67 s |
+| Cold first token at 128K / 256K / 980K tokens (1M server) | 19.87 / 43.42 / 250.84 s, 30/30 facts | 19.83 / 43.38 / 250.96 s, 30/30 facts | 20.46 / 44.50 / 256.08 s, 30/30 facts |
+| Cold mixed coding and prose, 1 / 8 clients | 113.2 / 355.5 tok/s | 113.0 / 353.8 tok/s | 108.2 / 352.5 tok/s |
+| 504-request mixed media panel | 359/360 and 359/360 exact | 360/360 and 358/360 exact | 357/360 and 359/360 exact |
+| 8-client media burst | 1,530/1,536 graded, 25.51 req/s | 1,524/1,536 graded, 25.40 req/s | 1,526/1,536 graded, 24.90 req/s |
+| AA AgentPerf 168-turn replay | 301.83 s, 168/168 turns | 278.14 s, 168/168 turns | 321.59 s, 168/168 turns |
 
-Most rates are 2–5% higher than on December 24. The same 0.7.11 build, measured on December 25, differs from this run by 2–6% on several rows. The differences are therefore within the drift between sessions and are not attributed to the release. On this host, one AA replay cannot show a change under about 15%, so the 278.14 s row does not establish a gain.
+The rerun matched the first December 26 run. Its 1- and 8-client rates, media burst and long-context first tokens changed by 0.5% or less, and its cold-mix wall rose by 1.8% with overlapping ranges. Three rows looked worse: `bench.py` code decode (−5.8%), the cold-mix exact score (45–48 of 60, all from the edit task, against 49 in every pass of the first run) and the scheduler's newcomer first token (+6.2%). Eight more servers then ran the [two runtimes in alternation](BENCHMARKS.md#alternating-checks-of-the-runtime). None of the three held up: code decode was 2.0% higher with #1352, the edit task scored 10/60 against 14/60 (Fisher p = 0.49) and the newcomer first token was identical. The AA row (+8.6%) is one replay of identical work.
+
+Against December 24, most rates are 2–5% higher. The same 0.7.11 build, measured on December 25, differs from the first December 26 run by 2–6% on several rows. The differences are therefore within the drift between sessions and are not attributed to the release. On this host, one AA replay cannot show a change under about 15%, so neither the 278.14 s nor the 301.83 s row establishes a change.
 
 With reasoning off, a first [paired check](BENCHMARKS.md#repair-loop-with-reasoning-off) of the repair loop solved 70.0% on 0.7.11 against 77.1% for the 0.7.9 export on the 0.7.10 runtime. A [crossover of both runtimes with both cores](BENCHMARKS.md#runtime-and-core-crossover) did not reproduce the drop: the 0.7.11 pair solved 73.3% and the previous pair 69.4%, over 180 attempts each. Neither the runtime nor the core lowered the solve rate. We read the first check as run-to-run variation in two cases, not as a regression.
 
