@@ -1,19 +1,21 @@
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index e96e80f60c7a14b9a67324560b25d18501c60259..0300eb7f2ffd3dee26ebf634719c27f127ee2d3e 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -168,6 +168,12 @@
+@@ -175,6 +175,12 @@ class PreparationConfig(BasePreparationConfig):
+     def target_head_quantization(self) -> str | None:
          return self.parameters.target_head_quantization
  
-     @property
++    @property
 +    def hybrid_draft_options(self):
 +        return (getattr(self.parameters, "dflash2_hybrid_draft", "off"),
 +                getattr(self.parameters, "dflash2_cutoff_model", None),
 +                getattr(self.parameters, "dflash2_draft_trace", False))
 +
-+    @property
+     @property
      def stream_overlap(self) -> bool:
          return self.parameters.stream_overlap.enabled
- 
-@@ -232,6 +238,12 @@
+@@ -232,6 +238,12 @@ class PreparationConfig(BasePreparationConfig):
              raise ValueError("online_mxfp8_scope requires online_mxfp8")
          if self.speculative_method not in ("mtp", "dflash2", "tether"):
              raise ValueError("speculative method must be mtp, dflash2 or tether")
@@ -26,7 +28,7 @@
          if self.mtp and self.speculative_method == "dflash2":
              if self.draft_snapshot is None:
                  raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
-@@ -427,6 +439,9 @@
+@@ -434,6 +446,9 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
                      config.tiered_moe_offload, world_size=world_size,
                  )
              )
@@ -36,7 +38,7 @@
          value["draft"] = None
          if config.mtp:
              value["draft"] = dict(method=config.speculative_method,
-@@ -970,6 +985,8 @@
+@@ -1018,6 +1033,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
      collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
      # Both tuning and compiled forwards depend on the projection layout and checkpoint.
      tether_identity = _tether_identity(config, draft_config) if has_tether else None
@@ -44,8 +46,8 @@
 +    use_hybrid = hybrid_options != ("off", None, False)
      session = preparation_session(
          compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
-         native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-@@ -989,7 +1006,8 @@
+         native_dense_activations=config.native_dense_activations, force_dense_a16=config.force_dense_a16,
+@@ -1043,7 +1060,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                     **({} if config.target_head_quantization is None else {
                         "target_head_quantization": config.target_head_quantization})},
@@ -55,7 +57,7 @@
          headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
      session.__enter__()
      graphs = {}
-@@ -1103,6 +1121,8 @@
+@@ -1160,6 +1178,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                           logprob_runtime=logprob_gather_collective)
                      if has_tether:
                          draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=g.valid_vocab_size)
@@ -64,25 +66,26 @@
                  else:
                      from .speculative_model import SpeculativePreparation
                      draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
-@@ -1435,6 +1455,7 @@
+@@ -1508,12 +1528,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
          from .export import disposable_ranges
  
          export_zero_ranges = disposable_ranges(cache=final_cache)
 +        hybrid_draft = getattr(speculation, "hybrid_draft", None)
-         # Omit the duplicated draft_head root when it shares weights.lm_head so every
-         # MXFP8LinearWeight leaf tensor is declared once in the export manifest.
-         declared_draft_head = None if draft_head is weights.lm_head else draft_head
-@@ -1452,6 +1473,7 @@
+         return PreparedModel(rebuild_weights=_rebuild_weights(weights, mtp_weights, draft_weights, draft_head),
+             device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+             **tiered_export,
              export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                  *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
                                  *(tether_channel.zero_ranges() if tether_channel else ()),
 +                                *(hybrid_draft.zero_ranges() if hybrid_draft is not None else ()),
+                                 *(vision_embedding_cache.zero_ranges() if vision_embedding_cache is not None else ()),
                                  *tiered.zero_ranges()),
              export_events=export_table.events(),
-             grammar_delivery=grammar_delivery,
+diff --git a/hyperflare_recipes/recipes/qwen38/dflash.py b/hyperflare_recipes/recipes/qwen38/dflash.py
+index cc95b786d01fc16ae728cf2c02638a9d83d242d7..06dbc44ab5f1f9f156344e737853c783b1c26ad9 100644
 --- a/hyperflare_recipes/recipes/qwen38/dflash.py
 +++ b/hyperflare_recipes/recipes/qwen38/dflash.py
-@@ -205,8 +205,9 @@
+@@ -205,8 +205,9 @@ class PreparedTarget:
  
  
  class PreparedQwenContextAbsorption:
@@ -93,7 +96,7 @@
          self.compilation_variant = (
              "grammar" if getattr(decoder, "grammar_delivery", None) is not None else "shared"
          )
-@@ -241,6 +242,8 @@
+@@ -241,6 +242,8 @@ class PreparedQwenContextAbsorption:
              )
          _, _, auxiliary, _ = decoder(runtime)
          self.context(auxiliary.draft_features, metadata.lengths, metadata)
@@ -102,7 +105,7 @@
  
  
  class SpeculativePreparation(DFlash2Preparation):
-@@ -251,7 +254,8 @@
+@@ -251,7 +254,8 @@ class SpeculativePreparation(DFlash2Preparation):
                   sampling_workspace=None, gather_runtime=None, result_runtime=None,
                   shortlist_runtime=None, qsa_gather_runtime=None,
                   block_proposal_broadcast=False, shortlist_only=False,
@@ -112,7 +115,7 @@
          self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
          self.context, self.max_cache_pages = context, max_cache_pages
          self.qsa_gather_runtime = qsa_gather_runtime
-@@ -259,6 +263,15 @@
+@@ -259,6 +263,15 @@ class SpeculativePreparation(DFlash2Preparation):
          self.decoders, self.owners = [], []
          self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
          self.draft_tables = None
@@ -128,7 +131,7 @@
          g = weights.geometry
          heads = next(iter(pool.gdn.values())).recurrent.shape[1]
          key_heads = g.linear_num_key_heads // weights.shard.world_size
-@@ -285,6 +298,17 @@
+@@ -285,6 +298,17 @@ class SpeculativePreparation(DFlash2Preparation):
              valid_vocabulary=getattr(g, "valid_vocab_size", g.vocab_size),
              head_activation_mode="a16" if draft_head is not None else "auto")
  
@@ -146,7 +149,7 @@
      def buffers(self):
          return {}
  
-@@ -302,7 +326,8 @@
+@@ -302,7 +326,8 @@ class SpeculativePreparation(DFlash2Preparation):
              session=self.session, name=name + ".context", workspace=self.workspace,
              runtime=self.gather_runtime, coordinator=self.collectives["coordinator"],
              compact_prefill=True, examples=self.examples)
@@ -156,51 +159,9 @@
          self.owners.append(operation)
          return operation
  
---- a/hyperflare_recipes/recipes/qwen38/recipe.py
-+++ b/hyperflare_recipes/recipes/qwen38/recipe.py
-@@ -47,6 +47,7 @@
- from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
- from .draft_config import DRAFTERS, draft_spec
- from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
-+from .hybrid_draft_config import MODES as HYBRID_DRAFT_MODES, validate_hybrid
- 
- # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
- _TARGET_PAGE_LAYERS = 12
-@@ -655,6 +656,20 @@
-         False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
-         requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
-     )
-+    dflash2_hybrid_draft: str = param(
-+        "off", flag="--dflash2-hybrid-draft", choices=HYBRID_DRAFT_MODES,
-+        group="advanced options", scope=ParameterScope.DEPLOYMENT,
-+        manifest_key="dflash2_hybrid_draft", help="select Qwen4 DFlash2 copy drafting and/or learned cutoff",
-+    )
-+    dflash2_cutoff_model: str | None = param(
-+        None, flag="--dflash2-cutoff-model", metavar="MODEL", value_type=str,
-+        group="advanced options", scope=ParameterScope.DEPLOYMENT,
-+        manifest_key="dflash2_cutoff_model", help="calibrated numeric model from tools/fit_draft.py (learned/both)",
-+    )
-+    dflash2_draft_trace: bool = param(
-+        False, flag="--dflash2-draft-trace", group="advanced options", scope=ParameterScope.DEPLOYMENT,
-+        manifest_key="dflash2_draft_trace", help="capture confidence-only trace data for cutoff calibration",
-+    )
- 
-     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-         size = super().adjust_weights_bytes(weights_bytes, context)
-@@ -679,6 +694,13 @@
- 
-     def validate(self, context: ParameterContext) -> None:
-         super().validate(context)
-+        spec = self.speculation
-+        try:
-+            validate_hybrid(self.dflash2_hybrid_draft, self.dflash2_cutoff_model, self.dflash2_draft_trace,
-+                            dflash2=spec is not None and spec.method == "dflash2", world_size=context.world_size,
-+                            draft_tokens=0 if spec is None else spec.draft_tokens)
-+        except ValueError as exc:
-+            raise UsageError(str(exc)) from exc
-         if self.dflash2_drafter is not None and (self.speculation is None or self.speculation.method != "dflash2"):
-             raise UsageError("--dflash2-drafter requires --speculative-method dflash2")
-         if self.speculation is None or self.speculation.method != "tether":
+diff --git a/hyperflare_recipes/recipes/qwen38/hybrid_draft.py b/hyperflare_recipes/recipes/qwen38/hybrid_draft.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..aacc6f5450ba57f8293602b74e46aaad467599c8
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft.py
 @@ -0,0 +1,231 @@
@@ -435,6 +396,9 @@
 +        if policy.copy:
 +            policy.append_committed(proposal, result[2])
 +        return proposal, result
+diff --git a/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py b/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3ca50f7fa206deada451f4efea4cdd7f1a1ca48
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/hybrid_draft_config.py
 @@ -0,0 +1,34 @@
@@ -472,6 +436,56 @@
 +        parse_cutoff(model)
 +    elif model is not None:
 +        raise ValueError("--dflash2-cutoff-model requires learned or both mode")
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index d21b3ce40e21ac011e3c949fe102b152381ae72f..4b6ba8717e4a01b0a7d40f6e79b07eb4dc9fe0a7 100644
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -48,6 +48,7 @@ from hyperflare_recipes.parameters import (
+ from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
+ from .draft_config import DRAFTERS, draft_spec
+ from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
++from .hybrid_draft_config import MODES as HYBRID_DRAFT_MODES, validate_hybrid
+ 
+ # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
+ _TARGET_PAGE_LAYERS = 12
+@@ -706,6 +707,20 @@ class Qwen4Parameters(Qwen38Parameters):
+         False, flag="--tether-ple", group="advanced options", scope=ParameterScope.DRAFT_WEIGHT,
+         requires_speculation=True, help="read the target n-gram embeddings for the pending Tether token",
+     )
++    dflash2_hybrid_draft: str = param(
++        "off", flag="--dflash2-hybrid-draft", choices=HYBRID_DRAFT_MODES,
++        group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_hybrid_draft", help="select Qwen4 DFlash2 copy drafting and/or learned cutoff",
++    )
++    dflash2_cutoff_model: str | None = param(
++        None, flag="--dflash2-cutoff-model", metavar="MODEL", value_type=str,
++        group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_cutoff_model", help="calibrated numeric model from tools/fit_draft.py (learned/both)",
++    )
++    dflash2_draft_trace: bool = param(
++        False, flag="--dflash2-draft-trace", group="advanced options", scope=ParameterScope.DEPLOYMENT,
++        manifest_key="dflash2_draft_trace", help="capture confidence-only trace data for cutoff calibration",
++    )
+ 
+     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+         size = super().adjust_weights_bytes(weights_bytes, context)
+@@ -728,6 +743,13 @@ class Qwen4Parameters(Qwen38Parameters):
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        spec = self.speculation
++        try:
++            validate_hybrid(self.dflash2_hybrid_draft, self.dflash2_cutoff_model, self.dflash2_draft_trace,
++                            dflash2=spec is not None and spec.method == "dflash2", world_size=context.world_size,
++                            draft_tokens=0 if spec is None else spec.draft_tokens)
++        except ValueError as exc:
++            raise UsageError(str(exc)) from exc
+         entries = self.vision_embedding_cache_entries
+         if type(entries) is not int or not 0 <= entries <= 32:
+             raise UsageError("--vision-attachment-cache-entries must be in [0, 32]")
+diff --git a/tests/recipes/test_qwen4_hybrid_draft.py b/tests/recipes/test_qwen4_hybrid_draft.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca46006654719526c6ffb583f6ef946b276e3a41
 --- /dev/null
 +++ b/tests/recipes/test_qwen4_hybrid_draft.py
 @@ -0,0 +1,115 @@

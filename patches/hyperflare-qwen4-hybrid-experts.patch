@@ -1,8 +1,29 @@
-# Mixed Qwen4 dispatch adapted from local-inference-lab/hyperflare-recipes PR #165.
-
+diff --git a/hyperflare_recipes/components/weights.py b/hyperflare_recipes/components/weights.py
+index 19ef5b706d891a25d76306adfc0ebb97ca962af0..c26b93e4122b0c031c4afba38dfd40a2cc669e72 100644
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -1969,9 +1969,13 @@ class DirectWeightLoader:
+                 self._copy(scales, scale[:, first // 32:last // 32] if is_down else scale[first:last])
+         self._session.flush()
+         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
+-        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
+-            w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
+-            w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
++        # b12x builds its swizzled MXFP8 scales and alphas with Torch, not
++        # allocate(), and caches their pointers in the launch views. Keep those
++        # allocations alive from the start; the raw scale grids stay transient.
++        with retained_storage_context():
++            return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
++                w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
++                w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
+ 
+     @cached_property
+     def exl3_manifest(self):
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index e96e80f60c7a14b9a67324560b25d18501c60259..80cca0c4eb8cdfc8cf349ae2b51312b4e1ca36fc 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -71,6 +71,7 @@
+@@ -71,6 +71,7 @@ from .checkpoint_schema import (
      MAX_SCALED_CONTEXT,
      MODEL_ID,
      REVISION,
@@ -10,7 +31,7 @@
  )
  from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
  from .qsa_sharded import (
-@@ -773,6 +774,17 @@
+@@ -802,6 +803,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
      if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
          raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
      g = manifest.geometry
@@ -25,12 +46,14 @@
 +            raise ValueError("Qwen MXFP8 routed experts do not support tiered MoE offload")
 +        if config.force_moe_decode_a16 and not any(entry.get("quant_algo") == "NVFP4" for entry in routed):
 +            raise ValueError("force_moe_decode_a16 requires at least one calibrated NVFP4 routed-expert layer")
-     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
-     from ignition.preparation import core_snapshot
- 
+     vision_cache_entries = getattr(config.parameters, "vision_embedding_cache_entries", 0)
+     if (type(vision_cache_entries) is not int or not 0 <= vision_cache_entries <= 32
+             or vision_cache_entries and (g is not QWEN4_35B_GEOMETRY or shard.world_size != 1 or not config.image_concurrency)):
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+index 4ef1b5e9b440862925516d90f243130c503acf08..f49582b23d1c2d9bcdd192a6945a3ef6c6f14317 100644
 --- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
 +++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
-@@ -246,16 +246,16 @@
+@@ -244,16 +244,16 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
          fmt, mode = expert_format(quantization, f"{prefix}.experts")
          if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
              expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
@@ -56,49 +79,36 @@
      for proj, rows, columns in (
          ("gate_proj", shared_intermediate, hidden),
          ("up_proj", shared_intermediate, hidden),
+diff --git a/hyperflare_recipes/recipes/qwen38/moe.py b/hyperflare_recipes/recipes/qwen38/moe.py
+index d3416755f3751a4f28f8c663af5a2f9d2ea33ab9..1f17d8691ca18ab59e43c7452f32195f8da48cb7 100644
 --- a/hyperflare_recipes/recipes/qwen38/moe.py
 +++ b/hyperflare_recipes/recipes/qwen38/moe.py
-@@ -172,6 +172,17 @@
-             if tiered_packer is not None
-             else loader.load_experts(layer, scale_scratch=scale_scratch)
-         )
-+        experts_a4_prefill = False
-+        if loader.force_moe_decode_a16:
+@@ -176,7 +176,17 @@ class QwenMoeWeights:
+         device = torch.device(loader.device)
+         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
+         prefill_mode = getattr(loader, "moe_prefill_activation", None)
+-        use_a4_prefill = bool(loader.force_moe_decode_a16 and prefill_mode != "a16")
++        use_a4_prefill = False
++        if loader.force_moe_decode_a16 and prefill_mode != "a16":
 +            activation = getattr(getattr(experts, "plan", None), "activation", None)
 +            if activation is not None and hasattr(activation, "a4_prefill"):
-+                experts_a4_prefill = bool(activation.a4_prefill)
++                use_a4_prefill = bool(activation.a4_prefill)
 +            else:
 +                # Offloaded weights may not retain a plan until their first use.
 +                from ignition.preparation.quantization import expert_format
 +
 +                fmt, mode = expert_format(loader.quantization, f"{prefix}.experts")
-+                experts_a4_prefill = fmt in ("nvfp4", "nvfp4_csf") and mode == "a4"
-         device = torch.device(loader.device)
-         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
++                use_a4_prefill = fmt in ("nvfp4", "nvfp4_csf") and mode == "a4"
+         a4_prefill_terms = 2 if (use_a4_prefill and prefill_mode == "a4-2term") else None
          shared_replicated = (
-@@ -182,7 +193,7 @@
-                 and tiered_packer is None
-                 and layer >= 1
-                 and loader.shard.world_size > 1
--                and loader.force_moe_decode_a16
-+                and experts_a4_prefill
-             )
-             else None
-         )
-@@ -190,7 +201,7 @@
-             router,
-             experts,
-             shared,
--            experts_a4_prefill=loader.force_moe_decode_a16,
-+            experts_a4_prefill=experts_a4_prefill,
-             shared_replicated=shared_replicated,
-             router_and_gate=router_and_gate,
-         )
+             SharedExpertWeights.load_replicated(loader, layer, gate=shared.gate)
+diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
+index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..7671382a4e4644221cc3dd1ae2091be2a0478fb0 100644
 --- a/hyperflare_recipes/recipes/qwen38/weights.py
 +++ b/hyperflare_recipes/recipes/qwen38/weights.py
-@@ -473,6 +473,14 @@
-                 expert_ids=ids,
-             )
+@@ -470,6 +470,14 @@ class QwenWeightLoader(DirectWeightLoader):
+         ids = _expert_ids(layer, expert_ids, geometry=g)
+         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
          fmt, mode = expert_format(self.quantization, prefix)
 +        if fmt == "mxfp8":
 +            if self.expert_scale_compression is not None:
@@ -109,49 +119,13 @@
 +                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
 +            )
          activation_options = {}
+         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
          if self.force_moe_decode_a16:
-             if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
---- a/hyperflare_recipes/components/weights.py
-+++ b/hyperflare_recipes/components/weights.py
-@@ -1629,9 +1629,13 @@
-                 self._copy(scales, scale[:, first // 32:last // 32] if is_down else scale[first:last])
-         self._session.flush()
-         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
--        return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
--            w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
--            w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
-+        # b12x builds its swizzled MXFP8 scales and alphas with Torch, not
-+        # allocate(), and caches their pointers in the launch views. Keep those
-+        # allocations alive from the start; the raw scale grids stay transient.
-+        with retained_storage_context():
-+            return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
-+                w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
-+                w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
- 
-     @cached_property
-     def exl3_manifest(self):
---- a/tests/recipes/test_qwen38_decoder_capacity.py
-+++ b/tests/recipes/test_qwen38_decoder_capacity.py
-@@ -564,6 +564,8 @@
-         device=torch.device("cuda", 0),
-         shard=TensorParallelShard(0, 2),
-         force_moe_decode_a16=True,
-+        quantization={f"model.language_model.layers.{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
-+                      for layer in (0, 1)},
-         load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
-         load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
-     )
-@@ -616,6 +618,7 @@
-             device=device,
-             shard=TensorParallelShard(0, world),
-             force_moe_decode_a16=a16,
-+            quantization={"model.language_model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}},
-             load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
-             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
-         )
+diff --git a/tests/components/test_weight_formats_cuda.py b/tests/components/test_weight_formats_cuda.py
+index 23717f5d863295e0f78600ac64d1297738efcce4..01c2427a1865e8c17350c62ae22b4aef37900d21 100644
 --- a/tests/components/test_weight_formats_cuda.py
 +++ b/tests/components/test_weight_formats_cuda.py
-@@ -26,6 +26,34 @@
+@@ -27,6 +27,34 @@ def checkpoint(path, tensors, layers):
      return inspect_indexed_checkpoint(path)
  
  
@@ -186,9 +160,33 @@
  @pytest.mark.parametrize("local,tokens", [(96, 1), (192, 7), (384, 128), (864, 4), (1728, 1), (384, 4096)])
  @torch.no_grad()
  def test_mxfp8_gate_up_conversion_and_compiled_mlp(local, tokens):
+diff --git a/tests/recipes/test_qwen38_decoder_capacity.py b/tests/recipes/test_qwen38_decoder_capacity.py
+index e520dc63ebecabcba712d6dcce42136ae4f9fbbf..d820d098ebcfdee72bfaf88a15c0b61eeaa47fb2 100644
+--- a/tests/recipes/test_qwen38_decoder_capacity.py
++++ b/tests/recipes/test_qwen38_decoder_capacity.py
+@@ -564,6 +564,8 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
+         device=torch.device("cuda", 0),
+         shard=TensorParallelShard(0, 2),
+         force_moe_decode_a16=True,
++        quantization={f"model.language_model.layers.{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
++                      for layer in (0, 1)},
+         load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+         load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+     )
+@@ -616,6 +618,7 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
+             device=device,
+             shard=TensorParallelShard(0, world),
+             force_moe_decode_a16=a16,
++            quantization={"model.language_model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}},
+             load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+         )
+diff --git a/tests/recipes/test_qwen4_hybrid_experts.py b/tests/recipes/test_qwen4_hybrid_experts.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..55a0d78b9d953efddcae9bb1e045c7630da6fdf5
 --- /dev/null
 +++ b/tests/recipes/test_qwen4_hybrid_experts.py
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,82 @@
 +# SPDX-License-Identifier: Apache-2.0
 +
 +"""CPU coverage for mixed Qwen4 routed expert schema and dispatch."""
@@ -264,7 +262,10 @@
 +                                 force_moe_decode_a16=True, device=torch.device("cpu"))
 +        with patch.object(SharedExpertWeights, "load", return_value=object()):
 +            for experts in ((a4, a8), (object(), object())):
-+                with self.subTest(has_plan=hasattr(experts[0], "plan")):
-+                    loader.load_experts = lambda layer, **kwargs: experts[layer]
-+                    self.assertTrue(QwenMoeWeights.load(loader, 0).experts_a4_prefill)
-+                    self.assertFalse(QwenMoeWeights.load(loader, 1).experts_a4_prefill)
++                loader.load_experts = lambda layer, **kwargs: experts[layer]
++                for mode, a4, terms in ((None, True, None), ("a4-2term", True, 2), ("a16", False, None)):
++                    with self.subTest(has_plan=hasattr(experts[0], "plan"), prefill=mode):
++                        loader.moe_prefill_activation = mode
++                        nvfp4, mxfp8 = (QwenMoeWeights.load(loader, layer) for layer in (0, 1))
++                        self.assertEqual((nvfp4.experts_a4_prefill, nvfp4.experts_a4_prefill_terms), (a4, terms))
++                        self.assertEqual((mxfp8.experts_a4_prefill, mxfp8.experts_a4_prefill_terms), (False, None))

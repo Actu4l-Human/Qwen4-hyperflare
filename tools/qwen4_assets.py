@@ -30,12 +30,6 @@ _MIB = 1024 * 1024
 _TARGET = "aarch64-unknown-linux-gnu"
 _UV_DIR = f"uv-{_TARGET}"
 _RUST_DIR = f"rust-1.100.1-{_TARGET}"
-_FLARE = _Asset(
-    "https://github.com/NVIDIA/hyperflare-inference/releases/download/v0.7.5/flare-linux-arm64.tgz",
-    "df482934aeebe77a795a42ae2caf40e4ade1f230e40a6066fb25e5a9b11ade4d",
-    512 * _MIB,
-    1024 * _MIB,
-)
 _UV = _Asset(
     f"https://github.com/astral-sh/uv/releases/download/0.13.6/{_UV_DIR}.tar.gz",
     "229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d",
@@ -130,12 +124,6 @@ def _executable(path: Path, asset: _Asset) -> Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise RuntimeError(f"{asset.filename}: missing executable {path.name}")
     return path
-
-
-def install_flare(root: Path) -> Path:
-    """Install the pinned stock Flare 0.7.5 runtime and notices under the caller's private staging root."""
-    _unpack(root, _FLARE, root)
-    return _executable(root / "flare/flare", _FLARE)
 
 
 def install_rust(root: Path) -> None:

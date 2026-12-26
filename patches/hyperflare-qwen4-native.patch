@@ -1,7 +1,8 @@
 diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+index 1219a61537574512b62514d7bf618ae03971569f..c78e07a054c5f57e832e9c42627f3de1a4fdede7 100644
 --- a/hyperflare_recipes/recipes/qwen38/checkpoint.py
 +++ b/hyperflare_recipes/recipes/qwen38/checkpoint.py
-@@ -30,7 +30,7 @@
+@@ -30,7 +30,7 @@ from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
  
  _FP8_SCALE_DTYPES = frozenset({None, "torch.float8_e4m3fn", "float8_e4m3fn", "fp8_e4m3"})
  _FP4_STRATEGIES = frozenset({None, "tensor_group", "group"})
@@ -10,7 +11,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipe
  
  
  def is_compressed_tensors_quantization(config: Mapping) -> bool:
-@@ -470,6 +470,9 @@
+@@ -470,6 +470,9 @@ def _validate_config_and_quantization(config: dict) -> tuple[QwenGeometry, dict[
      allowed_ple_dtypes = (
          (None, "fp8", "float8_e4m3fn", "nvfp4") if compressed else (None, "fp8", "nvfp4")
      )
@@ -20,7 +21,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipe
      for section, expected in (
          ("text_config", geometry.text_geometry), ("vision_config", geometry.vision_geometry)
      ):
-@@ -499,19 +502,29 @@
+@@ -499,19 +502,29 @@ def _validate_config_and_quantization(config: dict) -> tuple[QwenGeometry, dict[
          actual = qwen38_quantized_layers(config, geometry)
          expected = qwen38.expected_quantization(geometry)
          ple_key = f"{qwen38.PLE_PREFIX}.ngram_embedding"
@@ -52,9 +53,10 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipe
                          f"quantized_layers.{name}: expected {recipe!r}, got {ple_entry!r}"
                      )
 diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+index 4ef1b5e9b440862925516d90f243130c503acf08..5bc87c9e4250ef7715f6d634c5150f0b8f9bd0fe 100644
 --- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
 +++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
-@@ -233,11 +233,13 @@
+@@ -233,11 +233,13 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
      yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
      compressed = _is_compressed_tensors_map(quantization)
      allow_bf16 = not geometry.strict_frontend_hashes or compressed
@@ -71,7 +73,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare
          from ignition.preparation.quantization import expert_format
  
          entry = quantization[f"{prefix}.experts"]
-@@ -261,7 +263,7 @@
+@@ -261,7 +263,7 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
      ):
          yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
                             quantization=quantization, allow_unquantized=allow_bf16)
@@ -80,7 +82,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare
          yield f"{prefix}.experts.gate_up_proj", "BF16", (geometry.num_experts, 2 * intermediate, hidden)
          yield f"{prefix}.experts.down_proj", "BF16", (geometry.num_experts, hidden, intermediate)
      else:
-@@ -319,11 +321,12 @@
+@@ -319,11 +321,12 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
          yield f"{ple}.{norm}.weight", ple_norm, (residual,)
      for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
          yield f"{PLE_PREFIX}.{name}", "I64", shape
@@ -98,22 +100,39 @@ diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare
          # Qwen4 ModelOpt checkpoints can store the FP8 table's scalar in FP32.
          scale_dtype = ("BF16", "F32") if geometry is QWEN4_35B_GEOMETRY else "BF16"
          yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", scale_dtype, (1,)
+diff --git a/hyperflare_recipes/recipes/qwen38/geometry.py b/hyperflare_recipes/recipes/qwen38/geometry.py
+index 1d25795b714db919ace0bb2acc6acb3f70db97f9..947321fc6281dac6585fb8a275844283c6652f87 100644
+--- a/hyperflare_recipes/recipes/qwen38/geometry.py
++++ b/hyperflare_recipes/recipes/qwen38/geometry.py
+@@ -113,9 +113,9 @@ class QwenGeometry:
+     def ple_row_bytes(self) -> int:
+         return self.ple_packed_width + self.ple_scale_width
+ 
+-    def ple_staging_bytes(self, tokens: int, *, fp8: bool) -> int:
++    def ple_staging_bytes(self, tokens: int, *, fp8: bool, bf16: bool = False) -> int:
+         """Rows for 16 n-gram heads, their optional scale bytes and one INT64 hash per head."""
+-        row_bytes = self.ple_embedding_width if fp8 else self.ple_row_bytes
++        row_bytes = 2 * self.ple_embedding_width if bf16 else self.ple_embedding_width if fp8 else self.ple_row_bytes
+         return tokens * 16 * (row_bytes + 8)
+ 
+     @property
 diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recipes/qwen38/ple.py
+index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d568b7f1b 100644
 --- a/hyperflare_recipes/recipes/qwen38/ple.py
 +++ b/hyperflare_recipes/recipes/qwen38/ple.py
-@@ -587,6 +587,11 @@
+@@ -587,6 +587,11 @@ def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
      return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
  
  
 +def _ple_is_bf16(manifest: CheckpointManifest) -> bool:
-+    return (manifest.geometry is QWEN4_35B_GEOMETRY
-+            and manifest.tensors[f"{PLE_PREFIX}.ngram_embedding.shard_0.weight"].dtype == "BF16")
++    shard = manifest.tensors.get(f"{PLE_PREFIX}.ngram_embedding.shard_0.weight")
++    return manifest.geometry is QWEN4_35B_GEOMETRY and shard is not None and shard.dtype == "BF16"
 +
 +
  def _fp8_lookup_scale(scale: torch.Tensor, geometry) -> torch.Tensor:
      """Bind the stored scalar losslessly to b12x's BF16 FP8 lookup operand."""
      f32 = geometry is QWEN4_35B_GEOMETRY and scale.dtype == torch.float32 and scale.shape == (1,)
-@@ -638,8 +643,9 @@
+@@ -638,8 +643,9 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1,
              "make_ngram_vocab_size_divisible_by": g.ple_table_alignment,
              **config,
          }
@@ -124,14 +143,16 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
      geometry = ple_embedding.compute_geometry(
          caps,
          prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
-@@ -647,12 +653,12 @@
+@@ -647,12 +653,13 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1,
          multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
      )
      layout = ple_embedding.storage_layout(caps, geometry=geometry)
 -    if fp8:
-+    if fp8 or bf16:
-         if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
+-        if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
 -            raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
++    if fp8 or bf16:
++        valid_scale_shapes = (None,) if bf16 else (None, (0,), (1,))
++        if getattr(layout, "weight_scale_shape", None) not in valid_scale_shapes:
 +            raise ValueError(f"unexpected PLE scale plane {layout.weight_scale_shape}")
          if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
              raise ValueError(
@@ -140,7 +161,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
              )
      elif (
          layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
-@@ -669,7 +675,7 @@
+@@ -669,7 +676,7 @@ class PLETable:
      config: dict
      layout: ple_embedding.TableLayout
      geometry: ple_embedding.GeometryTensors
@@ -149,7 +170,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
      weights: torch.Tensor
      scales: torch.Tensor | None
      hashes: torch.Tensor
-@@ -693,9 +699,15 @@
+@@ -693,9 +700,15 @@ class PLETable:
          g = manifest.geometry
          fp8 = _ple_is_fp8(manifest)
          raw_config = json.loads((manifest.snapshot / "config.json").read_text())
@@ -167,7 +188,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
              scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
              lookup_scale = _fp8_lookup_scale(scale, g)
              plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
-@@ -740,14 +752,14 @@
+@@ -740,14 +753,14 @@ class PLETable:
                      prefetch_mailbox.host_view.zero_()
                  ready = torch.cuda.Event(external=True)
                  ready.record(torch.cuda.current_stream(device))
@@ -185,7 +206,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
                      allow_bf16_norms=allow_bf16_norms)
              except BaseException:
                  if prefetch_mailbox is not None:
-@@ -778,7 +790,8 @@
+@@ -778,7 +791,8 @@ class PLETable:
              hashes[target] = list(getattr(self.layout.geometry, name))
          weight_shape = getattr(self.layout, "weight_shape", None)
          caps = self.layout.caps
@@ -195,7 +216,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
          if weight_shape is not None:
              table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
              embedding_width = caps.embedding_dim // caps.head_count
-@@ -786,13 +799,13 @@
+@@ -786,13 +800,13 @@ class PLETable:
              table_rows = TABLE_ROWS
              embedding_width = 160
          table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
@@ -214,9 +235,18 @@ diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recip
              table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
                             for source in sources]
 diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index d21b3ce40e21ac011e3c949fe102b152381ae72f..473ba3a7fcf2cd26d9607a0a24c906956b985a7f 100644
 --- a/hyperflare_recipes/recipes/qwen38/recipe.py
 +++ b/hyperflare_recipes/recipes/qwen38/recipe.py
-@@ -493,7 +493,8 @@
+@@ -119,6 +119,7 @@ class Qwen38Checkpoint(Checkpoint):
+     bf16_mtp_experts: bool = False
+     mxfp8_lm_head: bool = False
+     fp8_ple: bool = False
++    bf16_ple: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -547,7 +548,8 @@ def inspect_replacement(metadata, replacement):
              raise UsageError(str(error)) from error
      else:
          qlayers = qcfg.get("quantized_layers") or {}
@@ -226,7 +256,7 @@ diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/re
      layer_experts = tuple(
          qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
          for layer in range(geometry.num_hidden_layers)
-@@ -516,9 +517,16 @@
+@@ -570,9 +572,16 @@ def inspect_replacement(metadata, replacement):
      lm_head_entry = qlayers.get("lm_head")
      mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
      if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
@@ -246,10 +276,55 @@ diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/re
          if mxfp8_lm_head:
              # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
              values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
+@@ -601,6 +610,7 @@ def inspect_replacement(metadata, replacement):
+         bf16_mtp_experts=bf16_mtp_experts,
+         mxfp8_lm_head=mxfp8_lm_head,
+         fp8_ple=ple_fp8,
++        bf16_ple=ple_format == "BF16",
+     )
+ 
+ 
+@@ -716,8 +726,10 @@ class Qwen4Parameters(Qwen38Parameters):
+         if self.tether_ple:
+             # Helios validates every table against the largest packed graph,
+             # even when the draft lookup needs only one row per request.
+-            fp8 = isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.fp8_ple
+-            size += g.ple_staging_bytes(self.separate_token_capacity, fp8=fp8)
++            checkpoint = context.checkpoint
++            size += g.ple_staging_bytes(self.separate_token_capacity,
++                                        fp8=getattr(checkpoint, "fp8_ple", False),
++                                        bf16=getattr(checkpoint, "bf16_ple", False))
+         return size
+ 
+     def filter_world_sizes(self, world_sizes, context):
+diff --git a/hyperflare_recipes/recipes/qwen38/tether.py b/hyperflare_recipes/recipes/qwen38/tether.py
+index efa47246986be38b6c86d37a0ccb7ae17c273942..7711ae54ee90be79b0971b62ff462db158c6dc44 100644
+--- a/hyperflare_recipes/recipes/qwen38/tether.py
++++ b/hyperflare_recipes/recipes/qwen38/tether.py
+@@ -281,7 +281,8 @@ class TetherPLEChannel:
+                 ready=ready,
+                 max_batch=max_batch,
+             )
+-            expected = QWEN4_35B_GEOMETRY.ple_staging_bytes(max_tokens, fp8=scales is None)
++            expected = QWEN4_35B_GEOMETRY.ple_staging_bytes(
++                max_tokens, fp8=scales is None, bf16=target_table.scale is None)
+             if channel.staging_bytes != expected:
+                 raise ValueError(f"Tether PLE allocated {channel.staging_bytes} device bytes, expected {expected}")
+             return channel
+@@ -382,6 +383,8 @@ class PreparedTetherPLEInactiveHook:
+ 
+ def _tether_lookup_planes(mode, weight, scales, scale):
+     """Bind Qwen4's byte buffers to the b12x lookup operands once during preparation."""
++    if mode == "bf16" and scales is None and scale is None:
++        return weight.view(torch.bfloat16), None, None
+     if mode == "fp8_e4m3_per_tensor" and scales is None and scale is not None:
+         return weight.view(torch.float8_e4m3fn), scale, None
+     if mode == "nvfp4_group16" and scales is not None and scale is not None:
 diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
+index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..56d5f710294e187a89032e3d74ee2c457021c52b 100644
 --- a/hyperflare_recipes/recipes/qwen38/weights.py
 +++ b/hyperflare_recipes/recipes/qwen38/weights.py
-@@ -462,6 +462,16 @@
+@@ -469,6 +469,16 @@ class QwenWeightLoader(DirectWeightLoader):
          g = self.geometry
          ids = _expert_ids(layer, expert_ids, geometry=g)
          prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
@@ -265,4 +340,122 @@ diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/r
 +            )
          fmt, mode = expert_format(self.quantization, prefix)
          activation_options = {}
-         if self.force_moe_decode_a16:
+         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
+diff --git a/tests/recipes/test_qwen4_bf16_ple.py b/tests/recipes/test_qwen4_bf16_ple.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6ec1460056212f4846274dc97ce66a03dd283ba
+--- /dev/null
++++ b/tests/recipes/test_qwen4_bf16_ple.py
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import json
++from types import SimpleNamespace
++
++import pytest
++import torch
++from b12x.sequence.ple_hash.reference import ple_multipliers, ple_table_geometry
++from ignition.preparation.checkpoint import CheckpointError, TensorMetadata, inspect_indexed_checkpoint
++from safetensors.torch import save_file
++
++from hyperflare_recipes.recipes.qwen38 import checkpoint, checkpoint_schema, ple
++from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
++from hyperflare_recipes.recipes.qwen38.tether import _tether_lookup_planes
++from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
++from tests.recipes.test_qwen38_native_mxfp8_lmhead import _metadata_map, _modelopt_config
++
++
++def test_bf16_checkpoint_uses_unscaled_table_planes():
++    g = QWEN4_35B_GEOMETRY
++    config = _modelopt_config(g)
++    config["text_config"]["ple_embedding_dtype"] = "bf16"
++    table = f"{checkpoint_schema.PLE_PREFIX}.ngram_embedding"
++    config["quantization_config"]["quantized_layers"][table] = {"quant_algo": "BF16"}
++    geometry, quantization = checkpoint._validate_config_and_quantization(config)
++    tensors = _metadata_map(quantization, geometry)
++    assert {name: (meta.dtype, meta.shape) for name, meta in tensors.items() if name.startswith(table)} == {
++        f"{table}.shard_{i}.weight": ("BF16", (g.ple_rows_per_plane, 128)) for i in range(g.ple_table_planes)
++    }
++    checkpoint._validate_tensors(tensors, quantization, g)
++    scale = f"{table}.weight_scale"
++    tensors[scale] = TensorMetadata(scale, "shard.safetensors", 0, 2, (1,), "BF16")
++    with pytest.raises(CheckpointError, match="unmapped tensor"):
++        checkpoint._validate_tensors(tensors, quantization, g)
++    config["text_config"]["ple_embedding_dtype"] = "fp8"
++    with pytest.raises(CheckpointError):
++        checkpoint._validate_config_and_quantization(config)
++
++
++def test_bf16_ple_load_publishes_one_byte_addressed_weight_plane(tmp_path, monkeypatch):
++    g = QWEN4_35B_GEOMETRY
++    config = _modelopt_config(g)
++    text = config["text_config"]
++    text.update(ple_embedding_dtype="bf16", eos_token_id=248044,
++                ngram_vocab_size_base=g.ple_base_table_size,
++                make_ngram_vocab_size_divisible_by=g.ple_table_alignment)
++    (tmp_path / "config.json").write_text(json.dumps(config))
++    prefix = checkpoint_schema.PLE_PREFIX
++    sizes, offsets = ple_table_geometry(base_size=text["ngram_vocab_size_base"], dense_layer_ordinal=0, total_heads=16)
++    save_file({
++        f"{prefix}.ngram_heads_vocab_sizes": sizes,
++        f"{prefix}.ngram_heads_offsets": offsets,
++        f"{prefix}.layer_multipliers": ple_multipliers(
++            vocab_size=g.vocab_size, max_order=text["ngram_size"], dense_layer_ordinal=0),
++    }, tmp_path / "model.safetensors")
++    index = inspect_indexed_checkpoint(tmp_path)
++    tensors = dict(index.tensors)
++    plane_bytes = g.ple_rows_per_plane * 256
++    with (tmp_path / "table.safetensors").open("wb") as table_file:
++        table_file.truncate(g.ple_table_planes * plane_bytes)
++    for i in range(g.ple_table_planes):
++        name = f"{prefix}.ngram_embedding.shard_{i}.weight"
++        tensors[name] = TensorMetadata(name, "table.safetensors", i * plane_bytes, plane_bytes,
++                                       (g.ple_rows_per_plane, 128), "BF16")
++    manifest = checkpoint.CheckpointManifest(tmp_path, tensors, index.shards, {}, "", {}, g)
++    monkeypatch.setattr(torch.cuda, "Event", lambda **_: SimpleNamespace(record=lambda _: None))
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: None)
++    caps = ple._caps
++    monkeypatch.setattr(ple, "_caps", lambda config, _device, *args, **kw: caps(config, "cuda:0", *args, **kw))
++    loaded = ple.PLETable.load(manifest, "cpu", tokens=2, host_allocator=lambda _, shape, dtype:
++                              SimpleNamespace(host_view=torch.empty(shape, dtype=dtype)))
++    assert loaded.weights.shape == (32, 256)
++    assert loaded.weights.dtype == torch.uint8
++    assert loaded.scales is loaded.scale is None
++    lookup, scale, scale_2 = _tether_lookup_planes(loaded.layout.caps.quant_mode, loaded.weights,
++                                                 loaded.scales, loaded.scale)
++    assert (lookup.dtype, lookup.shape, scale, scale_2) == (torch.bfloat16, (32, 128), None, None)
++    table, = loaded.export_metadata()["tables"]
++    assert table["encoding"] == "BF16"
++    assert table["scale_buffer"] == ""
++    assert "scales" not in table
++    assert table["weights"][-1] == {"path": str(tmp_path / "table.safetensors"),
++                                    "offset": (g.ple_table_planes - 1) * plane_bytes, "nbytes": plane_bytes}
++
++
++def test_complete_bf16_expert_sources_use_fused_storage(monkeypatch):
++    g = QWEN4_35B_GEOMETRY
++    config = _modelopt_config(g)
++    layers = config["quantization_config"]["quantized_layers"]
++    prefixes = [f"{checkpoint_schema.TEXT_PREFIX}.layers.{i}.mlp.experts" for i in range(g.num_hidden_layers)]
++    old = layers[prefixes[-1]]
++    for name in prefixes:
++        layers[name] = {"quant_algo": "BF16"}
++    _, quantization = checkpoint._validate_config_and_quantization(config)
++    tensors = _metadata_map(quantization, g)
++    assert tensors[prefixes[0] + ".gate_up_proj"].shape == (256, 1024, 2048)
++    assert tensors[prefixes[0] + ".down_proj"].dtype == "BF16"
++    assert prefixes[0] + ".0.gate_proj.weight" not in tensors
++    checkpoint._validate_tensors(tensors, quantization, g)
++
++    loader = QwenWeightLoader.__new__(QwenWeightLoader)
++    loader.geometry = g
++    loader.quantization = quantization
++    loader.shard = SimpleNamespace(partition=lambda width, **_: (0, width))
++    loader.force_moe_decode_a16 = False
++    loader.expert_scale_compression = None
++    monkeypatch.setattr(loader, "_require_open", lambda: None)
++    monkeypatch.setattr(loader, "load_bf16_experts_as_nvfp4", lambda prefix, **kwargs: (prefix, kwargs["expert_ids"]))
++    assert loader.load_experts(0, expert_ids=(255,)) == (prefixes[0], (255,))
++    layers[prefixes[-1]] = old
++    with pytest.raises(CheckpointError):
++        checkpoint._validate_config_and_quantization(config)

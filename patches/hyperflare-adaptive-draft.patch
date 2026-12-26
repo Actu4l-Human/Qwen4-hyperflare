@@ -1,7 +1,8 @@
-diff -r a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
---- a/flare-cli/src/cli.rs	2026-12-20 17:53:23.793172186 +0000
-+++ b/flare-cli/src/cli.rs	2026-12-20 17:56:32.695642003 +0000
-@@ -1029,7 +1029,7 @@
+diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
+index 1c6ec3cbb513d5bf2b284e4ad08d989218d82bed..b5b3928897b8f9eb8646765c44b761f5531f8edd 100644
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -1178,7 +1178,7 @@ pub struct ServerOptions {
  #[derive(Clone, Debug, Args)]
  #[command(
      args_override_self = true,
@@ -10,26 +11,11 @@ diff -r a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
  )]
  pub struct Run {
      /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
-diff -r a/helios/src/model/tests.rs b/helios/src/model/tests.rs
---- a/helios/src/model/tests.rs	2026-12-20 17:53:53.533086536 +0000
-+++ b/helios/src/model/tests.rs	2026-12-20 17:54:47.002250179 +0000
-@@ -956,6 +956,12 @@
-     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x8f)).is_ok());
-     assert!(validate_completion(&config, contract, GraphKind::Decode, &record(tag | 0x8f)).is_err());
-     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x18f)).is_err());
-+    let valid = |bits| validate_completion(&config, contract, GraphKind::Speculative, &record(tag | bits)).is_ok();
-+    assert!(valid((4 << 36) | (8 << 28) | 0x8f));
-+    assert!(!valid((5 << 36) | (8 << 28) | 0x8f));
-+    assert!(!valid((1 << 36) | 0x8f));
-+    assert!(!valid((1 << 28) | 0x18f));
-+    assert!(!valid((1 << 39) | (1 << 28)));
- }
- 
- #[test]
-diff -r a/helios/src/model.rs b/helios/src/model.rs
---- a/helios/src/model.rs	2026-12-20 17:53:23.791351523 +0000
-+++ b/helios/src/model.rs	2026-12-20 17:58:53.793165187 +0000
-@@ -433,6 +433,17 @@
+diff --git a/helios/src/model.rs b/helios/src/model.rs
+index f49698065c309b1a19264ebb5910f51fb5c28a0d..9cb4722cc88b19a39cc9abdb0e002ebf93e9c6b8 100644
+--- a/helios/src/model.rs
++++ b/helios/src/model.rs
+@@ -433,6 +433,17 @@ pub fn scheduler_capabilities_with_manifest(
  
  pub(crate) const QWEN4_DRAFT_TRACE_TAG: i64 = 0x5144i64 << 48;
  
@@ -47,7 +33,7 @@ diff -r a/helios/src/model.rs b/helios/src/model.rs
  pub fn validate_completion(
      config: &ModelConfig,
      contract: &contract::GraphContract,
-@@ -451,7 +462,7 @@
+@@ -451,7 +462,7 @@ pub fn validate_completion(
                      && matches!(record.status, 1 | 2)
                      && v.emitted_count > 0
                      && (0..=7).contains(&v.offered_drafts)
@@ -56,10 +42,28 @@ diff -r a/helios/src/model.rs b/helios/src/model.rs
              !reserved_valid
                  || v.tokens
                      .iter()
-diff -r a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
---- a/helios/src/server/runtime.rs	2026-12-20 17:53:23.791559476 +0000
-+++ b/helios/src/server/runtime.rs	2026-12-20 17:56:32.677641937 +0000
-@@ -4811,7 +4811,7 @@
+diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
+index da28ca6da4236a9b49bc757945a93e6defd438b3..b406b3229b2bc532d55ba002f45735870a7b6171 100644
+--- a/helios/src/model/tests.rs
++++ b/helios/src/model/tests.rs
+@@ -968,6 +968,12 @@ fn qwen4_draft_trace_completion_accepts_only_allocated_payload_bits() {
+     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x8f)).is_ok());
+     assert!(validate_completion(&config, contract, GraphKind::Decode, &record(tag | 0x8f)).is_err());
+     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x18f)).is_err());
++    let valid = |bits| validate_completion(&config, contract, GraphKind::Speculative, &record(tag | bits)).is_ok();
++    assert!(valid((4 << 36) | (8 << 28) | 0x8f));
++    assert!(!valid((5 << 36) | (8 << 28) | 0x8f));
++    assert!(!valid((1 << 36) | 0x8f));
++    assert!(!valid((1 << 28) | 0x18f));
++    assert!(!valid((1 << 39) | (1 << 28)));
+ }
+ 
+ #[test]
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index f178a2a64699fcdce932c71d33563386fea97cf6..30ec104045c335046898b6f47680acfa365dbe0d 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -5596,7 +5596,7 @@ impl<'a> Worker<'a> {
                                      let peaks: Vec<_> = (0..offered)
                                          .map(|i| (vector.model_reserved >> (4 * i)) & 15)
                                          .collect();
@@ -68,7 +72,7 @@ diff -r a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
                                          "run": run,
                                          "request": format!("{}-{}", lane.request.slot, lane.request.generation),
                                          "peaks": peaks,
-@@ -4820,7 +4820,36 @@
+@@ -5605,7 +5605,36 @@ impl<'a> Worker<'a> {
                                          "accepted": vector.accepted_drafts,
                                          "emitted": vector.emitted_count,
                                          "copy": vector.copy_offered_mask != 0,

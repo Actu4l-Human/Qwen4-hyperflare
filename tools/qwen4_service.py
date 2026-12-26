@@ -6,7 +6,6 @@ import errno
 import fcntl
 import ipaddress
 import json
-import math
 import os
 from pathlib import Path
 import pwd
@@ -29,19 +28,12 @@ from client import ApiError
 from hyperflare_ready import probe
 
 
-_LEGACY_FLARE = '0.7.5'
-# Assumed for an undeclared custom binary with the agent preset; check_runtime verifies it.
-_MODERN_FLARE = '0.7.9'
-# The newest managed release. scripts/config.sh selects it; see qwen4_setup.HYPERFLARE_0711.
-_LATEST_FLARE = '0.7.11'
-_MODERN_FLARES = ('0.7.7', _MODERN_FLARE, _LATEST_FLARE)
-_ALPHA_FLAG = '--mtp-adaptive-verification-alpha'
-_MAX_VERIFICATION_FLAG = '--mtp-max-verification-token-budget'
 _COST_CACHE_FLAG = '--no-scheduler-cost-cache'
 _POLICY_FLAG = '--scheduler-policy'
 _COALESCE_FLAG = '--scheduler-prefix-coalesce-max-wait-ms'
-_VISION_FLAG = '--vision-embedding-cache-entries'
 _ATTACHMENT_FLAG = '--vision-attachment-cache-entries'
+# Serving flags that Flare dropped in 0.7.7. A binary that still lists them is older than any pinned release.
+_RETIRED_FLAGS = (b'--mtp-adaptive-verification-alpha', b'--mtp-max-verification-token-budget')
 
 
 class LaunchError(Exception):
@@ -63,24 +55,6 @@ def number(value, name, limit):
     return int(value)
 
 
-def verification_alpha(value):
-    """Match Flare's scalar or strictly ascending max_batch:exponent schedule."""
-    previous = 0
-    for item in value.split(','):
-        if ':' in value or ',' in value:
-            limit, _, item = item.partition(':')
-            batch = number(limit, 'DFLASH_ALPHA batch size', 8)
-            if batch <= previous:
-                raise LaunchError('DFLASH_ALPHA batch limits must be strictly increasing')
-            previous = batch
-        if not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', item):
-            raise LaunchError('DFLASH_ALPHA must be a positive number or a max_batch:alpha schedule')
-        alpha = float(item)
-        if not math.isfinite(alpha) or alpha <= 0:
-            raise LaunchError('DFLASH_ALPHA must be finite and positive')
-    return value
-
-
 def options():
     env = os.environ
     action = sys.argv[1]
@@ -88,8 +62,6 @@ def options():
                                      description='Manage native Qwen4 Hyperflare serving. See .env.example for settings.')
     if action == 'start':
         parser.add_argument('mode', nargs='?', choices=['restart'], help='replace an existing managed server')
-        parser.add_argument('--preset', choices=('default', 'agent'), default=env.get('FLARE_PRESET', 'default'),
-                            help='agent uses balanced scheduling without saved timings; managed Hyperflare 0.7.11 already does')
         parser.add_argument('--core', default=env.get('FLARE_CORE'), help='absolute path to a prepared Flare core')
         parser.add_argument('--parallel', default=env['PARALLEL'], help='maximum concurrent requests (1–8)')
         parser.add_argument('--context', default=env.get('CONTEXT', '393216'), help='shared KV token limit')
@@ -106,57 +78,29 @@ def options():
     if env.get('PACKED_PREFILL') == '1' and args.parallel == 1:
         raise LaunchError('PACKED_PREFILL requires PARALLEL >= 2')
     args.parallel_draft = env['FLARE_PROFILE'] != 'mtp'
-    args.alpha_override = env.get('DFLASH_ALPHA')
-    if args.preset not in ('default', 'agent'):
-        raise LaunchError('FLARE_PRESET must be default or agent')
     if env.get('QWEN4_AUTO_VISION') == '1' and (args.parallel == 1 or args.core):
         # Also pass the resolved choice to prepare.sh, which re-reads .env.
         env.update(VISION_MULTI_IMAGE='0', VISION_EMBEDDING_CACHE_ENTRIES='0')
         env.pop('FLARE_VISION_PACK_PAIRS', None)
     args.attachments = env.get('VISION_MULTI_IMAGE') == '1'
     args.managed = not env.get('FLARE_BIN')
-    # scripts/config.sh resolves the one release of a launch; never choose it again
-    # here. Only an undeclared custom binary is guessed, and check_runtime probes it.
+    # scripts/config.sh resolves the one release of a launch; never choose it here.
     args.version = env['QWEN4_RELEASE']
-    if not args.managed and not env.get('FLARE_VERSION') and args.preset == 'agent':
-        args.version = _MODERN_FLARE
-    agent = args.preset == 'agent' or args.attachments or (args.managed and args.version == _LATEST_FLARE)
-    check_retired_tuning(args)
-    args.pdl = env.get('QWEN4_EXPERIMENT') == 'pdl'
-    if args.pdl and args.version not in _MODERN_FLARES:
-        raise LaunchError('PDL needs dependency readback from Flare 0.7.7 or later, which no managed release '
-                          'builds for its exporter; set a custom FLARE_BIN and its FLARE_VERSION')
     # Kernel-only patches have no upstream reproduction flag. A manual path
     # cannot establish which implementation produced it; use its own marker.
-    if args.core and env.get('QWEN4_EXPERIMENT', 'stock') not in ('stock', 'pdl'):
+    if args.core and env.get('QWEN4_EXPERIMENT', 'stock') != 'stock':
         raise LaunchError('kernel experiments require a separate managed export; unset FLARE_CORE and omit --core')
-    if args.parallel_draft:
-        concurrent = env['FLARE_PROFILE'] == 'dflash2-mxfp8' and args.parallel > 1
-        default_alpha = '1:1.5,2:1.5,4:1.0,8:0.8' if concurrent else '1.5'
-        args.alpha = default_alpha if args.alpha_override is None else verification_alpha(args.alpha_override)
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])
-    args.shared_cuts = env.get('SHARED_PREFIX_CHECKPOINTS', '0')
-    if args.shared_cuts not in ('0', '1'):
-        raise LaunchError('SHARED_PREFIX_CHECKPOINTS must be 0 or 1')
     args.vision_rows = env.get('VISION_EMBEDDING_CACHE_ENTRIES', '0')
-    # Single-image and per-attachment graphs have different selector layouts.
-    args.vision_flag = _ATTACHMENT_FLAG if args.attachments else _VISION_FLAG
     args.trace = env.get('FLARE_QWEN4_DRAFT_TRACE')
     args.replay = env.get('FLARE_QWEN4_GDN_REPLAY') == '1'
-    for opt, enabled in (('SHARED_PREFIX_CHECKPOINTS', args.shared_cuts == '1'),
-                         ('VISION_EMBEDDING_CACHE_ENTRIES', args.vision_rows != '0' and not args.attachments),
-                         ('FLARE_QWEN4_DRAFT_TRACE', args.trace)):
-        if enabled and (args.managed or args.version not in _MODERN_FLARES):
-            raise LaunchError(f'{opt} requires a compatible patched FLARE_BIN, with FLARE_VERSION set to its '
-                              'release (0.7.7 or later)')
-    # The preset never selects a release. It only names scheduler settings of the modern runtimes.
-    if args.preset == 'agent' and args.version not in _MODERN_FLARES:
-        raise LaunchError(f'the agent preset needs Hyperflare {_LATEST_FLARE}, but these settings select '
-                          f'{args.version}; set FLARE_VERSION={_LATEST_FLARE} on a profile it builds or drop the preset')
-    args.policy = env.get('FLARE_SCHEDULER_POLICY', 'balanced' if agent else None)
-    if args.policy not in (None, 'balanced', 'interactive', 'throughput'):
+    if args.trace and args.managed:
+        raise LaunchError('FLARE_QWEN4_DRAFT_TRACE requires a FLARE_BIN built from the selected release '
+                          'with the draft trace patch')
+    args.policy = env.get('FLARE_SCHEDULER_POLICY', 'balanced')
+    if args.policy not in ('balanced', 'interactive', 'throughput'):
         raise LaunchError('FLARE_SCHEDULER_POLICY must be balanced, interactive or throughput')
-    cost_cache = env.get('SCHEDULER_COST_CACHE', '0' if agent else '1')
+    cost_cache = env.get('SCHEDULER_COST_CACHE', '0')
     if cost_cache not in ('0', '1'):
         raise LaunchError('SCHEDULER_COST_CACHE must be 0 or 1')
     args.no_cost_cache = cost_cache == '0'
@@ -165,11 +109,9 @@ def options():
         number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
         if args.managed or args.parallel == 1:
             raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
-    # Must match qwen4_setup.RUNTIMES: the stock 0.7.5 archive, or the patched source
-    # build of the newest release, which serves its cores with or without the image cache.
-    suffix = '' if args.version == _LEGACY_FLARE else f'-{_LATEST_FLARE}-vision'
-    args.runtime_component = f'runtime{suffix}'
-    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / f'flare{suffix}' / 'flare')
+    # Must match qwen4_setup.RUNTIMES: the patched source build of the selected release.
+    args.runtime_component = f'runtime-{args.version}-vision'
+    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / f'flare-{args.version}-vision' / 'flare')
     args.release_line = None
     if args.managed and not env.get('IGNITION_BIN'):
         parts = 'runtime (FLARE_CORE supplies the core)' if args.core else 'exporter and runtime'
@@ -250,57 +192,32 @@ def prepare_core(args, lock_fd=None):
     return core
 
 
-def check_retired_tuning(args):
-    if args.version in _MODERN_FLARES and args.alpha_override is not None:
-        raise LaunchError(f'Flare {args.version} does not support DFLASH_ALPHA; unset it or use Flare {_LEGACY_FLARE}')
-
-
 def check_runtime(args, env):
-    """Validate capabilities before exporting a core or stopping an active server."""
+    """Validate the release and its capabilities before exporting a core or stopping an active server."""
     probe = subprocess.run([args.binary, '--version'], env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=args.inspect_timeout)
     reported = probe.stdout.strip() if probe.returncode == 0 else b''
-    # Source builds report 0.0.0: a custom binary, or the managed build of the newest
-    # release. Require the modern scheduler and the exact flags below; never accept
-    # that version for the stock 0.7.5 archive.
-    modern_source = args.version in _MODERN_FLARES and reported == b'flare 0.0.0'
-    if not modern_source and (args.managed or args.version in _MODERN_FLARES):
-        if reported != f'flare {args.version}'.encode():
-            raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
-    elif reported in tuple(f'flare {v}'.encode() for v in _MODERN_FLARES):
-        args.version = reported.decode().split()[1]
-    check_retired_tuning(args)
-    if args.managed and args.version == _LEGACY_FLARE:
-        return
-
-    required = {}
-    if args.shared_cuts == '1':
-        required['--shared-prefix-checkpoints'] = 'SHARED_PREFIX_CHECKPOINTS'
+    # Source builds report 0.0.0, so the flags below decide for them.
+    if reported not in (f'flare {args.version}'.encode(), b'flare 0.0.0'):
+        raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary')
+    required = {_POLICY_FLAG: 'FLARE_SCHEDULER_POLICY'}
     if args.vision_rows != '0':
-        required[args.vision_flag] = 'VISION_EMBEDDING_CACHE_ENTRIES'
+        required[_ATTACHMENT_FLAG] = 'VISION_EMBEDDING_CACHE_ENTRIES'
     if args.disk_gib:
         for suffix in ('disk', 'disk-limit', 'memory', 'max-age'):
             required['--prefix-cache-' + suffix] = 'PREFIX_CACHE_DISK_GIB'
-    if args.parallel_draft and args.version not in _MODERN_FLARES:
-        required[_ALPHA_FLAG] = 'DFLASH_ALPHA' if args.alpha_override is not None else 'DFlash2 verification'
-        if args.parallel == 1:
-            required[_MAX_VERIFICATION_FLAG] = 'single-lane DFlash2 verification'
-    if args.policy is not None:
-        required[_POLICY_FLAG] = 'FLARE_SCHEDULER_POLICY'
     if args.coalesce != '0':
         required[_COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
-    flags = set()
-    if required or args.no_cost_cache or modern_source or args.trace:
-        help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
-                                            stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
-        flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
-        if args.trace and b'qwen4-draft-v1:' not in help_text:
-            raise LaunchError('FLARE_BIN does not support FLARE_QWEN4_DRAFT_TRACE; build the hybrid-draft patch')
-        if args.trace and 'DFLASH_DRAFT_SCALE' in env and b'qwen4_draft_v2' not in help_text:
-            raise LaunchError('scaled confidence traces require the adaptive-draft runtime patch')
-    if modern_source and (_POLICY_FLAG.encode() not in flags or _ALPHA_FLAG.encode() in flags
-                          or _MAX_VERIFICATION_FLAG.encode() in flags):
-        raise LaunchError(f'custom source build does not support the selected FLARE_VERSION={args.version} scheduler')
+    help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
+                                        stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
+    flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
+    if args.trace and b'qwen4-draft-v1:' not in help_text:
+        raise LaunchError('FLARE_BIN does not support FLARE_QWEN4_DRAFT_TRACE; build the hybrid-draft patch')
+    if args.trace and 'DFLASH_DRAFT_SCALE' in env and b'qwen4_draft_v2' not in help_text:
+        raise LaunchError('scaled confidence traces require the adaptive-draft runtime patch')
+    if flags.intersection(_RETIRED_FLAGS):
+        raise LaunchError(f'FLARE_VERSION={args.version} requires a Flare {args.version} binary; '
+                          'this one has the serving flags of an older release')
     for flag, setting in required.items():
         if flag.encode() not in flags:
             raise LaunchError(f'FLARE_BIN does not support {setting} ({flag})')
@@ -360,27 +277,18 @@ def commands(args, core):
            '--max-concurrency', str(args.parallel), '--kv-cache-limit', str(args.context)]
     if args.parallel_draft:
         run.extend(['--embedding-table-storage', 'ram'])
-        if args.version not in _MODERN_FLARES:
-            # This is a total row budget, not a per-lane limit. Let the scheduler
-            # select from the full packed catalog when batching requests.
-            if args.parallel == 1:
-                run.extend([_MAX_VERIFICATION_FLAG, '7'])
-            run.extend([_ALPHA_FLAG, args.alpha])
     if args.disk_gib:
         run.extend(['--prefix-cache-memory', '0', '--prefix-cache-disk', str(cache_path(args)),
                     '--prefix-cache-disk-limit', f'{args.disk_gib}G', '--prefix-cache-max-age', f'{args.cache_age}s'])
     elif args.parallel_draft:
         run.extend(['--prefix-cache-memory', '0', '--prefix-cache-disk-limit', '0'])
-    if args.policy is not None:
-        run.extend([_POLICY_FLAG, args.policy])
+    run.extend([_POLICY_FLAG, args.policy])
     if args.no_cost_cache:
         run.append(_COST_CACHE_FLAG)
     if args.coalesce != '0':
         run.extend([_COALESCE_FLAG, args.coalesce])
-    if args.shared_cuts == '1':
-        run.append('--shared-prefix-checkpoints')
     if args.vision_rows != '0':
-        run.extend([args.vision_flag, args.vision_rows])
+        run.extend([_ATTACHMENT_FLAG, args.vision_rows])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -686,17 +594,13 @@ def start(args, state, record, active, lock_fd):
     flags = preparation.get('reproduction_args') if isinstance(preparation, dict) else None
     if not args.trace and isinstance(flags, list) and '--dflash2-draft-trace' in flags:
         raise LaunchError('trace-only core; set FLARE_QWEN4_DRAFT_TRACE with its patched runtime or use a normal core')
-    if isinstance(flags, list) and '--qwen4-pdl' in flags and args.version not in _MODERN_FLARES:
-        raise LaunchError('PDL core needs dependency readback from a custom FLARE_BIN built from Flare 0.7.7 or later')
     if isinstance(flags, list) and args.vision_rows == '0' and _ATTACHMENT_FLAG in flags:
         raise LaunchError('attachment cache core requires VISION_MULTI_IMAGE=1 and matching VISION_EMBEDDING_CACHE_ENTRIES')
     scale = env.get('DFLASH_DRAFT_SCALE')
-    if args.vision_rows != '0' or args.trace or args.replay or args.pdl or scale or env.get('DFLASH_HYBRID', 'off') != 'off':
+    if args.vision_rows != '0' or args.trace or args.replay or scale or env.get('DFLASH_HYBRID', 'off') != 'off':
         if not isinstance(flags, list):
             raise LaunchError('missing core preparation metadata for experimental options')
-        if args.pdl and '--qwen4-pdl' not in flags:
-            raise LaunchError('core does not contain --qwen4-pdl; select the matching export')
-        for flag, value in ((args.vision_flag, args.vision_rows),
+        for flag, value in ((_ATTACHMENT_FLAG, args.vision_rows),
                             ('--dflash2-draft-scale', scale if scale != '1.00' or '--dflash2-draft-scale' in flags else None),
                             ('--dflash2-hybrid-draft', env.get('DFLASH_HYBRID', 'off')),
                             ('--dflash2-cutoff-model', env.get('DFLASH_CUTOFF_MODEL'))):
@@ -786,10 +690,7 @@ def main():
             if args.release_line:
                 print(args.release_line)
             if args.managed and not Path(args.binary).is_file():
-                if args.version == _LATEST_FLARE:
-                    print(f'Would build the pinned, patched Flare {args.version} runtime at {args.binary}')
-                else:
-                    print(f'Would install the verified Flare {args.version} runtime at {args.binary}')
+                print(f'Would build the pinned, patched Flare {args.version} runtime at {args.binary}')
             if args.attachments:
                 print(f"Vision attachment cache: {args.vision_rows} entries, "
                       f"FLARE_VISION_PACK_PAIRS={os.environ['FLARE_VISION_PACK_PAIRS']}")

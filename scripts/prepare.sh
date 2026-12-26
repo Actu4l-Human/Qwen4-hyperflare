@@ -21,30 +21,14 @@ if (( PARALLEL == 1 )); then
 elif [[ $PREFILL_CHUNK_SIZE == 512 ]]; then
   die 'the 512-row reference requires PARALLEL=1'
 fi
-exporter=exporter
-if [[ -n $extended_exporter ]]; then
-  exporter=$extended_exporter
-  [[ $PREFILL_KERNELS == stock || -z ${IGNITION_BIN:-} ]] ||
-    die 'PREFILL_KERNELS selects a managed exporter; unset IGNITION_BIN'
-  case $recipe_variant in
-    mse-head|sorted-head|compact-verify|multi-vision|pdl|qsa-index)
-      [[ -z ${IGNITION_BIN:-} ]] || die "$recipe_variant selects a managed exporter; unset IGNITION_BIN" ;;
-  esac
-  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
-    [[ -z ${IGNITION_BIN:-} ]] || die 'TARGET_HEAD_QUANTIZATION=bf12 selects a managed exporter; unset IGNITION_BIN'
-  fi
-  if [[ $QWEN4_RELEASE == "$latest_release" ]]; then
-    [[ -z ${IGNITION_BIN:-} ]] || die "Hyperflare $latest_release exports use the managed exporter; unset IGNITION_BIN"
-  fi
-elif [[ $B12X_PROFILE != pinned ]]; then
-  [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
-  exporter="exporter-$B12X_PROFILE"
-elif [[ $batch_packed == 1 ]]; then
-  exporter=exporter-packed
-elif [[ $KV_CACHE_FORMAT != fp8 ]]; then
-  exporter=exporter-nvfp4-kv
-elif [[ $DFLASH_DRAFTER != radixark ]]; then
-  exporter=exporter-drafters
+exporter=$extended_exporter
+# These patches leave no reproduction flag in a core, so only the managed exporter can vouch for them.
+case $recipe_variant in
+  sorted-head|compact-verify|multi-vision)
+    [[ -z ${IGNITION_BIN:-} ]] || die "$recipe_variant selects a managed exporter; unset IGNITION_BIN" ;;
+esac
+if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+  [[ -z ${IGNITION_BIN:-} ]] || die 'TARGET_HEAD_QUANTIZATION=bf12 selects a managed exporter; unset IGNITION_BIN'
 fi
 managed_bin="$QWEN4_TOOLS/$exporter/venv/bin"
 ignition=${IGNITION_BIN:-"$managed_bin/ignition"}
@@ -73,9 +57,7 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   elif [[ $FLARE_PROFILE == dflash2-head ]]; then
     export_cmd+=(--target-head-quantization mxfp8)
   fi
-  if [[ $exporter == exporter-$latest_release-* ]]; then
-    export_cmd+=(--no-gpu-kv-codec)
-  fi
+  export_cmd+=(--no-gpu-kv-codec)
   if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
   if [[ $DFLASH_DRAFTER == agent-merge ]]; then
     merge_repo=ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge
@@ -88,8 +70,6 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   case $recipe_variant in
     hybrid-experts) export_cmd+=(--force-moe-decode-a16) ;;
     replay) export_cmd+=(--gdn-replay) ;;
-    pdl) export_cmd+=(--qwen4-pdl) ;;
-    vision-embeddings) export_cmd+=(--vision-embedding-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
     multi-vision) export_cmd+=(--vision-attachment-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
     hybrid-draft|adaptive-draft)
       if [[ -n ${DFLASH_DRAFT_SCALE:-} ]]; then export_cmd+=(--dflash2-draft-scale "$DFLASH_DRAFT_SCALE"); fi
@@ -102,7 +82,7 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   esac
   if [[ $KV_CACHE_FORMAT != fp8 ]]; then export_cmd+=(--kv-cache-format "$KV_CACHE_FORMAT"); fi
 else
-  export_cmd+=(--mtp-expert-quantization nvfp4)
+  export_cmd+=(--mtp-expert-quantization nvfp4 --no-gpu-kv-codec)
 fi
 if [[ $DRY_RUN == 1 ]]; then
   if [[ -z ${IGNITION_BIN:-} ]]; then
@@ -227,24 +207,16 @@ unset HF_TOKEN HUGGING_FACE_HUB_TOKEN API_KEY SECOND_API_KEY TENSORFOLD_API_KEY
 if [[ -z ${IGNITION_BIN:-} ]]; then
   # Ignition keeps the development signer beside its config. Never borrow another
   # installation's signing key, kernel cache or configured checkpoint source.
-  kernel_release=
-  if [[ $QWEN4_RELEASE == "$latest_release" ]]; then kernel_release=${latest_release//./}; fi
-  "$launcher_python" -I - "$hub" "$STATE_DIR" "$kernel_release" > "$output.toml" <<'PY'
+  "$launcher_python" -I - "$hub" "$STATE_DIR" "${QWEN4_RELEASE//./}" > "$output.toml" <<'PY'
 import json, os, sys
 from pathlib import Path
 hub, state, release = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 print('[paths]')
 kernels = 'kernels'
-if os.environ['B12X_PROFILE'] != 'pinned':
-    kernels += '-' + os.environ['B12X_PROFILE']
-if os.environ['PREFILL_KERNELS'] != 'stock':
-    kernels += '-' + os.environ['PREFILL_KERNELS']
 if os.environ['QWEN4_EXPERIMENT'] != 'stock':
     kernels += '-' + os.environ['QWEN4_EXPERIMENT']
-# Each exporter release tunes its own kernels. The 0.7.11 exporters share one
-# source tree, with or without the attachment cache.
-if release:
-    kernels += f'-{release}-multi-vision'
+# Each release tunes its own kernels. Its exporters share one source tree.
+kernels += f'-{release}-multi-vision'
 if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:
@@ -258,24 +230,9 @@ PY
   export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
   export PATH="$managed_bin:$CUDA_HOME/bin:/usr/bin:/bin" PYTHONNOUSERSITE=1 HF_HOME="$HF_CACHE"
   unset PYTHONHOME PYTHONPATH
-  # The signed graph contains the selected kernels. Never let an ambient
-  # environment variable silently enable a second kernel or change identity.
-  case $QWEN4_EXPERIMENT in
-    grouped-qsa|grouped-topk) export QWEN4_GROUPED_QSA=1 ;;
-    *) unset QWEN4_GROUPED_QSA ;;
-  esac
-  case $QWEN4_EXPERIMENT in
-    parallel-topk|grouped-topk) export QWEN4_PARALLEL_TOPK=1 ;;
-    *) unset QWEN4_PARALLEL_TOPK ;;
-  esac
 fi
-# Name the release that built the exporter; a custom runtime may declare another.
 exporter_note=
-if [[ -z ${IGNITION_BIN:-} ]]; then
-  exporter_release=0.7.5
-  if [[ $exporter == exporter-$latest_release-* ]]; then exporter_release=$latest_release; fi
-  exporter_note=" with the Hyperflare $exporter_release exporter"
-fi
+if [[ -z ${IGNITION_BIN:-} ]]; then exporter_note=" with the Hyperflare $QWEN4_RELEASE exporter"; fi
 log "Exporting $FLARE_PROFILE$exporter_note on GPU 0; first-time tuning and graph capture may take an hour or more."
 "${export_cmd[@]}" | tee "$output"
 
