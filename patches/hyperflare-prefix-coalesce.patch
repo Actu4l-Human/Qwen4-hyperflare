@@ -1,5 +1,5 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index ac41b4c04937191150db82b1f63eb3caa2cea7a4..94b0307249fa18c5515f9a2085bc997bc28e49df 100644
+index ac41b4c0..94b03072 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
 @@ -1338,6 +1338,30 @@ pub struct SchedulerOptions {
@@ -104,7 +104,7 @@ index ac41b4c04937191150db82b1f63eb3caa2cea7a4..94b0307249fa18c5515f9a2085bc997b
      fn parse_expected_envelope_accepts_valid_sha256_and_rejects_malformed() {
          let parsed = parse_expected_envelope(&format!("  {}  ", "aB".repeat(32))).unwrap();
 diff --git a/flare-cli/src/main.rs b/flare-cli/src/main.rs
-index 1413fce14404c14087576ede5a52d815ef0561cd..bc08a73fb675ebe5d359bc5929d5a71adf0b6816 100644
+index 1413fce1..bc08a73f 100644
 --- a/flare-cli/src/main.rs
 +++ b/flare-cli/src/main.rs
 @@ -509,6 +509,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -116,7 +116,7 @@ index 1413fce14404c14087576ede5a52d815ef0561cd..bc08a73fb675ebe5d359bc5929d5a71a
          config["sleep_on_idle_seconds"] = idle.as_secs().into();
          if args.server.sleep_on_idle_from_config {
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index 239d3676ceb05057811437eff26e1082709a4a77..3335e99fcb0716446c8e9db7b0ba6802bae72e1b 100644
+index 239d3676..3335e99f 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
 @@ -907,6 +907,20 @@ pub struct InboundRequest {
@@ -721,7 +721,7 @@ index 239d3676ceb05057811437eff26e1082709a4a77..3335e99fcb0716446c8e9db7b0ba6802
              self.snapshot_discovery = None;
          }
 diff --git a/helios/src/scheduler/cache_memory.rs b/helios/src/scheduler/cache_memory.rs
-index b124fa83d81dc87f7e514b5ed50693357d063fd6..51552a8febae3eec30ff19d775cf85b2de430091 100644
+index 42aa8fd1..9775dd57 100644
 --- a/helios/src/scheduler/cache_memory.rs
 +++ b/helios/src/scheduler/cache_memory.rs
 @@ -921,6 +921,7 @@ impl RequestScheduler {
@@ -783,8 +783,8 @@ index b124fa83d81dc87f7e514b5ed50693357d063fd6..51552a8febae3eec30ff19d775cf85b2
 +        pool.simulate_quote_after_check(rows, keep_pages, rank, protected_token_budget, allowed, true)
      }
  
-     /// `backing[page]` is true exactly where the free set holds that id. Filling from the
-@@ -1686,6 +1687,7 @@ impl RequestScheduler {
+     /// Whether every planned row of `quote` still fits in free storage. Comparing a quote with a
+@@ -1712,6 +1713,7 @@ impl RequestScheduler {
  
      pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
          assert!(self.free_snapshots.insert(id), "snapshot released twice");
@@ -792,7 +792,7 @@ index b124fa83d81dc87f7e514b5ed50693357d063fd6..51552a8febae3eec30ff19d775cf85b2
          let limit = self.writable_page_limit();
          if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
              for page in range.clone() {
-@@ -4926,4 +4928,94 @@ mod tests {
+@@ -4952,4 +4954,94 @@ mod tests {
              s.free_pages.extend(held);
          }
      }
@@ -888,7 +888,7 @@ index b124fa83d81dc87f7e514b5ed50693357d063fd6..51552a8febae3eec30ff19d775cf85b2
 +    }
  }
 diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
-index b83955eb73c7b7e4d71392e78cde382182099707..9414fa08aca6285d98b707c91f6cb7bfcd7d05cd 100644
+index 631f7860..96e9b973 100644
 --- a/helios/src/scheduler/checkpoints.rs
 +++ b/helios/src/scheduler/checkpoints.rs
 @@ -10,7 +10,7 @@ use super::*;
@@ -915,7 +915,7 @@ index b83955eb73c7b7e4d71392e78cde382182099707..9414fa08aca6285d98b707c91f6cb7bf
  }
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -848,7 +856,12 @@ impl LiveRequest {
+@@ -850,7 +858,12 @@ impl LiveRequest {
  }
  
  impl RequestScheduler {
@@ -929,7 +929,7 @@ index b83955eb73c7b7e4d71392e78cde382182099707..9414fa08aca6285d98b707c91f6cb7bf
          *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
          PlanningScope(&self.checkpoint_selections)
      }
-@@ -1103,6 +1116,20 @@ impl RequestScheduler {
+@@ -1105,6 +1118,20 @@ impl RequestScheduler {
          self.checkpoint_selection_cached(request, true)
      }
  
@@ -951,7 +951,7 @@ index b83955eb73c7b7e4d71392e78cde382182099707..9414fa08aca6285d98b707c91f6cb7bf
          &self,
          request: &LiveRequest,
 diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
-index 703bb4fd45d0d164796cb73361ad4b2c646d5d61..e624c74474c25be9998ab58be65da24b57700567 100644
+index 703bb4fd..e624c744 100644
 --- a/helios/src/scheduler/diffusion.rs
 +++ b/helios/src/scheduler/diffusion.rs
 @@ -946,6 +946,7 @@ impl RequestScheduler {
@@ -995,7 +995,7 @@ index 703bb4fd45d0d164796cb73361ad4b2c646d5d61..e624c74474c25be9998ab58be65da24b
      }
  
 diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
-index b9a09d3c374a64cad639596a3ecee28a572a1c7a..e69e52cf966f99a6fc95e5a7566979c0f34db04e 100644
+index b9a09d3c..e69e52cf 100644
 --- a/helios/src/scheduler/policy.rs
 +++ b/helios/src/scheduler/policy.rs
 @@ -81,6 +81,12 @@ pub struct PolicyConfig {
@@ -1061,7 +1061,7 @@ index b9a09d3c374a64cad639596a3ecee28a572a1c7a..e69e52cf966f99a6fc95e5a7566979c0
      }
  
 diff --git a/helios/src/scheduler/policy_tests.rs b/helios/src/scheduler/policy_tests.rs
-index 9118bd9c42b0bee3064b54bf747592520d24901a..76fd1f901c2d10e2cfe33722b959edec003afaa3 100644
+index 9118bd9c..76fd1f90 100644
 --- a/helios/src/scheduler/policy_tests.rs
 +++ b/helios/src/scheduler/policy_tests.rs
 @@ -2071,6 +2071,30 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
@@ -1096,7 +1096,7 @@ index 9118bd9c42b0bee3064b54bf747592520d24901a..76fd1f901c2d10e2cfe33722b959edec
  fn invalid_utility_configuration_is_rejected_before_admission() {
      for fraction in [-0.1, 1.1, f64::INFINITY, f64::NAN] {
 diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
-index 1b05a92d8a86a08d30f1274ed2e666f90ef04f30..41971334ba0dd5a604e35a5bac25bacd1a4e9ff7 100644
+index 1b05a92d..41971334 100644
 --- a/helios/src/scheduler/tests.rs
 +++ b/helios/src/scheduler/tests.rs
 @@ -6610,3 +6610,140 @@ fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
@@ -1241,7 +1241,7 @@ index 1b05a92d8a86a08d30f1274ed2e666f90ef04f30..41971334ba0dd5a604e35a5bac25bacd
 +    assert!(!s.is_prefix_leader_active(found));
 +}
 diff --git a/helios/src/server/config.rs b/helios/src/server/config.rs
-index fa20ad0ee2bbb8b830364ca3e581f736d583ce3b..0eb2b2cd083216b71bf5baacd802f6a970b1983f 100644
+index fa20ad0e..0eb2b2cd 100644
 --- a/helios/src/server/config.rs
 +++ b/helios/src/server/config.rs
 @@ -555,6 +555,24 @@ impl Bootstrap {
@@ -1301,7 +1301,7 @@ index fa20ad0ee2bbb8b830364ca3e581f736d583ce3b..0eb2b2cd083216b71bf5baacd802f6a9
                  let mut overrides = configured.clone();
                  overrides["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index f27661d7cf3e00b33b3b2d5c8d9c2da97e2aaf27..d5d98daa2d896440b9f631aaf482289273ea0149 100644
+index f27661d7..d5d98daa 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
 @@ -735,6 +735,7 @@ struct Incoming {
@@ -2308,7 +2308,7 @@ index f27661d7cf3e00b33b3b2d5c8d9c2da97e2aaf27..d5d98daa2d896440b9f631aaf4822892
              fanout_leader: None,
          };
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index f56986e817f8d7ddf861ab55204683294da67aca..c5b4a3c6acf4bfa87f16c641caf7e50eda7fb96a 100644
+index f56986e8..c5b4a3c6 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
 @@ -293,6 +293,7 @@ impl Fixture {

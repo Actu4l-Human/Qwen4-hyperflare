@@ -78,9 +78,9 @@ def main() -> int:
     for name, digest in setup.INPUTS.items():
         if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != digest:
             failures.append(f"{name}: SHA-256 differs from tools/qwen4_setup.py")
-    for name, digest in setup._VISION_PATCHES.items():
+    for name, digest in setup.VISION_PATCHES.items():
         if hashlib.sha256((ROOT / "patches" / name).read_bytes()).hexdigest() != digest:
-            failures.append(f"patches/{name}: SHA-256 differs from tools/qwen4_setup.py")
+            failures.append(f"patches/{name}: SHA-256 differs from tools/qwen4_runtime.py")
     stacks = 0
     applied = set()
     with tempfile.TemporaryDirectory() as tmp:
@@ -89,7 +89,7 @@ def main() -> int:
             hf_origin, rec_origin = root / f"hyperflare-{release}.git", root / f"recipes-{release}.git"
             checkout(hf_origin, hyperflare, args.hyperflare, "hyperflare")
             checkout(rec_origin, recipes, args.recipes, "recipes")
-            runtime = tuple(ROOT / "patches" / name for name in setup._VISION_PATCHES)
+            runtime = tuple(ROOT / "patches" / name for name in setup.VISION_PATCHES)
             cases = [("ignition", hf_origin, hyperflare, tuple(ROOT / p for p in IGNITION)),
                      ("runtime", hf_origin, hyperflare, runtime)]
             cases += [(f"runtime + {name}", hf_origin, hyperflare, runtime + tuple(ROOT / "patches" / p for p in lab))

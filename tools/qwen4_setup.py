@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 from qwen4_assets import install_build_tools, install_rust
+from qwen4_runtime import VISION_PATCHES, runtime_dir
 from spark_prereqs import ensure_prerequisites
 
 
@@ -26,24 +27,7 @@ RELEASES = {
     '0.7.11': ('bf94837e48acaba844eea1718be6f32c2115d4c2', '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9'),
 }
 EXPORTER_PYTHON = 'cpython-3.12.16-linux-aarch64-gnu'
-# The one runtime patch set, applied in this order to the selected release.
-_VISION_PATCHES = {
-    'hyperflare-vision-embeddings.patch': '6894dda14c860f18413fc06198c987f67a3a2e4a87c26bad4bc9d798efd3ddbf',
-    'hyperflare-multi-vision.patch': '316ac9cceb8938fde7350f73c991688d688dd0fe70dfdb3a5d59a2e345ee6bf2',
-    'hyperflare-retention.patch': '4c7df78f6cb6cc300ea32df2201ffa631e2c7f79df22b85fea1167872ba73219',
-    # Upstream PRs #1266, #1288, #1320 and #1270, rebased onto the three local patches above.
-    'hyperflare-pr1266-shared-snapshot-pages.patch': 'db2e5b61bf0b9ae7e974ec45845912c744f46f4d961954802822e052cd2ca918',
-    'hyperflare-pr1288-speculative-occupancy-costs.patch':
-        '1a8d3533ea6b5164c2d651deecab72913ac173f09d56f7ebc8c009770c7a8546',
-    'hyperflare-pr1320-vision-slot-release.patch': '0089122fe43535da0f21bfa2970829a399e0f67a82475fbc7200d5b80c239a53',
-    'hyperflare-pr1270-divergence-checkpoints.patch': 'c1fbe232aa8c9d9624015b68512e53bdddcc37bb0bd67e00e454024970228955',
-    # Upstream PR #1377: maps cores exported on 4 KiB-page hosts on 64 KiB-page kernels.
-    'hyperflare-pr1377-host-page-size.patch': '314d481aeaf79626025bf7cbcb18bda46c0f0f50dc3f6e4566bcf1045c023db0',
-    # Local: a required Qwen tool call starts at the call instead of after free prose.
-    'hyperflare-qwen-required-tool-entry.patch': 'f983d30613edfc31630d8f06e5e64083905e427e9273a8031175dc636e36f6a4',
-}
-# The help text cannot tell patch sets apart; a new patch set needs a new directory.
-RUNTIMES = {f'runtime-{release}-vision': (f'flare-{release}-vision', release) for release in RELEASES}
+RUNTIMES = {f'runtime-{release}-vision': (runtime_dir(release), release) for release in RELEASES}
 # Recipe patch stacks, each applied to the release's recipes in this order. A variant is one
 # independently qualified stack; an installed exporter is never rebuilt when its row changes,
 # so a changed stack needs a new variant name.
@@ -132,9 +116,9 @@ def build_vision_runtime(stage, lock_fd, release):
     run('git', '-C', source, 'fetch', '--no-tags', '--depth=1',
         'https://github.com/NVIDIA/hyperflare-inference.git', revision)
     run('git', '-C', source, 'checkout', '-q', '--detach', revision)
-    for name in _VISION_PATCHES:
+    for name in VISION_PATCHES:
         run('git', '-C', source, 'apply', stage / name)
-    print(f'[setup] Building Flare {release} with attachment vision cache, turn retention, four upstream scheduler '
+    print(f'[setup] Building Flare {release} with attachment vision cache, turn retention, five upstream scheduler '
           'fixes, the 64 KiB-page host mapping fix and required Qwen tool calls. This can take a while.', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
@@ -239,7 +223,7 @@ def _install_vision_runtime(root, lock, target, release):
     stage = Path(tempfile.mkdtemp(dir=root, prefix='build-'))
     try:
         os.link(lock.name, stage / '.installing')
-        for name, digest in _VISION_PATCHES.items():
+        for name, digest in VISION_PATCHES.items():
             patch = PROJECT / 'patches' / name
             data = patch.read_bytes()
             if hashlib.sha256(data).hexdigest() != digest:

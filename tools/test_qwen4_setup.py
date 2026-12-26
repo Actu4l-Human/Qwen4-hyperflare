@@ -14,6 +14,7 @@ import qwen4_setup as setup
 DEFAULT_EXPORTER = 'exporter-0.7.11-multi-vision'
 DRAFTER_EXPORTER = 'exporter-0.7.11-multi-vision-drafters'
 RUNTIME = 'runtime-0.7.11-vision'
+RUNTIME_DIR = setup.RUNTIMES[RUNTIME][0]
 
 
 class SetupTest(unittest.TestCase):
@@ -142,7 +143,7 @@ esac
         component = 'runtime-0.7.11-vision'
         with patch.object(setup, 'build_vision_runtime', side_effect=build):
             setup.ensure(self.root, component, offline=False)
-        target = self.root / 'flare-0.7.11-vision'
+        target = self.root / RUNTIME_DIR
         self.assertEqual(sorted(p.name for p in target.iterdir()), ['flare'])
         self.assertEqual(list(self.root.glob('build-*')), [])
         with patch.object(setup, 'build_vision_runtime', side_effect=AssertionError('offline build')):
@@ -153,7 +154,7 @@ esac
 
     def test_vision_runtime_rejects_incompatible_or_damaged_installations(self):
         self.root.mkdir(mode=0o700)
-        target = self.root / 'flare-0.7.11-vision/flare'
+        target = self.root / RUNTIME_DIR / 'flare'
         cases = (
             {'version': '0.7.5'},
             {'vision': '--vision-attachment-cache-entries-extra'},
@@ -167,7 +168,7 @@ esac
                 if options is None:
                     target.write_bytes(b'truncated executable')
                 before = target.read_bytes()
-                with self.assertRaisesRegex(RuntimeError, 'move .*flare-0.7.11-vision aside'):
+                with self.assertRaisesRegex(RuntimeError, f'move .*{RUNTIME_DIR} aside'):
                     setup.ensure(self.root, 'runtime-0.7.11-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
@@ -179,7 +180,7 @@ esac
         unmanaged = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
         before = (previous.read_bytes(), unmanaged.read_bytes())
         component = 'runtime-0.7.11-vision'
-        target = self.root / 'flare-0.7.11-vision'
+        target = self.root / RUNTIME_DIR
 
         def build(stage, lock_fd, release):
             binary = self.provide_vision_runtime(stage / 'flare', vision='--vision-embedding-cache-entries')
@@ -246,11 +247,12 @@ esac
                           'hyperflare-pr1288-speculative-occupancy-costs.patch',
                           'hyperflare-pr1320-vision-slot-release.patch',
                           'hyperflare-pr1270-divergence-checkpoints.patch',
-                          'hyperflare-pr1377-host-page-size.patch',
-                          'hyperflare-qwen-required-tool-entry.patch'])
+                      'hyperflare-pr1377-host-page-size.patch',
+                      'hyperflare-qwen-required-tool-entry.patch',
+                      'hyperflare-pr1352-chunk-end-checkpoints.patch'])
 
     def test_vision_runtime_refuses_modified_patches_before_native_setup(self):
-        vision_patches = tuple(setup._VISION_PATCHES)
+        vision_patches = tuple(setup.VISION_PATCHES)
         for name in vision_patches:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 project = Path(root)
@@ -274,7 +276,7 @@ esac
         with patch.object(setup, 'build_vision_runtime', side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 setup.ensure(self.root, component, offline=False)
-        self.assertFalse((self.root / 'flare-0.7.11-vision').exists())
+        self.assertFalse((self.root / RUNTIME_DIR).exists())
         stage, = self.root.glob('build-*')
         unrelated = self.root / 'build-external'
         unrelated.mkdir()
@@ -377,7 +379,7 @@ class ReleaseSetupTest(unittest.TestCase):
     def test_first_failed_patch_aborts_build_without_publishing_tools(self):
         for component, directory, patch_name in (
             (DEFAULT_EXPORTER, DEFAULT_EXPORTER, 'hyperflare-qwen4-079-base.patch'),
-            (RUNTIME, 'flare-0.7.11-vision', 'hyperflare-vision-embeddings.patch'),
+            (RUNTIME, RUNTIME_DIR, 'hyperflare-vision-embeddings.patch'),
         ):
             with self.subTest(component=component):
                 def reject_patch(command, **options):

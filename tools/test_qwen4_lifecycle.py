@@ -16,6 +16,7 @@ import unittest
 import qwen4_setup as setup
 
 ROOT = Path(__file__).resolve().parents[1]
+RUNTIME_DIR = setup.RUNTIMES['runtime-0.7.11-vision'][0]
 
 # Only the external executable is substituted. Use a real listener, PID and signals.
 SERVER = '''#!/usr/bin/env python3
@@ -132,7 +133,8 @@ class Lifecycle(unittest.TestCase):
         self.state = self.root / 'state'
         for script in ('start.sh', 'stop.sh', 'scripts/config.sh', 'scripts/prepare.sh',
                        'scripts/qwen4_view.py', 'scripts/qwen4_convert.py', 'scripts/qwen4_swift.py',
-                       'tools/qwen4_service.py', 'tools/hyperflare_ready.py', 'tools/client.py', 'tools/request_policy.py'):
+                       'tools/qwen4_service.py', 'tools/qwen4_runtime.py', 'tools/hyperflare_ready.py', 'tools/client.py',
+                       'tools/request_policy.py'):
             (self.root / script).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / script, self.root / script)
         self.core = self.root / 'model core.safetensors'
@@ -532,7 +534,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     self.assertIn('--no-scheduler-cost-cache', run)
                     self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
                     self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-                    self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'))
+                    self.assertTrue(run[0].endswith(f'/{RUNTIME_DIR}/flare'))
         self.env['PARALLEL'] = '8'
         for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
                          dict(VISION_EMBEDDING_CACHE_ENTRIES='0')):
@@ -567,7 +569,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(run[run.index('--api-key-file') + 1], '/private/key')
         self.assertEqual(run[run.index('--vision-attachment-cache-entries') + 1], '8')
         self.assertIn('core-dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2.path', run[2])
-        self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'), run[0])
+        self.assertTrue(run[0].endswith(f'/{RUNTIME_DIR}/flare'), run[0])
 
     def test_single_lane_bf12_does_not_reuse_the_mxfp8_head(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
@@ -579,7 +581,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertIn('/exporter-0.7.11-bf12/venv/bin/ignition', plan)
         run = shlex.split(plan.splitlines()[-1])
         self.assertIn('core-dflash2-mxfp8-dari-0.7.11-bf12.path', run[2])
-        self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'), run[0])
+        self.assertTrue(run[0].endswith(f'/{RUNTIME_DIR}/flare'), run[0])
         self.assertFalse((self.root / 'work').exists())
 
     def test_packing_in_dotenv_is_runtime_only_when_switching_to_one_lane(self):
@@ -643,7 +645,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 selected.add(exporter.removeprefix('exporter-0.7.11-'))
                 self.assertEqual(exporter, f'exporter-0.7.11-{variant}')
                 run = shlex.split(plan.splitlines()[-1])
-                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare'))
+                self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5' / RUNTIME_DIR / 'flare'))
                 self.assertEqual(run[2], f'<core recorded in {self.state / ("core-" + record + ".path")}>')
                 self.assertIn('Hyperflare 0.7.11: exporter and runtime (FLARE_VERSION unset)', plan.splitlines())
                 self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
@@ -677,7 +679,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 self.assertEqual(self.invoke('--dry-run', FLARE_VERSION='', **settings), default)
                 self.assertEqual(default.replace(' (FLARE_VERSION unset)', ''), explicit)
                 run = shlex.split(explicit.splitlines()[-1])
-                self.assertEqual(run[0], settings.get('FLARE_BIN', str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare')))
+                self.assertEqual(run[0], settings.get('FLARE_BIN', str(self.root / 'work/spark-0.7.5' / RUNTIME_DIR / 'flare')))
                 if settings.get('FLARE_BIN') or settings.get('IGNITION_BIN'):
                     self.assertNotIn('Hyperflare 0.7.11:', explicit)
                 elif record is None:
@@ -817,7 +819,7 @@ source, target = {"runtime-0.7.11-vision": ("flare", tools / "flare-0.7.11-visio
 if not target.exists():
     target.parent.mkdir(parents=True)
     shutil.copy2(source, target)
-''')
+'''.replace('flare-0.7.11-vision/', RUNTIME_DIR + '/'))
         (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nVISION_EMBEDDING_CACHE_ENTRIES=0\n')
         self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
         self.env.update(PATH=os.defpath, CAPACITY='8', FIXTURE_FLARE_VERSION='0.0.0')
@@ -829,7 +831,7 @@ if not target.exists():
         command = json.loads(self.record.read_text())['command']
         marker = self.state / 'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path'
         self.assertEqual(command[2], marker.read_text().strip())
-        self.assertEqual(command[0], str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare'))
+        self.assertEqual(command[0], str(self.root / 'work/spark-0.7.5' / RUNTIME_DIR / 'flare'))
         self.assertEqual(command[command.index('--max-concurrency') + 1], '8')
         self.assertEqual(command[command.index('--scheduler-policy') + 1], 'balanced')
         self.assertIn('--no-scheduler-cost-cache', command)
@@ -900,7 +902,7 @@ from pathlib import Path
 assert "HF_TOKEN" not in os.environ
 tools = Path(os.environ["QWEN4_TOOLS"])
 if sys.argv[1] == "runtime-0.7.11-vision":
-    source, target = "flare", tools / "flare-0.7.11-vision/flare"
+    source, target = "flare", tools / "RUNTIME_DIR/flare"
 else:
     assert sys.argv[1] == "exporter-0.7.11-multi-vision"
     source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
@@ -909,7 +911,7 @@ if not target.exists():
     shutil.copy2(source, target)
     with open("installed", "a") as log:
         print(source, file=log)
-''')
+'''.replace('RUNTIME_DIR', RUNTIME_DIR))
         (self.root / '.env').write_text(f'PORT={self.env["PORT"]}\nHF_TOKEN=fixture-only\n')
         self.env = {k: self.env[k] for k in ('HOME', 'ACTIVITY', 'ENTRY')}
         fixture = dict(PATH=os.defpath, CAPACITY='8', FIXTURE_FLARE_VERSION='0.0.0',
@@ -917,7 +919,7 @@ if not target.exists():
                        PREP_FLAGS=json.dumps(['--vision-attachment-cache-entries', '8']))
         self.env.update(fixture)
         self.state = self.root / '.local/state/qwen4-hyperflare'
-        self.assertIn('flare-0.7.11-vision', self.invoke('--dry-run'))
+        self.assertIn(RUNTIME_DIR, self.invoke('--dry-run'))
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.state.exists())
         self.addCleanup(self.invoke, stop=True)
@@ -1019,7 +1021,7 @@ if not target.exists():
     def test_managed_runtime_dry_run_names_the_pinned_build_without_running_flare(self):
         out = self.invoke('--dry-run', FLARE_BIN='', FLARE_VERSION='0.7.11')
         run = shlex.split(out.splitlines()[-1])
-        self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5/flare-0.7.11-vision/flare'))
+        self.assertEqual(run[0], str(self.root / 'work/spark-0.7.5' / RUNTIME_DIR / 'flare'))
         self.assertIn('Would build the pinned, patched Flare 0.7.11', out)
         self.assertIn('--verify-weights', run)
         self.assertFalse(self.state.exists())

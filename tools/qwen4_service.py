@@ -26,6 +26,7 @@ import tomllib
 
 from client import ApiError
 from hyperflare_ready import probe
+from qwen4_runtime import runtime_dir
 
 
 _COST_CACHE_FLAG = '--no-scheduler-cost-cache'
@@ -109,9 +110,9 @@ def options():
         number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
         if args.managed or args.parallel == 1:
             raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
-    # Must match qwen4_setup.RUNTIMES: the patched source build of the selected release.
+    # The patched source build of the selected release.
     args.runtime_component = f'runtime-{args.version}-vision'
-    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / f'flare-{args.version}-vision' / 'flare')
+    args.binary = env.get('FLARE_BIN') or str(Path(env['QWEN4_TOOLS']) / runtime_dir(args.version) / 'flare')
     args.release_line = None
     if args.managed and not env.get('IGNITION_BIN'):
         parts = 'runtime (FLARE_CORE supplies the core)' if args.core else 'exporter and runtime'
