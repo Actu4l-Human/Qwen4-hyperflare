@@ -1,12 +1,108 @@
+diff --git a/hyperflare_recipes/components/parallel_draft.py b/hyperflare_recipes/components/parallel_draft.py
+index 69d6dbdbbf5a4df0a68fd22e9e334fe37369a09f..65d047b192dcca71663fa076798ba42b4e853ccf 100644
+--- a/hyperflare_recipes/components/parallel_draft.py
++++ b/hyperflare_recipes/components/parallel_draft.py
+@@ -420,7 +420,9 @@ class PreparedParallelDraftRound:
+             or getattr(decode_policy, "fuse_decode_prologue", False)
+         )
+         self.point_mass_proposal = bool(point_mass_proposal and self.vocabulary_parallel and not generate_proposals)
+-        vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
++        self.compact_verification = bool(getattr(owner, "compact_verification", False)
++                                         and owner.weights.shard.world_size == 1 and not self.vocabulary_parallel)
++        vocabulary_top_k = None if self.compact_verification else getattr(owner, "vocabulary_top_k", None)
+         if vocabulary_top_k is not None:
+             if self.vocabulary_parallel:
+                 raise ValueError("vocabulary_top_k and vocabulary_parallel_sampling are mutually exclusive")
+@@ -476,7 +478,7 @@ class PreparedParallelDraftRound:
+         request_compact_target_logits = (
+             not proposal_only
+             and not self.sparse_verification
+-            and tokens < b * w
++            and (self.compact_verification or tokens < b * w)
+             and _supports_compact_logits(forwards.decoder)
+         )
+         self.decoder = None if proposal_only else forwards.decoder(
+@@ -661,6 +663,8 @@ class PreparedParallelDraftRound:
+                 batch=b, width=w,
+                 row_offsets=self.metadata.query_start_loc[:b],
+                 workspace=None,
++                packed_requests=self.metadata.requests if self.compact_verification else None,
++                packed_starts=self.metadata.query_start_loc if self.compact_verification else None,
+                 **grammar_kw,
+             )
+         else:
+@@ -852,16 +856,25 @@ class PreparedParallelDraftRound:
+                 token_limits=o.inputs.query_lengths[:b],
+                 workspace=None,
+                 dummy=self.verification_dummy,
++                sample_indices=self.metadata.sample_indices if self.compact_verification else None,
++                sample_limits=self.metadata.lengths if self.compact_verification else None,
+             )
+             verify.prepare()
+             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
+                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
+-            commit_logits = (
+-                None
+-                if private
+-                else (self.decoder.scratch.logits if compact_target else self.decoder.scratch.logits.view(b, w, -1))
+-            )
+-            commit_logprobs = None
++            commit_logits = commit_logprobs = None
++            if not private and self.compact_verification:
++                from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
++
++                commit_logprobs = PreparedVocabularyParallelLogprobs(
++                    self.decoder.scratch.logits, o.completion, o.inputs.row_slot_ids[:b],
++                    o.inputs.row_generations[:b], o.inputs.live_rows, o.frame,
++                    vocabulary=o.requests.vocab_size, offset=0, runtime=None, session=o.session,
++                    coordinator=o.collectives["coordinator"], name=self.name + ".logprobs",
++                    sample_indices=self.metadata.sample_indices, batch=b, width=w,
++                )
++            elif not private:
++                commit_logits = self.decoder.scratch.logits if compact_target else self.decoder.scratch.logits.view(b, w, -1)
+         commit = commit_type(
+             o.requests,
+             verify.output,
+@@ -882,7 +895,7 @@ class PreparedParallelDraftRound:
+             **grammar_kw,
+         )
+         commit.prepare()
+-        if not sparse_verification and commit.logprobs is not None:
++        if not sparse_verification and not self.compact_verification and commit.logprobs is not None:
+             commit.logprobs.release_logits()
+         self.decoder.release_outputs()
+         self.operations = target, proposals, verify, commit
+@@ -1912,10 +1925,18 @@ class PreparedParallelDraftRound:
+             }
+             target_logits = logits if use_compact else logits.view(b, w, -1)
+             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
++            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
++            if self.compact_verification:
++                if gd is not None:
++                    # The mask wait consumes logits, but must also follow the
++                    # proposal mailbox write even when Inductor reorders kernels.
++                    from .collectives import order_barrier
++                    order_barrier(target_logits, [gd.mailbox.device_view])
++                compact_kwargs.update(packed_requests=metadata.requests, packed_starts=metadata.query_start_loc)
++                verify_kwargs = dict(sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
+             offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
+             target.run(target_scratch, target_logits, candidates=proposal.drafts,
+                 **compact_kwargs, **limit_kwargs, **offset_kwargs)
+-            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
+             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
+                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
+                 **verify_kwargs, **limit_kwargs)
+diff --git a/hyperflare_recipes/components/speculation.py b/hyperflare_recipes/components/speculation.py
+index 6943be50ef11d7656bc4ebd8d05d91531ec9b60e..b7c63dd708f5850424f7b50bf0b3b09596129e67 100644
 --- a/hyperflare_recipes/components/speculation.py
 +++ b/hyperflare_recipes/components/speculation.py
-@@ -46,7 +46,18 @@
+@@ -46,6 +46,17 @@ _SCORE_BLOCK = 4096
  _LOGPROB_GATHER_BLOCK = 1024
  
  
 +# Compact verification adapted from hyperflare-recipes #413 (Apache-2.0).
 +# Reuse the target policy kernels, including asynchronous grammar delivery.
- @triton.jit
++@triton.jit
 +def _packed_coordinate(t, Requests, Starts, BATCH: tl.constexpr, WIDTH: tl.constexpr):
 +    req = tl.load(Requests + t).to(tl.int64)
 +    row = tl.minimum(tl.maximum(req, 0), BATCH - 1)
@@ -15,11 +111,10 @@
 +    return row, col, active
 +
 +
-+@triton.jit
+ @triton.jit
  def _target_scores_kernel(
      Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
-     TokenLimits, SampleIndices,
-@@ -61,11 +72,18 @@
+@@ -61,11 +72,18 @@ def _target_scores_kernel(
      MAX_PACKED_ROWS: tl.constexpr, ASYNC_MASK_WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
      COL_OFFSET: tl.constexpr, TOTAL_WIDTH: tl.constexpr,
      BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
@@ -40,7 +135,7 @@
      if HAS_TOKEN_LIMITS:
          if col + COL_OFFSET >= tl.load(TokenLimits + row):
              tl.store(BlockMax + pid0 * BLOCKS + block, float("nan"))
-@@ -161,10 +179,20 @@
+@@ -161,10 +179,20 @@ def _target_scores_finish(
      HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
      BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
      COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
@@ -63,10 +158,11 @@
      global_col = col + COL_OFFSET
      prefix = col + PREFIX_OFFSET
      block = tl.arange(0, BLOCK_COUNT)
-@@ -286,6 +314,332 @@
+@@ -285,6 +313,332 @@ def _validate_probabilities_finish(
+     tl.store(Valid + row, row_ok)
  
  
- @triton.jit
++@triton.jit
 +def _mark_compact_target_used(
 +    SampleIndices, SampleLimits, TokenLimits, CompactUsed,
 +    BATCH: tl.constexpr, COMPACT_ROWS: tl.constexpr, WIDTH: tl.constexpr,
@@ -392,11 +488,10 @@
 +    tl.store(OutTokens + b * WIDTH + pos, sampled.to(tl.int64))
 +
 +
-+@triton.jit
+ @triton.jit
  def _fused_speculative_commit_kernel(
      RGeneration, RStatus, RError, RConsumed, RGenerated, RPending, RMaxNew,
-     REosIds, REosCount, RRngCounter, RHistogram,
-@@ -696,7 +1050,7 @@
+@@ -696,7 +1050,7 @@ class PreparedSpeculativeDistributions:
      def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                   *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
                   row_offsets=None, workspace=None, chunk_width=None, sample_indices=None, batch=None, width=None,
@@ -405,7 +500,7 @@
          device = logits.device
          if sample_indices is not None:
              if logits.ndim != 2 or logits.shape[0] < 1:
-@@ -763,14 +1117,28 @@
+@@ -763,14 +1117,28 @@ class PreparedSpeculativeDistributions:
          self.chunk_width = width if chunk_width is None else min(width, int(chunk_width))
          if self.chunk_width < 1:
              raise ValueError("distribution chunk_width must be a positive integer")
@@ -438,7 +533,7 @@
          self._prepared = False
  
      def prepare_scores(self):
-@@ -838,7 +1206,8 @@
+@@ -838,7 +1206,8 @@ class PreparedSpeculativeDistributions:
  
      def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None,
                          live_rows=None, token_limits=None, sample_indices=None, col_offset=0, total_width=None,
@@ -448,7 +543,7 @@
          state = self.state
          candidates = self.candidates if candidates is None else candidates
          slots = self.slots if slots is None else slots
-@@ -885,8 +1254,17 @@
+@@ -885,8 +1254,17 @@ class PreparedSpeculativeDistributions:
              compact_arg = gd.masks if has_async else state.grammar_mask
              max_packed_rows = gd.max_packed_rows if has_async else 1
              async_words = gd.masks.stride(0) if has_async else 1
@@ -468,7 +563,7 @@
                  logits, state.histogram, candidates, slots, state.parameters,
                  gmask, state.grammar_enabled,
                  slots if token_limits is None else token_limits,
-@@ -897,28 +1275,30 @@
+@@ -897,28 +1275,30 @@ class PreparedSpeculativeDistributions:
                  CAPACITY=state.capacity, WIDTH=width, V=vocab,
                  PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
                  HAS_3D_GRAMMAR=has_3d, HAS_TOKEN_LIMITS=token_limits is not None,
@@ -503,7 +598,7 @@
              return safe, state.parameters[safe]
          rows = self.rows if self.rows is not None else torch.arange(batch, device=logits.device)
          columns = torch.arange(col_offset, col_offset + width, device=logits.device)
-@@ -999,10 +1379,11 @@
+@@ -999,10 +1379,11 @@ class PreparedSpeculativeDistributions:
              self.slots = self.generations = self.live_rows = self.token_limits = None
          self.normalization.functional()
          self.candidates = self.sample_indices = self.rows = self.columns = self.row_offsets = None
@@ -516,7 +611,7 @@
          if not self._prepared:
              raise RuntimeError("probability filtering requires prepare() before capture")
          eff_candidates = self.candidates if candidates is None else candidates
-@@ -1032,6 +1413,28 @@
+@@ -1032,6 +1413,28 @@ class PreparedSpeculativeDistributions:
          if library_scratch is None:
              library_scratch = (torch.zeros(1024 * 1024, dtype=torch.uint8, device=logits.device),
                                 torch.empty(1024 * 1024, dtype=torch.uint8, device=logits.device))
@@ -545,7 +640,7 @@
          for c0 in range(0, width, cw):
              c1 = min(c0 + cw, width)
              cur_w = c1 - c0
-@@ -1110,10 +1513,26 @@
+@@ -1110,10 +1513,26 @@ class PreparedStochasticVerification:
      """
  
      @staticmethod
@@ -573,7 +668,7 @@
          if not (consume_inputs or inplace_mask):
              layout = dict(safe_draft_probs=((batch, width - 1, vocab), torch.float32),
                  safe_target_probs=((batch, width, vocab), torch.float32), **layout)
-@@ -1121,14 +1540,42 @@
+@@ -1121,14 +1540,42 @@ class PreparedStochasticVerification:
  
      def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                   live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
@@ -623,7 +718,7 @@
          _metadata(requests, slots, generations, live_rows, batch, device)
          if vocab != requests.vocab_size:
              raise ValueError("verification vocabulary must match request state")
-@@ -1144,12 +1591,14 @@
+@@ -1144,12 +1591,14 @@ class PreparedStochasticVerification:
          self.output.validate(batch, width, device)
          self.rows, self.columns = torch.arange(batch, device=device), torch.arange(width, device=device)
          self.inplace_mask = bool(consume_inputs or inplace_mask)
@@ -641,7 +736,7 @@
          for name, tensor in bind_scratch(self.layout,
                                          device=device, workspace=workspace).items():
              setattr(self, name, tensor)
-@@ -1160,7 +1609,7 @@
+@@ -1160,7 +1609,7 @@ class PreparedStochasticVerification:
          self._has_token_limits = token_limits is not None
          self._prepared = False
          self.broadcast = None
@@ -650,7 +745,7 @@
              self.probability_masks = ()
          else:
              from .probability_mask import PreparedProbabilityMask
-@@ -1181,13 +1630,70 @@
+@@ -1181,13 +1630,70 @@ class PreparedStochasticVerification:
      def prepare(self):
          if self.target_probs.device.type != "cuda":
              raise ValueError("FlashInfer chain verification requires CUDA")
@@ -723,7 +818,7 @@
      def __call__(self):
          scratch = {name: getattr(self, name) for name in self.layout}
          return self.run(scratch, self.draft_probs, self.target_probs, self.target_valid)
-@@ -1198,6 +1704,8 @@
+@@ -1198,6 +1704,8 @@ class PreparedStochasticVerification:
          self.draft_probs = None
          self.target_probs = None
          self.target_valid = None
@@ -732,7 +827,7 @@
          for mask in self.probability_masks:
              mask.source = None
              mask.destination = None
-@@ -1220,23 +1728,37 @@
+@@ -1220,23 +1728,37 @@ class PreparedStochasticVerification:
              self.broadcast.functional(session=session)
          return self
  
@@ -776,7 +871,7 @@
          draft_source, target_source = draft_probs, target_probs
          safe, live = _live(self.state, slots, generations, live_rows, rows)
          if token_limits is None:
-@@ -1248,19 +1770,19 @@
+@@ -1248,19 +1770,19 @@ class PreparedStochasticVerification:
              draft_used = columns[None, :-1] < token_limits[:, None] - 1
              valid = live & (draft_valid | ~draft_used).all(-1) & (target_valid | ~target_used).all(-1)
              valid &= (((drafts >= 0) & (drafts < self.state.vocab_size)) | ~draft_used).all(-1)
@@ -800,7 +895,7 @@
                  if cols > 0:
                      block_valid = torch.empty((batch * cols, blocks), dtype=torch.int32, device=probabilities.device)
                      block_mass = torch.empty((batch * cols, blocks), dtype=torch.float32, device=probabilities.device)
-@@ -1274,6 +1796,30 @@
+@@ -1274,6 +1796,30 @@ class PreparedStochasticVerification:
                          COLUMNS=cols, BLOCKS=blocks, BLOCK_COUNT=block_count,
                          enable_fp_fusion=False,
                      )
@@ -831,7 +926,7 @@
          else:
              if token_limits is not None:
                  draft_probs = torch.where(draft_used[:, :, None], draft_probs, dummy)
-@@ -1284,10 +1830,20 @@
+@@ -1284,10 +1830,20 @@ class PreparedStochasticVerification:
                  mass = slices.sum(-1).sum(-1)
                  valid &= (entries & torch.isfinite(mass) & ((mass - 1).abs() <= 1e-4)).all(-1)
          out.valid.copy_(valid)
@@ -853,101 +948,11 @@
              mask_blocks = triton.cdiv(vocab, _MASK_BLOCK)
              limits_arg = out.valid if token_limits is None else token_limits
              limited = token_limits is not None
---- a/hyperflare_recipes/components/parallel_draft.py
-+++ b/hyperflare_recipes/components/parallel_draft.py
-@@ -414,7 +414,9 @@
-             if fuse_decode_prologue is None else bool(fuse_decode_prologue)
-         )
-         self.point_mass_proposal = bool(point_mass_proposal and self.vocabulary_parallel and not generate_proposals)
--        vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
-+        self.compact_verification = bool(getattr(owner, "compact_verification", False)
-+                                         and owner.weights.shard.world_size == 1 and not self.vocabulary_parallel)
-+        vocabulary_top_k = None if self.compact_verification else getattr(owner, "vocabulary_top_k", None)
-         if vocabulary_top_k is not None:
-             if self.vocabulary_parallel:
-                 raise ValueError("vocabulary_top_k and vocabulary_parallel_sampling are mutually exclusive")
-@@ -470,7 +472,7 @@
-         request_compact_target_logits = (
-             not proposal_only
-             and not self.sparse_verification
--            and tokens < b * w
-+            and (self.compact_verification or tokens < b * w)
-             and _supports_compact_logits(forwards.decoder)
-         )
-         self.decoder = None if proposal_only else forwards.decoder(
-@@ -655,6 +657,8 @@
-                 batch=b, width=w,
-                 row_offsets=self.metadata.query_start_loc[:b],
-                 workspace=None,
-+                packed_requests=self.metadata.requests if self.compact_verification else None,
-+                packed_starts=self.metadata.query_start_loc if self.compact_verification else None,
-                 **grammar_kw,
-             )
-         else:
-@@ -846,16 +850,25 @@
-                 token_limits=o.inputs.query_lengths[:b],
-                 workspace=None,
-                 dummy=self.verification_dummy,
-+                sample_indices=self.metadata.sample_indices if self.compact_verification else None,
-+                sample_limits=self.metadata.lengths if self.compact_verification else None,
-             )
-             verify.prepare()
-             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
-                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
--            commit_logits = (
--                None
--                if private
--                else (self.decoder.scratch.logits if compact_target else self.decoder.scratch.logits.view(b, w, -1))
--            )
--            commit_logprobs = None
-+            commit_logits = commit_logprobs = None
-+            if not private and self.compact_verification:
-+                from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
-+
-+                commit_logprobs = PreparedVocabularyParallelLogprobs(
-+                    self.decoder.scratch.logits, o.completion, o.inputs.row_slot_ids[:b],
-+                    o.inputs.row_generations[:b], o.inputs.live_rows, o.frame,
-+                    vocabulary=o.requests.vocab_size, offset=0, runtime=None, session=o.session,
-+                    coordinator=o.collectives["coordinator"], name=self.name + ".logprobs",
-+                    sample_indices=self.metadata.sample_indices, batch=b, width=w,
-+                )
-+            elif not private:
-+                commit_logits = self.decoder.scratch.logits if compact_target else self.decoder.scratch.logits.view(b, w, -1)
-         commit = commit_type(
-             o.requests,
-             verify.output,
-@@ -876,7 +889,7 @@
-             **grammar_kw,
-         )
-         commit.prepare()
--        if not sparse_verification and commit.logprobs is not None:
-+        if not sparse_verification and not self.compact_verification and commit.logprobs is not None:
-             commit.logprobs.release_logits()
-         self.decoder.release_outputs()
-         self.operations = target, proposals, verify, commit
-@@ -1844,10 +1857,18 @@
-             }
-             target_logits = logits if use_compact else logits.view(b, w, -1)
-             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
-+            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
-+            if self.compact_verification:
-+                if gd is not None:
-+                    # The mask wait consumes logits, but must also follow the
-+                    # proposal mailbox write even when Inductor reorders kernels.
-+                    from .collectives import order_barrier
-+                    order_barrier(target_logits, [gd.mailbox.device_view])
-+                compact_kwargs.update(packed_requests=metadata.requests, packed_starts=metadata.query_start_loc)
-+                verify_kwargs = dict(sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
-             offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
-             target.run(target_scratch, target_logits, candidates=proposal.drafts,
-                 **compact_kwargs, **limit_kwargs, **offset_kwargs)
--            verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
-             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
-                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
-                 **verify_kwargs, **limit_kwargs)
+diff --git a/hyperflare_recipes/recipes/qwen38/dflash.py b/hyperflare_recipes/recipes/qwen38/dflash.py
+index cc95b786d01fc16ae728cf2c02638a9d83d242d7..faaca99220b650fef45d6a777d816791decad1be 100644
 --- a/hyperflare_recipes/recipes/qwen38/dflash.py
 +++ b/hyperflare_recipes/recipes/qwen38/dflash.py
-@@ -244,6 +244,10 @@
+@@ -244,6 +244,10 @@ class PreparedQwenContextAbsorption:
  
  
  class SpeculativePreparation(DFlash2Preparation):
@@ -958,3 +963,66 @@
      def __init__(self, *, weights, draft_weights, draft_config, draft_embedding, pool, requests, inputs, scratch,
                   workspaces, rotary, cache, table, session, completion, frame, sequence,
                   context, prefill_capacity, max_cache_pages, draft_head=None,
+diff --git a/tests/components/test_packed_speculation.py b/tests/components/test_packed_speculation.py
+index 83f61cdd5cf6a27f66033f5edd29325404314cc9..f526219109649e11a9597cb1d5b1a14891e9f06d 100644
+--- a/tests/components/test_packed_speculation.py
++++ b/tests/components/test_packed_speculation.py
+@@ -3,6 +3,7 @@
+ 
+ """Prepared round metadata must outlive both sequential sampling workspaces."""
+ 
++import os
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -11,6 +12,50 @@ import torch
+ from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+ 
+ 
++@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires the Triton CPU interpreter")
++def test_compact_full_vocab_rejection_uses_the_mapped_target_row():
++    from hyperflare_recipes.components.speculation import (
++        _verify_chain_prefix_kernel,
++        _verify_chain_residual_sample_kernel,
++        _verify_chain_residual_sum_kernel,
++    )
++
++    draft = torch.zeros((2, 2, 4))
++    draft[:, :, 1] = 1.0
++    target = torch.eye(4)[[1, 3, 2, 3, 1]]
++    ids = torch.tensor([[1, 1], [1, 0]], dtype=torch.int32)
++    valid = torch.ones(2, dtype=torch.bool)
++    indices = torch.tensor([0, 4, 2, 1, 3, -1], dtype=torch.int64)
++    limits = torch.tensor([3, 2], dtype=torch.int32)
++    rng = torch.zeros(2, dtype=torch.int64)
++    pos, independent, emitted, accepted, proposed, offered = (
++        torch.empty(2, dtype=torch.int32) for _ in range(6)
++    )
++    uniform, survival = torch.empty(2), torch.empty((2, 2))
++    tokens = torch.empty((2, 3), dtype=torch.int64)
++    rng_increment = torch.empty(2, dtype=torch.int64)
++    layout = dict(COMPACT_ROWS=5, WIDTH=3, VOCAB=4, COMPACT_TARGET=True, LIMITED=True, HAS_DUMMY=False)
++    _verify_chain_prefix_kernel[(2,)](
++        draft, target, ids, valid, indices, limits, limits, target, rng, rng,
++        pos, uniform, independent, emitted, tokens, accepted, proposed, offered, rng_increment, survival,
++        DRAW_RES=4, **layout,
++    )
++    tile_sums = torch.empty((2, 1))
++    tile_last = torch.empty((2, 1), dtype=torch.int32)
++    _verify_chain_residual_sum_kernel[(2, 1)](
++        draft, target, indices, limits, limits, target, pos, tile_sums, tile_last,
++        CHUNKS=1, BLOCK=4, **layout,
++    )
++    _verify_chain_residual_sample_kernel[(2,)](
++        draft, target, indices, limits, limits, target, pos, uniform, tile_sums, tile_last, tokens,
++        CHUNKS=1, CHUNKS_PAD=1, BLOCK=4, **layout,
++    )
++
++    assert accepted.tolist() == [2, 0]
++    assert proposed.tolist() == [3, 1]
++    assert tokens.tolist() == [[1, 1, 2], [3, -1, -1]]
++
++
+ def operands(*, distribution_confidence=False, confidence_head=None, device="cpu"):
+     b = 4
+     owner = SimpleNamespace(inputs=SimpleNamespace(query_lengths=torch.zeros(b, dtype=torch.int32, device=device)),

@@ -1,5 +1,5 @@
 diff --git a/hyperflare_recipes/fixtures/qsa.py b/hyperflare_recipes/fixtures/qsa.py
-index e3ccdc6..e9c42b0 100644
+index e3ccdc6ef5b5fb9c78fd3fedcfb389258d4c4467..e9c42b01dd50356459137fa59e478042d1fe62ae 100644
 --- a/hyperflare_recipes/fixtures/qsa.py
 +++ b/hyperflare_recipes/fixtures/qsa.py
 @@ -45,7 +45,8 @@ class QSABenchmarkInputs:
@@ -39,7 +39,7 @@ index e3ccdc6..e9c42b0 100644
              self.dynamic[name].normal_(generator=generator)
          bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active
 diff --git a/hyperflare_recipes/recipes/qwen38/attention.py b/hyperflare_recipes/recipes/qwen38/attention.py
-index 129cce5..190d873 100644
+index 0adbe51bac4e4040460364df9f3aac5ef4259516..18d66698548ffac59e1255803e1f4adbf5914d7e 100644
 --- a/hyperflare_recipes/recipes/qwen38/attention.py
 +++ b/hyperflare_recipes/recipes/qwen38/attention.py
 @@ -7,7 +7,7 @@
@@ -48,10 +48,10 @@ index 129cce5..190d873 100644
  from collections.abc import Mapping
 -from dataclasses import dataclass
 +from dataclasses import dataclass, fields
- from functools import cached_property, partial
+ from functools import partial
  
  import torch
-@@ -32,6 +32,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
+@@ -30,6 +30,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
  from ignition.preparation.tuning import declare, register_finalizer
  
  from .attention_overlap import ConcurrentAttention, FunctionalQSA
@@ -59,7 +59,7 @@ index 129cce5..190d873 100644
  from .qsa_sharded import (
      COMPRESS_RATIO,
      DEFAULT_SCORE_WORKSPACE_BYTES,
-@@ -180,23 +181,61 @@ class QSAState:
+@@ -178,23 +179,61 @@ class QSAState:
      raw_rope_positions: torch.Tensor
      raw_interval_start_positions: torch.Tensor
  
@@ -130,7 +130,7 @@ index 129cce5..190d873 100644
  
      def resize_pages_for_preparation(self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> QSAState:
          """Allocate final page pools while retaining fixed raw selector slots.
-@@ -205,6 +244,14 @@ class QSAState:
+@@ -203,6 +242,14 @@ class QSAState:
          native execution. Rebind each prepared attention operator and recapture
          its graphs before use. Page contents are empty after this operation.
          """
@@ -145,7 +145,7 @@ index 129cce5..190d873 100644
          if type(pages) is not int or pages <= 0:
              raise ValueError("QSA page capacity must be positive")
          def pages_like(value, name, **options):
-@@ -217,9 +264,38 @@ class QSAState:
+@@ -215,9 +262,38 @@ class QSAState:
                  return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
                      group="KV_PAGES", maximum=pages, units=backed_pages, **options)
              return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
@@ -187,7 +187,7 @@ index 129cce5..190d873 100644
  
  
  @dataclass(frozen=True)
-@@ -413,6 +489,10 @@ class PreparedAttention:
+@@ -409,6 +485,10 @@ class PreparedAttention:
          self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
          self.cache_only = cache_only
          self.module, self.scratch, self.state = module, scratch, state
@@ -198,7 +198,7 @@ index 129cce5..190d873 100644
          self.metadata, self.rotary = metadata, rotary
          self.tokens = source.shape[0]
          from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
-@@ -455,6 +535,7 @@ class PreparedAttention:
+@@ -451,6 +531,7 @@ class PreparedAttention:
              else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
          )
          caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
@@ -206,17 +206,9 @@ index 129cce5..190d873 100644
                          max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
                          max_seq_len=context, num_main_cache_pages=cache_pages,
                          num_compressed_cache_pages=cache_pages,
-@@ -537,6 +618,7 @@ class PreparedAttention:
-         )
-         use_sm121_fp8_sparse = (
-             not cache_only
-+            and not self.nvfp4_kv
-             and not use_sharded
-             and state.main_k_cache.dtype == torch.float8_e4m3fn
-             and state.main_v_cache.dtype == torch.float8_e4m3fn
-@@ -559,7 +641,11 @@ class PreparedAttention:
-                 encoded=o_proj_encoding,
-             )
+@@ -536,7 +617,11 @@ class PreparedAttention:
+         if not cache_only:
+             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
          self.binding_kwargs = {
 -            **{field: getattr(state, field) for field in state.__dataclass_fields__},
 +            **(
@@ -227,7 +219,7 @@ index 129cce5..190d873 100644
              **{field: getattr(metadata, field) for field in
                 ("main_block_table", "compressed_block_table", "raw_state_slot_ids")},
              "index_q_norm_weight": persistent_copy(module.indexer.q_layernorm.weight.detach().float()),
-@@ -570,10 +656,11 @@ class PreparedAttention:
+@@ -547,10 +632,11 @@ class PreparedAttention:
                      "rope_positions": metadata.rope_positions, "index_query": self.index_query,
                      "raw_index_key": self.index_key}
          self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
@@ -243,7 +235,7 @@ index 129cce5..190d873 100644
          self.workspace = workspace
  
          def prepare(materialized):
-@@ -593,17 +680,22 @@ class PreparedAttention:
+@@ -570,17 +656,22 @@ class PreparedAttention:
          register_finalizer(session, refresh, workspace=workspace)
          self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
              num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
@@ -272,16 +264,16 @@ index 129cce5..190d873 100644
          declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
              PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
          concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
-@@ -618,7 +710,7 @@ class PreparedAttention:
+@@ -593,7 +684,7 @@ class PreparedAttention:
+         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
+         # run the same kernels serially.
          self.sparse = None
-         self._qsa_groups_only = False
-         self._qsa_topk_offset_bytes = 0
 -        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
 +        if (not cache_only and not self.nvfp4_kv and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
                  and sm103.is_sm103(source.device)
                  and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
              self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
-@@ -699,12 +791,14 @@ class PreparedAttention:
+@@ -633,12 +724,14 @@ class PreparedAttention:
  
      def rebind_pages_for_preparation(self, state: QSAState) -> None:
          """Replace only cache page pools before final CUDA graph capture."""
@@ -297,7 +289,7 @@ index 129cce5..190d873 100644
              before, after = getattr(self.state, name), getattr(state, name)
              if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
                      or before.dtype != after.dtype or before.device != after.device):
-@@ -719,7 +813,10 @@ class PreparedAttention:
+@@ -653,7 +746,10 @@ class PreparedAttention:
          self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
          if self.sharded is not None:
              self.sharded.rebind_pages_for_preparation(state)
@@ -309,7 +301,7 @@ index 129cce5..190d873 100644
          self.state = state
  
      def functional(self, *, session):
-@@ -777,6 +874,8 @@ class PreparedAttention:
+@@ -701,6 +797,8 @@ class PreparedAttention:
      def _can_fuse_mrope_kv_write(
          self, projected: torch.Tensor, metadata, *, need_q_norm: bool = True
      ) -> bool:
@@ -318,7 +310,7 @@ index 129cce5..190d873 100644
          k_cache = self.state.main_k_cache
          v_cache = self.state.main_v_cache
          slots = metadata.slot_mapping
-@@ -854,11 +953,25 @@ class PreparedAttention:
+@@ -778,11 +876,25 @@ class PreparedAttention:
                  zero_centered=self._qk_norm_zero_centered,
              )
          query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
@@ -347,7 +339,7 @@ index 129cce5..190d873 100644
      def _prepare_kv_only_and_write_kv_runtime(self, projected_kv: torch.Tensor, metadata) -> None:
          if self._can_fuse_mrope_kv_write(projected_kv, metadata, need_q_norm=False):
              k_head_norm_mrope_kv_write(
-@@ -889,9 +1002,7 @@ class PreparedAttention:
+@@ -813,9 +925,7 @@ class PreparedAttention:
              zero_centered=self._qk_norm_zero_centered,
          )
          value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
@@ -359,10 +351,10 @@ index 129cce5..190d873 100644
      def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
          proj = self.projections[key]
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-index e599ea8..f477273 100644
+index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec2cc475af 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -73,7 +73,14 @@ from .checkpoint_schema import (
+@@ -72,7 +72,14 @@ from .checkpoint_schema import (
      MODEL_ID,
      REVISION,
  )
@@ -378,7 +370,7 @@ index e599ea8..f477273 100644
  from .qsa_sharded import (
      DECODE_GATHER_COLUMNS,
      DECODE_MAX_ROWS,
-@@ -85,7 +92,14 @@ from ignition.preparation.scratch import ScratchArena
+@@ -84,7 +91,14 @@ from ignition.preparation.scratch import ScratchArena
  from ignition.progress import phase
  
  from .draft_config import draft_spec
@@ -394,7 +386,7 @@ index e599ea8..f477273 100644
  from .attention import QSAState, RotaryTables
  from .decoder import (
      _PIPELINED_PREFILL_MIN_TOKENS,
-@@ -167,6 +181,10 @@ class PreparationConfig(BasePreparationConfig):
+@@ -175,6 +189,10 @@ class PreparationConfig(BasePreparationConfig):
      def target_head_quantization(self) -> str | None:
          return self.parameters.target_head_quantization
  
@@ -405,7 +397,7 @@ index e599ea8..f477273 100644
      @property
      def stream_overlap(self) -> bool:
          return self.parameters.stream_overlap.enabled
-@@ -217,6 +235,8 @@ class PreparationConfig(BasePreparationConfig):
+@@ -223,6 +241,8 @@ class PreparationConfig(BasePreparationConfig):
              raise ValueError("--mtp-expert-quantization requires MTP speculation")
          if self.target_head_quantization not in (None, "mxfp8"):
              raise ValueError("target head quantization must be mxfp8")
@@ -414,7 +406,7 @@ index e599ea8..f477273 100644
          if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                  not self.mtp or self.speculative_method not in ("dflash2", "tether")):
              raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2 or Tether")
-@@ -233,6 +253,8 @@ class PreparationConfig(BasePreparationConfig):
+@@ -239,6 +259,8 @@ class PreparationConfig(BasePreparationConfig):
                  raise ValueError("DFlash2 requires separate prefill and verification graphs")
  
          if self.mtp and self.speculative_method == "tether":
@@ -423,7 +415,7 @@ index e599ea8..f477273 100644
              if self.geometry != QWEN4_35B_GEOMETRY or self.draft_snapshot is None:
                  raise ValueError("Tether requires Qwen4 and a local draft checkpoint")
              if self.mixed_prefill:
-@@ -297,13 +319,17 @@ class PreparationConfig(BasePreparationConfig):
+@@ -307,13 +329,17 @@ class PreparationConfig(BasePreparationConfig):
              raise TypeError("mixed_prefill must be a boolean")
          world_size = 1 if self.devices is None else len(self.devices)
          active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
@@ -445,7 +437,7 @@ index e599ea8..f477273 100644
          if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
              raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
          widths = self.speculative_widths
-@@ -396,9 +422,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
+@@ -410,9 +436,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
      sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
                      for path in sorted(components.glob("*.py"))})
      geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
@@ -457,7 +449,7 @@ index e599ea8..f477273 100644
      if steering_sha256 is not None:
          value["steering_sidecar_sha256"] = steering_sha256
      if config is not None:
-@@ -763,6 +790,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -802,6 +829,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
      if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
          raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
      g = manifest.geometry
@@ -471,10 +463,10 @@ index e599ea8..f477273 100644
 +            )
 +        check_nvfp4_kv_support(kv_heads=max(1, g.num_key_value_heads // shard.world_size),
 +                               max_speculative_tokens=7 if config.mtp else 0, device=device)
-     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
-     from ignition.preparation import core_snapshot
- 
-@@ -976,7 +1013,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+     vision_cache_entries = getattr(config.parameters, "vision_embedding_cache_entries", 0)
+     if (type(vision_cache_entries) is not int or not 0 <= vision_cache_entries <= 32
+             or vision_cache_entries and (g is not QWEN4_35B_GEOMETRY or shard.world_size != 1 or not config.image_concurrency)):
+@@ -1042,7 +1079,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                        if config.expert_scale_compression is not None else {}),
                     **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                     **({} if config.target_head_quantization is None else {
@@ -485,7 +477,7 @@ index e599ea8..f477273 100644
          forward_namespace=tiered.identity_fields(),
          headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
      session.__enter__()
-@@ -987,7 +1026,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1053,7 +1092,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
              speculative_tokens = 7 if config.mtp else 0
              layout = HybridStateLayout.build(
                  speculative_tokens=speculative_tokens, world_size=shard.world_size,
@@ -494,7 +486,7 @@ index e599ea8..f477273 100644
              )
              snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
              slots = config.request_capacity
-@@ -998,7 +1037,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1064,7 +1103,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                  speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                  backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                  maximum_rows=state_maximum,
@@ -503,7 +495,7 @@ index e599ea8..f477273 100644
              register_benchmark_state(
                  session, next(iter(state.gdn.values())).recurrent,
                  storage=state.backing, restore=state.reset_for_preparation,
-@@ -1020,10 +1059,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1086,10 +1125,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
              text_config = weights.tree.config.text_config
              _validate_rotary_context(text_config, config.context, device, geometry=g)
              rotary = RotaryTables.allocate(text_config, config.context, device)
@@ -516,8 +508,8 @@ index e599ea8..f477273 100644
              planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
              admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
              transfer = StateTransferMetadata.allocate(slots, device)
-@@ -1385,6 +1423,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
-             "force_moe_decode_a16": config.force_moe_decode_a16,
+@@ -1457,6 +1495,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+             "force_dense_a16": config.force_dense_a16,
              "expert_scale_compression": config.expert_scale_compression,
              "target_head_quantization": config.target_head_quantization}
 +        if uses_nvfp4_kv(config.kv_cache_format):
@@ -525,7 +517,7 @@ index e599ea8..f477273 100644
          if scoring is not None:
              memory.update(scoring.memory_report())
          if speculation is not None:
-@@ -1402,7 +1442,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1474,7 +1514,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
          cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
              tokens_per_record=4 if name == "compressed_k_cache" else 1)
              for layer, value in (final_cache or cache).items()
@@ -533,12 +525,12 @@ index e599ea8..f477273 100644
 +            for name in value.page_field_names]
          buffers["request_pending_token"] = requests.pending_token
          image_spec = (QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC) if has_vision else None
-         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
+         video_spec = QWEN_VIDEO_SPEC if has_vision else None
 diff --git a/hyperflare_recipes/recipes/qwen38/contract.py b/hyperflare_recipes/recipes/qwen38/contract.py
-index da00a6c..2f4f211 100644
+index e27257947caa7772649fff18094e19642cb3c5a0..1a5c41c54c712bf578b5af266cb39be20c05ca75 100644
 --- a/hyperflare_recipes/recipes/qwen38/contract.py
 +++ b/hyperflare_recipes/recipes/qwen38/contract.py
-@@ -36,6 +36,8 @@ def checkpoint_encoding(name, dtype, shape):
+@@ -47,6 +47,8 @@ def checkpoint_encoding(name, dtype, shape):
      """Lossless KV codec encoding for one contiguous Qwen3.8 checkpoint field."""
      if name.endswith((".main_k_cache", ".main_v_cache")) and str(dtype) == "torch.float8_e4m3fn" and tuple(shape) == (64, 2, 256):
          return c.CodecEncoding.FP8_PAGE_512
@@ -548,7 +540,7 @@ index da00a6c..2f4f211 100644
  
  
 diff --git a/hyperflare_recipes/recipes/qwen38/export.py b/hyperflare_recipes/recipes/qwen38/export.py
-index 7f07320..d85a6e8 100644
+index 7f073200b0ca6331033d8ac9f5be052367ef319e..d85a6e850cbd3e484625cd95341cd228a49fc3b0 100644
 --- a/hyperflare_recipes/recipes/qwen38/export.py
 +++ b/hyperflare_recipes/recipes/qwen38/export.py
 @@ -10,5 +10,5 @@ from ignition.preparation.disposable import storage_ranges
@@ -559,10 +551,10 @@ index 7f07320..d85a6e8 100644
 +        values.extend(getattr(state, name) for name in (*state.page_field_names, "raw_k_ring"))
      return storage_ranges(values)
 diff --git a/hyperflare_recipes/recipes/qwen38/geometry.py b/hyperflare_recipes/recipes/qwen38/geometry.py
-index 51d5363..52cf40b 100644
+index 1d25795b714db919ace0bb2acc6acb3f70db97f9..4a304ce5084919f36dcae796896088e8fb740ad7 100644
 --- a/hyperflare_recipes/recipes/qwen38/geometry.py
 +++ b/hyperflare_recipes/recipes/qwen38/geometry.py
-@@ -7,6 +7,44 @@
+@@ -7,8 +7,45 @@
  from __future__ import annotations
  
  from dataclasses import dataclass
@@ -570,7 +562,8 @@ index 51d5363..52cf40b 100644
 +
 +if TYPE_CHECKING:
 +    import torch
-+
+ 
+ SUPPORTED_VISION_GEOMETRIES = ((1152, 16, 4304, 27), (1024, 16, 4096, 24), (768, 12, 3072, 12))
 +KV_FORMATS: tuple[str, ...] = ("fp8", "nvfp4_4o6kv")
 +
 +
@@ -608,10 +601,10 @@ index 51d5363..52cf40b 100644
  
  @dataclass(frozen=True)
 diff --git a/hyperflare_recipes/recipes/qwen38/qsa_sharded.py b/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
-index 923b429..16eff9f 100644
+index c43be8e1ee5b9a578f3d7478e6edee2dd3af3a34..a180943e8fba967220444502fcd06eafb3998d1f 100644
 --- a/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
 +++ b/hyperflare_recipes/recipes/qwen38/qsa_sharded.py
-@@ -498,6 +498,7 @@ class PreparedShardedQSA:
+@@ -557,6 +557,7 @@ class PreparedShardedQSA:
          self.device = attention.scratch.query.device
          self.plan = attention.plan
          self.selection_only = attention.sparse is not None
@@ -619,7 +612,7 @@ index 923b429..16eff9f 100644
          # RoCE collectives must all be captured on one stream, so group-split QSA
          # runs serially on the main stream when gathering over RoCE.
          self.overlap = (
-@@ -541,6 +542,7 @@ class PreparedShardedQSA:
+@@ -600,6 +601,7 @@ class PreparedShardedQSA:
              device=self.device,
              max_batch=self.batch,
              kv_dtype=attention.state.main_k_cache.dtype,
@@ -627,7 +620,7 @@ index 923b429..16eff9f 100644
              max_raw_state_slots=attention.state.raw_k_ring.shape[0],
              max_q_rows=self.local_rows,
              max_seq_len=self.select_context,
-@@ -576,7 +578,7 @@ class PreparedShardedQSA:
+@@ -636,7 +638,7 @@ class PreparedShardedQSA:
              ex_main_table = ex_table
  
          select_binding_kwargs = {
@@ -636,7 +629,7 @@ index 923b429..16eff9f 100644
              "main_block_table": ex_main_table,
              "compressed_block_table": ex_table,
              "raw_state_slot_ids": self.inactive_raw_slots,
-@@ -604,8 +606,14 @@ class PreparedShardedQSA:
+@@ -664,8 +666,14 @@ class PreparedShardedQSA:
          select_binding_kwargs.update(
              output=attention.scratch.attended[:self.local_rows],
              selected_positions=attention.scratch.selected_positions[:self.local_rows],
@@ -653,7 +646,7 @@ index 923b429..16eff9f 100644
          )
          self.select_binding_kwargs = select_binding_kwargs
          self._select_dynamic_ex = {
-@@ -653,10 +661,28 @@ class PreparedShardedQSA:
+@@ -713,10 +721,28 @@ class PreparedShardedQSA:
          self.handle = next(_SHARDED_HANDLES)
          _SHARDED_CONTEXTS[self.handle] = self
  
@@ -683,7 +676,7 @@ index 923b429..16eff9f 100644
              self.select_binding_kwargs[name] = getattr(state, name)
          self.select_binding = qsa.bind(
              self.select_plan, scratch=self.select_workspace, **self.select_binding_kwargs
-@@ -685,7 +711,7 @@ class PreparedShardedQSA:
+@@ -745,7 +771,7 @@ class PreparedShardedQSA:
      def run_select(self, reads, send, workspace):
          (
              main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
@@ -692,7 +685,7 @@ index 923b429..16eff9f 100644
              main_table, comp_table, out_buf, sel_buf,
              index_query, request_ids, query_positions, rope_positions, sequence_lengths,
          ) = reads
-@@ -708,8 +734,7 @@ class PreparedShardedQSA:
+@@ -772,8 +798,7 @@ class PreparedShardedQSA:
              rope_sin=rope_sin,
              output=out_buf[:self.local_rows],
              selected_positions=sel_buf[:self.local_rows],
@@ -700,9 +693,9 @@ index 923b429..16eff9f 100644
 -            v_descale=v_descale,
 +            **self._kv_scale_kwargs(scale_k, scale_v),
          )
-         # b12x.attention.qsa exposes no public dcp_size=1 selection-only entry, so
-         # validate the active selection operand ABI and scratch bounds before launching only the
-@@ -869,7 +894,7 @@ class PreparedShardedQSA:
+         selection = qsa.select_groups(
+             binding,
+@@ -795,7 +820,7 @@ class PreparedShardedQSA:
      def run_attend(self, reads, output, workspace):
          (
              main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
@@ -711,7 +704,7 @@ index 923b429..16eff9f 100644
              main_table, comp_table, raw_slots, selected_positions,
              query, request_ids, query_positions,
          ) = reads
-@@ -892,8 +917,7 @@ class PreparedShardedQSA:
+@@ -818,8 +843,7 @@ class PreparedShardedQSA:
              rope_sin=rope_sin,
              output=output,
              selected_positions=selected_positions,
@@ -721,7 +714,7 @@ index 923b429..16eff9f 100644
          )
          _run_attention(binding, query=query, request_ids=request_ids, query_positions=query_positions)
  
-@@ -912,7 +936,7 @@ class PreparedShardedQSA:
+@@ -838,7 +862,7 @@ class PreparedShardedQSA:
          auxiliary.wait_stream(main)
          (
              main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
@@ -730,7 +723,7 @@ index 923b429..16eff9f 100644
              comp_table, out_buf, request_ids, query_positions,
              rope_positions, sequence_lengths,
          ) = select_reads
-@@ -932,7 +956,7 @@ class PreparedShardedQSA:
+@@ -858,7 +882,7 @@ class PreparedShardedQSA:
          )
          common_constants = [
              main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
@@ -739,7 +732,7 @@ index 923b429..16eff9f 100644
          ]
          with torch.cuda.stream(auxiliary):
              if proj_plans:
-@@ -1037,14 +1061,7 @@ class PreparedShardedQSA:
+@@ -979,14 +1003,7 @@ class PreparedShardedQSA:
              ]
          )
          cache_writes = [bindings[name] for name in _CACHE_MUTABLE_FIELDS]
@@ -755,7 +748,7 @@ index 923b429..16eff9f 100644
          select_reads = common_constants + [
              metadata.compressed_block_table, attended,
              metadata.request_ids, metadata.query_positions, metadata.rope_positions,
-@@ -1112,14 +1129,7 @@ class PreparedShardedQSA:
+@@ -1068,14 +1085,7 @@ class PreparedShardedQSA:
          _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
          del cache_workspace
  
@@ -771,7 +764,7 @@ index 923b429..16eff9f 100644
          local_index_q = dynamic["index_query"].index_select(0, self.row_indices)
          local_req = dynamic["request_ids"].index_select(0, self.row_indices)
          local_pos = dynamic["query_positions"].index_select(0, self.row_indices)
-@@ -1197,14 +1207,7 @@ class PreparedShardedQSA:
+@@ -1153,14 +1163,7 @@ class PreparedShardedQSA:
          del cache_workspace
  
          # 2) Prepare rank-local selection inputs without rank-dependent Dynamo guards.
@@ -788,13 +781,13 @@ index 923b429..16eff9f 100644
          half_table = torch.empty((self.batch, half_width), dtype=torch.int32, device=device)
          local_pos = torch.empty_like(dynamic["query_positions"])
 diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
-index 0cbda88..9786d92 100644
+index d21b3ce40e21ac011e3c949fe102b152381ae72f..3ed7f8b9a7c169c1cb4977ebd8affd6cab18bbc5 100644
 --- a/hyperflare_recipes/recipes/qwen38/recipe.py
 +++ b/hyperflare_recipes/recipes/qwen38/recipe.py
-@@ -45,7 +45,15 @@ from hyperflare_recipes.parameters import (
+@@ -47,7 +47,15 @@ from hyperflare_recipes.parameters import (
  )
  from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
- from .draft_config import draft_spec
+ from .draft_config import DRAFTERS, draft_spec
 -from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 +from .geometry import (
 +    KV_FORMATS,
@@ -808,8 +801,8 @@ index 0cbda88..9786d92 100644
  
  # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
  _TARGET_PAGE_LAYERS = 12
-@@ -102,6 +110,64 @@ def _target_head_mxfp8_savings(geometry) -> int:
-     return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
+@@ -111,6 +119,51 @@ def _nvfp4_draft_head_bytes(geometry, world_size: int) -> int:
+     return local_rows * (geometry.hidden_size // 2) + padded_rows * (geometry.hidden_size // 16) + 4
  
  
 +# Calibrated FP8 K/V projection scales in a checkpoint are incompatible with packed NVFP4 KV pages.
@@ -836,33 +829,20 @@ index 0cbda88..9786d92 100644
 +
 +
 +def check_nvfp4_kv_support(*, kv_heads: int = 2, max_speculative_tokens: int = 0, device=None) -> None:
-+    """Fail closed if the installed b12x lacks NVFP4 (4o6kv) QSA KV support.
-+
-+    Planning-time validation inspects capabilities without a device. Preparation repeats the
-+    probe with the rank's device and speculative depth before allocating page pools.
-+    """
++    """Fail closed if installed b12x lacks the 64-token 4o6kv QSA ABI."""
 +    try:
 +        from b12x.attention import paged_kv_write, qsa
 +
 +        requirements = qsa.cache_requirements(
-+            main_page_size=64,
-+            position_axes=3,
-+            kv_heads=kv_heads,
-+            max_speculative_tokens=max_speculative_tokens,
-+            kv_format="nvfp4_4o6kv",
++            main_page_size=64, position_axes=3, kv_heads=kv_heads,
++            max_speculative_tokens=max_speculative_tokens, kv_format="nvfp4_4o6kv",
 +        )
 +        nvfp4_page_scale_shapes(requirements)
 +        if device is not None:
-+            paged_kv_write.plan(
-+                paged_kv_write.Caps(
-+                    device=device,
-+                    num_kv_heads=kv_heads,
-+                    head_dim_k=256,
-+                    head_dim_v=256,
-+                    page_size=64,
-+                    kv_dtype="nvfp4_4o6kv",
-+                )
-+            )
++            paged_kv_write.plan(paged_kv_write.Caps(
++                device=device, num_kv_heads=kv_heads, head_dim_k=256, head_dim_v=256,
++                page_size=64, kv_dtype="nvfp4_4o6kv",
++            ))
 +    except (ImportError, TypeError, ValueError, NotImplementedError) as error:
 +        raise ValueError(
 +            "--kv-cache-format nvfp4_4o6kv: installed flashinfer/b12x does not support"
@@ -873,7 +853,7 @@ index 0cbda88..9786d92 100644
  @dataclass(frozen=True)
  class Qwen38Checkpoint(Checkpoint):
      """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
-@@ -110,6 +176,7 @@ class Qwen38Checkpoint(Checkpoint):
+@@ -119,6 +172,7 @@ class Qwen38Checkpoint(Checkpoint):
      bf16_mtp_experts: bool = False
      mxfp8_lm_head: bool = False
      fp8_ple: bool = False
@@ -881,7 +861,7 @@ index 0cbda88..9786d92 100644
  
  
  @dataclass(frozen=True)
-@@ -211,6 +278,18 @@ class Qwen38Parameters(RecipeParameters):
+@@ -244,6 +298,18 @@ class Qwen38Parameters(RecipeParameters):
          help="store the target vocabulary head as MXFP8 while loading instead of BF16",
          status_label=lambda v: f"target head {v.upper()}" if v else None,
      )
@@ -900,7 +880,7 @@ index 0cbda88..9786d92 100644
  
      @property
      def packed_verification(self) -> bool:
-@@ -313,6 +392,44 @@ class Qwen38Parameters(RecipeParameters):
+@@ -365,6 +431,43 @@ class Qwen38Parameters(RecipeParameters):
              self.speculation is None or (self.speculation.method or "mtp") != "mtp"
          ):
              raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
@@ -921,8 +901,7 @@ index 0cbda88..9786d92 100644
 +                )
 +            kv_heads = max(1, geometry.num_key_value_heads // (context.world_size or 1))
 +            try:
-+                # Planning inspects capabilities without binding to a GPU; preparation repeats
-+                # the probe with the rank's device and speculative depth.
++                # Preparation repeats the probe with the rank's device and speculative depth.
 +                check_nvfp4_kv_support(kv_heads=kv_heads, max_speculative_tokens=7 if self.speculation else 0)
 +            except ValueError as error:
 +                raise UsageError(str(error)) from error
@@ -943,9 +922,9 @@ index 0cbda88..9786d92 100644
 +            )
 +        return costs
  
-     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-@@ -520,7 +637,11 @@ def inspect_replacement(metadata, replacement):
+     def manifest_parameters(self, context: ParameterContext):
+         entries = super().manifest_parameters(context)
+@@ -593,7 +696,11 @@ def inspect_replacement(metadata, replacement):
              })
          else:
              values["scale_compressed_device_bytes"] = MappingProxyType({})
@@ -958,7 +937,7 @@ index 0cbda88..9786d92 100644
          return None
      return Qwen38Checkpoint(
          **values,
-@@ -528,6 +649,7 @@ def inspect_replacement(metadata, replacement):
+@@ -601,6 +708,7 @@ def inspect_replacement(metadata, replacement):
          bf16_mtp_experts=bf16_mtp_experts,
          mxfp8_lm_head=mxfp8_lm_head,
          fp8_ple=ple_fp8,
@@ -967,7 +946,7 @@ index 0cbda88..9786d92 100644
  
  
 diff --git a/hyperflare_recipes/recipes/qwen38/state.py b/hyperflare_recipes/recipes/qwen38/state.py
-index 2495488..30e8ad2 100644
+index 24954887afac1ed9a2e67bb5e1b7f9f1c0450f87..30e8ad29f33e5f248c29944ca865e025fcdf2d21 100644
 --- a/hyperflare_recipes/recipes/qwen38/state.py
 +++ b/hyperflare_recipes/recipes/qwen38/state.py
 @@ -18,7 +18,7 @@ import triton.language as tl
@@ -1117,7 +1096,7 @@ index 2495488..30e8ad2 100644
      "EOS_TOKEN_ID",
      "GDN_LAYERS",
 diff --git a/qualify/checkpoint_state.py b/qualify/checkpoint_state.py
-index 24230b7..2494e4d 100644
+index 24230b75b8631090d5601d71abd6331050d09110..2494e4db2a3954a654cafb228533de867f405cc0 100644
 --- a/qualify/checkpoint_state.py
 +++ b/qualify/checkpoint_state.py
 @@ -6,6 +6,8 @@
@@ -1167,7 +1146,7 @@ index 24230b7..2494e4d 100644
              saved = pool.region(prefix + region)[frozen, :count].cpu()
              checks[prefix + region] = _equal(source, saved)
 diff --git a/qualify/graph_execution.py b/qualify/graph_execution.py
-index 3771fea..261c6bc 100644
+index 1e188f516da5eaa1054330a9fa9b99647cc765a4..720febe1d3d4a01f11d96754123dfbae05496c8e 100644
 --- a/qualify/graph_execution.py
 +++ b/qualify/graph_execution.py
 @@ -269,7 +269,7 @@ def verify_prepared_scratch_arena(model, decoders, owners, evidence):
@@ -1213,7 +1192,7 @@ index 3771fea..261c6bc 100644
      def hashes(self):
          result = {name: {"nbytes": cpu.numel(), "sha256": sha256(byte_view(device.cpu()))}
 diff --git a/scripts/diagnose_prefix_replay.py b/scripts/diagnose_prefix_replay.py
-index 7387beb..800906f 100644
+index 7387beb62acf3056cc9e7223e5febbbf4d0b619c..800906f199577156662527cef30b4ca89822993c 100644
 --- a/scripts/diagnose_prefix_replay.py
 +++ b/scripts/diagnose_prefix_replay.py
 @@ -181,8 +181,8 @@ class Layer3QSARecorder:
@@ -1228,7 +1207,7 @@ index 7387beb..800906f 100644
              ids = sorted(identifiers)
              values = (torch.stack([tensor[index].cpu() for index in ids]) if ids
 diff --git a/tests/components/test_prepare_call_scratch_release.py b/tests/components/test_prepare_call_scratch_release.py
-index 3ca0b25..4504e8f 100644
+index 3ca0b2552a7e21160229e1cb6a70354917d126d9..4504e8fe9625818f61dfa44331e243776fb10b25 100644
 --- a/tests/components/test_prepare_call_scratch_release.py
 +++ b/tests/components/test_prepare_call_scratch_release.py
 @@ -286,6 +286,7 @@ def test_qwen38_sharded_qsa_prepare_select_does_not_pin_candidate_arena(monkeypa
@@ -1240,7 +1219,7 @@ index 3ca0b25..4504e8f 100644
          state=state,
          cache_page_capacity=64,
 diff --git a/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py b/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
-index a683a34..2fb317d 100644
+index a683a34d60e17c43c9654f1237dcbbc10bc73400..2fb317d9082591c8d97b7f0f3cc221a35fb87090 100644
 --- a/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
 +++ b/tests/components/test_qwen38_mrope_kv_write_and_gdn_qkvzba.py
 @@ -190,6 +190,7 @@ def test_prepared_attention_mrope_kv_write_routing(monkeypatch):
@@ -1251,39 +1230,8 @@ index a683a34..2fb317d 100644
          stub.module = SimpleNamespace(
              q_norm=SimpleNamespace(weight=qw, eps=1e-6),
              k_norm=SimpleNamespace(weight=kw, eps=k_eps),
-diff --git a/tests/components/test_sm121_fp8_sparse_attn_cuda.py b/tests/components/test_sm121_fp8_sparse_attn_cuda.py
-index 9ac632c..a4e6b4c 100644
---- a/tests/components/test_sm121_fp8_sparse_attn_cuda.py
-+++ b/tests/components/test_sm121_fp8_sparse_attn_cuda.py
-@@ -829,6 +829,26 @@ def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
-     assert layer0._qsa_groups_only is True
-     assert layer0._qsa_topk_offset_bytes == 256
- 
-+    packed = attn_mod.NVFP4QSAState(
-+        main_k_cache=torch.zeros((2, 64, kv_heads, 128), dtype=torch.uint8),
-+        main_v_cache=torch.zeros((2, 64, kv_heads, 128), dtype=torch.uint8),
-+        main_k_scales=torch.zeros((2, 64, kv_heads, 16), dtype=torch.uint8),
-+        main_v_scales=torch.zeros((2, 64, kv_heads, 16), dtype=torch.uint8),
-+        compressed_k_cache=state.compressed_k_cache,
-+        raw_k_ring=state.raw_k_ring,
-+        raw_logical_positions=state.raw_logical_positions,
-+        raw_rope_positions=state.raw_rope_positions,
-+        raw_interval_start_positions=state.raw_interval_start_positions,
-+    )
-+    packed_weights = {name: weight for name, weight in weights.items() if name not in ("k_scale", "v_scale")}
-+    layer_nvfp4 = attn_mod.PreparedAttention(
-+        module, packed_weights, source_cuda, scratch, packed, metadata, rotary,
-+        session=None, name="l_nvfp4", projection_workspace=object(),
-+    )
-+    assert layer_nvfp4.sparse is None
-+    assert layer_nvfp4.projections["o_proj"].encoded is None
-+    assert not layer_nvfp4._qsa_groups_only
-+
-     # Undersized finalized workspace must fail fast in _finalize_functional().
-     layer0.workspace = torch.empty(16, dtype=torch.uint8)
-     layer0.functional(session=None)
 diff --git a/tests/recipes/test_qwen38_exact_checkpoints.py b/tests/recipes/test_qwen38_exact_checkpoints.py
-index 9268944..ac2709e 100644
+index 92689443efcf9c8c4c191396308d3a77a1954571..ac2709ec86b6f0e5b51a5e907bc2c21881632d6c 100644
 --- a/tests/recipes/test_qwen38_exact_checkpoints.py
 +++ b/tests/recipes/test_qwen38_exact_checkpoints.py
 @@ -22,6 +22,25 @@ CUDA = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
@@ -1387,10 +1335,10 @@ index 9268944..ac2709e 100644
  def high_page_checkpoint_case(device):
 diff --git a/tests/recipes/test_qwen38_nvfp4_kv.py b/tests/recipes/test_qwen38_nvfp4_kv.py
 new file mode 100644
-index 0000000..9f9b960
+index 0000000000000000000000000000000000000000..d166c952e7bba15fd8441edb8da39bd0435986ac
 --- /dev/null
 +++ b/tests/recipes/test_qwen38_nvfp4_kv.py
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,564 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 +# SPDX-License-Identifier: Apache-2.0
@@ -1410,6 +1358,7 @@ index 0000000..9f9b960
 +from google.protobuf.json_format import ParseDict
 +from ignition.cli import parse_args, preparation
 +from ignition.errors import UsageError
++from ignition.parameters import ParameterContext
 +from ignition.preparation import contract as c
 +from ignition.preparation import runtime_core_pb2 as wire
 +
@@ -1612,6 +1561,10 @@ index 0000000..9f9b960
 +    plan = derive(model=QWEN4_35B_RECIPE, gpus=(_gpu(0, gib=32),), selected=(0,), parameters=nvfp4_params)
 +    assert plan.parameters.kv_cache_format == "nvfp4_4o6kv"
 +    assert plan.to_dict()["kv_cache_format"] == "nvfp4_4o6kv"
++    ctx = ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=model.checkpoint, world_size=1)
++    reproduction = plan.parameters.reproduction_args(ctx)
++    option_index = reproduction.index("--kv-cache-format")
++    assert reproduction[option_index + 1] == "nvfp4_4o6kv"
 +    assert pickle.loads(pickle.dumps(plan.parameters)) == plan.parameters
 +    assert copy.deepcopy(plan.parameters) == plan.parameters
 +    assert isinstance(hash(plan.parameters), int)
@@ -1950,8 +1903,87 @@ index 0000000..9f9b960
 +    assert kwargs["k_scales"] is state.main_k_scales
 +    assert kwargs["v_scales"] is state.main_v_scales
 +    assert "k_scale" not in kwargs and "v_scale" not in kwargs
+diff --git a/tests/recipes/test_qwen38_public_qsa_api.py b/tests/recipes/test_qwen38_public_qsa_api.py
+index e4bc0886464edb3747e795d58ac52fe8c2c91ef2..5389564b5f439da540636b31be5b30f001db339b 100644
+--- a/tests/recipes/test_qwen38_public_qsa_api.py
++++ b/tests/recipes/test_qwen38_public_qsa_api.py
+@@ -15,7 +15,8 @@ import torch
+ from hyperflare_recipes.recipes.qwen38 import attention as qwen_attention, qsa_sharded
+ 
+ 
+-def test_qsa_sharded_run_select_uses_public_select_groups_without_binding_state(monkeypatch):
++@pytest.mark.parametrize("nvfp4", [False, True], ids=["fp8", "nvfp4_4o6kv"])
++def test_qsa_sharded_run_select_uses_public_select_groups_without_binding_state(monkeypatch, nvfp4):
+     """PreparedShardedQSA.run_select must call public qsa.select_groups and never touch binding.state."""
+     rows, budget = 4, 512
+     expected_ids = torch.arange(rows * budget, dtype=torch.int32).view(rows, budget)
+@@ -28,7 +29,14 @@ def test_qsa_sharded_run_select_uses_public_select_groups_without_binding_state(
+             raise AssertionError("run_select must not access private binding.state")
+ 
+     sentinel = _StrictBinding()
+-    monkeypatch.setattr(qsa_sharded.qsa, "bind", lambda plan, **kwargs: sentinel)
++    scales = (torch.empty(4), torch.empty(4))
++
++    def bind(plan, **kwargs):
++        k, v = ("main_k_scales", "main_v_scales") if nvfp4 else ("k_descale", "v_descale")
++        assert kwargs[k] is scales[0] and kwargs[v] is scales[1]
++        return sentinel
++
++    monkeypatch.setattr(qsa_sharded.qsa, "bind", bind)
+ 
+     def _fake_select_groups(binding, **kwargs):
+         assert binding is sentinel
+@@ -42,6 +50,7 @@ def test_qsa_sharded_run_select_uses_public_select_groups_without_binding_state(
+     sharded.inactive_raw_slots = torch.full((1,), -1, dtype=torch.int64)
+     sharded.local_rows = rows
+     sharded.mode = "row"
++    sharded.nvfp4_kv = nvfp4
+ 
+     out_buf = torch.full((rows, 2, 4), 1.5, dtype=torch.bfloat16)
+     sel_buf = torch.full((rows, 2051), 77, dtype=torch.int32)
+@@ -52,7 +61,7 @@ def test_qsa_sharded_run_select_uses_public_select_groups_without_binding_state(
+     sequence_lengths = torch.zeros((1,), dtype=torch.int32)
+     reads = [
+         None, None, None, None, None, None, None,
+-        None, None, None, None, None, None,
++        None, None, None, None, *scales,
+         None, None, out_buf, sel_buf,
+         index_query, request_ids, query_positions, rope_positions, sequence_lengths,
+     ]
+@@ -141,6 +150,7 @@ def test_prepared_sharded_qsa_init_pins_select_caps_selected_forward_fp8_false(m
+         kv_heads=1,
+         cache_page_capacity=4,
+         sparse=None,
++        nvfp4_kv=False,
+         module=SimpleNamespace(config=SimpleNamespace(rms_norm_eps=1e-6)),
+         plan=SimpleNamespace(query=SimpleNamespace(max_speculative_tokens=0)),
+         scratch=SimpleNamespace(query=torch.zeros((64, 12, 256), dtype=torch.bfloat16)),
+@@ -192,6 +202,7 @@ def test_qsa_sharded_run_select_group_mode_passes_ids_and_scores_to_packer(monke
+     sharded.inactive_raw_slots = torch.full((1,), -1, dtype=torch.int64)
+     sharded.local_rows = rows
+     sharded.mode = "group"
++    sharded.nvfp4_kv = False
+     sharded.world_size = 2
+     sharded.rank_tensor = rank_tensor
+ 
+@@ -362,6 +373,7 @@ def test_qsa_sharded_run_select_cuda_matches_unsharded_including_chunked_rows(mo
+     sharded.select_plan = plan
+     sharded.inactive_raw_slots = inactive_slots
+     sharded.local_rows = local_rows
++    sharded.nvfp4_kv = False
+     sharded.mode = "row"
+ 
+     send = torch.zeros((local_rows, 512 * 2), dtype=torch.bfloat16, device=device)
+@@ -520,6 +532,7 @@ def test_qsa_sharded_run_select_group_mode_cuda_matches_unsharded_with_strided_i
+     sharded.select_plan = plan
+     sharded.inactive_raw_slots = inactive_slots
+     sharded.local_rows = local_rows
++    sharded.nvfp4_kv = False
+     sharded.mode = "group"
+     sharded.world_size = world_size
+     sharded.rank_tensor = rank_tensor
 diff --git a/tests/recipes/test_qwen4_tether.py b/tests/recipes/test_qwen4_tether.py
-index 1b0f223..36cfd15 100644
+index 23dabcf279856a9ddf052c51b64203978bd63a15..61ead943edca9068d35f27b88b07cd32649a5ab1 100644
 --- a/tests/recipes/test_qwen4_tether.py
 +++ b/tests/recipes/test_qwen4_tether.py
 @@ -121,6 +121,14 @@ def test_tether_cli(tmp_path):
@@ -1970,7 +2002,7 @@ index 1b0f223..36cfd15 100644
  
  def test_tether_kv_split_schedule():
 diff --git a/tests/reference/test_checkpoint_state.py b/tests/reference/test_checkpoint_state.py
-index 72fd92d..4249432 100644
+index 72fd92def980d1445b491eaf62f04a5c57a14a71..4249432a253a49b0399550a9c72fd009f0e0abf3 100644
 --- a/tests/reference/test_checkpoint_state.py
 +++ b/tests/reference/test_checkpoint_state.py
 @@ -12,7 +12,7 @@ import torch

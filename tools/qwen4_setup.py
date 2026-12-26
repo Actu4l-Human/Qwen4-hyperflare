@@ -60,9 +60,14 @@ VARIANTS = {
     'hybrid-experts': (*_BASE, 'patches/hyperflare-qwen4-hybrid-experts.patch'),
     'agent-merge': (*_BASE, 'patches/hyperflare-qwen4-agent-merge.patch'),
     'sorted-head': (*_BASE, 'patches/hyperflare-qwen4-sorted-head.patch'),
+    'compact-verify': (*_BASE, 'patches/hyperflare-qwen4-compact-verify.patch'),
+    # Deferred recurrent updates kept across speculative rounds.
+    'replay': (*_BASE, 'patches/hyperflare-qwen4-replay.patch'),
     'hybrid-draft': (*_BASE, 'patches/hyperflare-qwen4-hybrid-draft.patch'),
     'adaptive-draft': (*_BASE, 'patches/hyperflare-qwen4-hybrid-draft.patch',
                        'patches/hyperflare-qwen4-adaptive-draft.patch'),
+    # NVFP4 4-or-6 KV pages for the Qwen4 sparse attention; upstream's generic KV dtype group does not cover it.
+    'nvfp4-kv': (*_BASE, 'patches/hyperflare-qwen4-nvfp4-kv.patch'),
 }
 EXPORTERS = {f'exporter-{release}-{variant}': (release, patches)
              for release in RELEASES for variant, patches in VARIANTS.items()}
@@ -82,6 +87,9 @@ INPUTS = {
     'patches/hyperflare-qwen4-sorted-head.patch': '453d75d985e244f0abac358c9bc6b86383ebdafa32105f6b4eaf0dd60be317a2',
     'patches/hyperflare-qwen4-hybrid-draft.patch': '304279b430b6bcb45c77d1bf68b2f1f4a82fdfef4cda1c04e3c01e3ae2799bd0',
     'patches/hyperflare-qwen4-adaptive-draft.patch': 'ce3e9adcb7b6640e5e1c54ca0a8bfbea87875e37789a2364e8681919be93d069',
+    'patches/hyperflare-qwen4-nvfp4-kv.patch': 'a072e0a57a0a2de1a7f999e4179eec5058b908519663d3f982568920bdb0ed13',
+    'patches/hyperflare-qwen4-compact-verify.patch': '4d020403b3820d962b895d8ec8233bc0383a1fa7eb16bbc457d270b701fde973',
+    'patches/hyperflare-qwen4-replay.patch': 'c5feb79f5e4c76fed540920744a93b4678d4532bb0962c41449e19057de11573',
     # Upstream's Python lock is unchanged from 0.7.9 through 0.7.11.
     'requirements/uv.lock': 'c1d30b2be8253e88e94f728e5d578f8fd504a54773b1d999b94c77041d89b346',
 }

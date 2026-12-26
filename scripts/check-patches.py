@@ -28,6 +28,7 @@ RUNTIME_LAB = {
     "hybrid-draft": ("hyperflare-hybrid-draft.patch",),
     "adaptive-draft": ("hyperflare-hybrid-draft.patch", "hyperflare-adaptive-draft.patch"),
     "pr1416": ("hyperflare-pr1416-speculative-batch-recheck.patch",),
+    "prefix-coalesce": ("hyperflare-prefix-coalesce.patch",),
 }
 # Measured recipe candidates that are not part of a managed exporter; each goes on the default stack.
 RECIPE_LAB = {
