@@ -45,7 +45,10 @@ export DRY_RUN=${DRY_RUN-0}
 
 # The runtime-only preset is resolved after parsing start.sh's CLI. Keep an
 # omitted version distinguishable from an explicit, incompatible release pin.
-case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7|0.7.9) ;; *) die 'FLARE_VERSION must be 0.7.5, 0.7.7 or 0.7.9' ;; esac
+case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7|0.7.9|0.7.11) ;; *) die 'FLARE_VERSION must be 0.7.5, 0.7.7, 0.7.9 or 0.7.11' ;; esac
+# One release builds the attachment exporter and the runtime that serves its
+# cores. Their records carry it, so a core from another exporter is never paired with it.
+matched_release=0.7.11
 export TARGET_HEAD_QUANTIZATION=${TARGET_HEAD_QUANTIZATION:-}
 case $TARGET_HEAD_QUANTIZATION in ''|bf12) ;; *) die 'TARGET_HEAD_QUANTIZATION must be empty or bf12' ;; esac
 export QWEN4_TARGET=${QWEN4_TARGET:-unbound}
@@ -145,7 +148,7 @@ export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
 export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
 case $DFLASH_DRAFTER in
   radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai) attachment_drafter=0 ;;
-  # Pinned in the 0.7.9 attachment recipe only; the older exporters cannot verify them.
+  # Pinned in the attachment recipe only; the older exporters cannot verify them.
   prexon|psionic) attachment_drafter=1 ;;
   *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
 esac
@@ -250,7 +253,7 @@ if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
       ( $DFLASH_DRAFTER == dari || $attachment_drafter == 1 ) && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
-      ${FLARE_VERSION:-0.7.9} == 0.7.9 && ! -v DFLASH_ALPHA &&
+      ${FLARE_VERSION:-$matched_release} == "$matched_release" && ! -v DFLASH_ALPHA &&
       -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
   QWEN4_AUTO_VISION=1
   VISION_MULTI_IMAGE=1
@@ -273,7 +276,7 @@ elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
 fi
 if [[ $VISION_MULTI_IMAGE == 1 ]]; then
   [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
-  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES-$matched_release"
 elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 fi
@@ -294,11 +297,11 @@ elif [[ -n $variant_suffix ]]; then
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
-  extended_exporter=exporter-0.7.9-bf12
+  extended_exporter=exporter-$matched_release-bf12
 elif [[ $recipe_variant == multi-vision ]]; then
   [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
   [[ $PREFILL_KERNELS == stock ]] || die "$recipe_variant requires PREFILL_KERNELS=stock"
-  extended_exporter=exporter-0.7.9-multi-vision
+  extended_exporter=exporter-$matched_release-multi-vision
   if [[ $attachment_drafter == 1 ]]; then extended_exporter+=-drafters; fi
 elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
   [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
@@ -311,7 +314,7 @@ elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == 
     extended_exporter+="-$PREFILL_KERNELS"
   fi
 fi
-[[ $attachment_drafter == 0 || $extended_exporter == exporter-0.7.9-multi-vision-drafters ]] ||
+[[ $attachment_drafter == 0 || $extended_exporter == exporter-$matched_release-multi-vision-drafters ]] ||
   die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires the attachment-cache profile (the batch default or VISION_MULTI_IMAGE=1)"
 case $FLARE_PROFILE in
   mtp)

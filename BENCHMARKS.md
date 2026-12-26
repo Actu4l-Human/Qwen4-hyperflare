@@ -2,7 +2,7 @@
 
 ## Draft, serving and model experiments on GB10
 
-The managed default uses a patched Flare 0.7.10 runtime on an Ignition 0.7.9 export with Unbound and Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
+The managed default builds its Ignition exporter and its patched Flare runtime from one release, Hyperflare 0.7.11, and serves Unbound with Dari, eight lanes, two image slots, eight attachment cache entries and 393,216 shared KV tokens. Pair packing stays off. The December trials found different winners depending on what repeats:
 
 - **Multi-turn reasoning:** the [0.7.9 default](#hyperflare-079-on-gb10) reused 99.96% of the prefix after removing prior reasoning, versus 0% on the 0.7.7 control. This was one run per configuration. Repeated cold requests showed no clear overall speedup.
 - **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched 0.7.9 runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
@@ -15,6 +15,7 @@ The managed default uses a patched Flare 0.7.10 runtime on an Ignition 0.7.9 exp
 - **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
 - **Drafter choice:** [Prexon](#drafters-hugepages-and-three-upstream-changes) decoded tool calls 3–6% and edit replays 13–19% faster than Dari over six passes, and its one export prefilled prompts of 12,606 tokens and more 3–5% slower. It is opt-in (`DFLASH_DRAFTER=prexon`); Dari stays the default. Psionic took 9–11% more time per output token.
 - **Hugepages, a scheduler recheck, overlap schedules and newer kernels:** 2 MiB hugepages for the embedding table, upstream runtime PR #1416, recipes PR #713 and FlashInfer `4c58f170` each [tied their control](#drafters-hugepages-and-three-upstream-changes). None is applied.
+- **Exporter and runtime on one release:** the [matched 0.7.11 pair](#hyperflare-0711-for-the-exporter-and-the-runtime) showed no measurable difference from the 0.7.9 export on the 0.7.10 runtime on the cold mix over three passes. Its 8-client rate was 3–5% lower and its edit decode 4% higher; we did not separate the release from that export's fresh kernel tuning. It is the default so that both halves come from one revision, not for speed.
 - **Unbound v2.0:** [not a replacement for v1.4](#unbound-v20-against-v14). With thinking on it reasoned longer: 27% more completion tokens on the xhigh repair loops and more cap hits at the 1,024-token public budget. It solved fewer public cases in the paired run, but later v1.4 passes scored as low, so that gap is within run-to-run noise. It was not consistently faster.
 - **Target choice:** [the checkpoint and adapter comparison](#checkpoints-and-coding-adapters-under-matched-workloads) found isolated improvements, not a consistent replacement. In particular, do not confuse faster generation with less time per successful repair.
 
@@ -24,7 +25,7 @@ The cold mixture is `tools/bench_draft_mix.py --split benchmark --receipt FILE`.
 
 ### Running a signed comparison
 
-Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), two image slots and `SCHEDULER_COST_CACHE=0`. Clear manual runtime, core, pairing and `DFLASH_ALPHA` overrides. For the uncached controls set `VISION_EMBEDDING_CACHE_ENTRIES=0` and run `FLARE_VERSION=0.7.5 ./start.sh --preset default` or `FLARE_VERSION=0.7.7 ./start.sh --preset agent`. Leave version and cache overrides unset for the managed 0.7.9 default. Use a fresh server and receipt directory for each configuration. Keep the workload, case order and sampling seeds fixed. Timing excludes server startup and export.
+Use a private loopback server with [the launch settings for the selected experiment](README.md#experimental-native-builds), two image slots and `SCHEDULER_COST_CACHE=0`. Clear manual runtime, core, pairing and `DFLASH_ALPHA` overrides. For the uncached controls set `VISION_EMBEDDING_CACHE_ENTRIES=0` and run `FLARE_VERSION=0.7.5 ./start.sh --preset default` or `FLARE_VERSION=0.7.7 ./start.sh --preset agent`. Leave version and cache overrides unset for the managed default. Use a fresh server and receipt directory for each configuration. Keep the workload, case order and sampling seeds fixed. Timing excludes server startup and export.
 
 ```bash
 run=$(mktemp -d work/comparison.XXXXXXXX)
@@ -431,6 +432,42 @@ One failure in six Prexon passes and none in 2,160 further requests does not sep
 **Neither export beat CTRL.** For #713 the time per output token changed by +1.9% [−1.3, +4.7], −1.8% [−4.9, +0.5] and −1.3% [−5.5, +2.9]; for the newer kernels by +0.7% [−3.0, +4.2], −0.6% [−5.1, +3.8] and +2.8% [−1.8, +6.7]. The kernels' `bench.py` code decode sat 6.6% above CTRL's while their single-client rate on the cold mix sat 5.6% below it, with overlapping ranges on both, so there is no consistent direction. Upstream qualified #713 on SM120 and claims correctness, not speed; its race times the MoE block alone on random inputs. Neither change is applied.
 
 **Against December 24.** BASE is the OLD arm of the [December 24 comparison](#upstream-recipe-prs-on-the-new-host), now on `flare-0.7.10-vision-3` and after a reboot. This is an unpaired comparison, and no profiler ran. As session medians, its cold mix took 66.78–68.07 s (67.44 then), the single-client rate was 107.0–107.9 tok/s (111.07) and tokens per step were 3.397–3.419 (3.432). Tool decode was 207.1–212.3 tok/s (204.90), on a runtime whose required calls no longer start with prose. Uncached prefill at 50,320 tokens was 6,669–6,695 tok/s, and each of the nine passes was above 6,500, against 6,193 then; we did not find the cause.
+
+### Hyperflare 0.7.11 for the exporter and the runtime
+
+On December 25 and 26 the managed default moved to one release. The Ignition exporter and the Flare runtime are now both built from [Hyperflare 0.7.11](https://github.com/NVIDIA/hyperflare-inference/releases/tag/v0.7.11) (`bf94837e…`), where a core exported by Ignition 0.7.9 had been served by a patched Flare 0.7.10. **Over three passes the matched pair showed no measurable difference on the cold mix. It is the default so that both halves come from one revision, not because it is faster.**
+
+- **Release:** the 0.7.11 notes list nothing for one Spark: Ampere preparation, deferred tool loading for the Messages API, multi-rank grammar delivery, `flare models search`, a WDDM copy-engine fix and mDNS-only discovery.
+- **Runtime:** the nine runtime patches apply to `bf94837e` unchanged and give the same tree as a rebase. The managed build is `flare-0.7.11-vision` (sha256 `770f88a5…`).
+- **Exporter:** `hyperflare-no-gpu-kv-codec.patch` was rebased. Since 0.7.10, Ignition passes export options to peer hosts as a whole, so the patch no longer edits `host_ranks.py`. The other exporter patches, the recipes pin `92d9f7f3` and upstream's Python lock are unchanged.
+- **Core:** `gb10-tp1-202612252329`, exported with the arguments of the shipped core into an empty kernel cache on an idle CPU. It took 4,790 s: 1,586 s of kernel tuning and 2,604 s compiling forwards. The 47 GB core cache did not grow; the export verified the existing weight payloads and stored only new executables and metadata.
+- **Records:** this profile's core record now carries the exporter release (`…-multi-vision8-0.7.11-…`), so the 0.7.11 runtime is never paired with a core from another exporter.
+
+**Upstream unit tests on the patched trees, CPU only.** `flare-cli`: 449 passed. `helios` library: 3,217 passed and 7 failed. Six of the seven need the template fixtures from `tests/frontend/prepare_templates.py`, which we did not prepare. The seventh, `cancelled_startup_leaves_pending_weight_chunks_untouched`, failed in three of three runs on the patched tree and on unpatched 0.7.11 on this 64 KiB-page host. Exporter, `tests/test_kv_codec.py` and `tests/preparation/test_host_ranks.py`: 66 passed, 2 skipped and 2 failed. Both failures assert something a local patch changes on purpose. One uses `embed_gpu_kv_codec`, the option the codec patch adds, as its example of an unknown export option. The other expects the SM count to be the last element of the forward-cache key, where `hyperflare-forward-cache-python.patch` appends the interpreter version.
+
+**Comparison.** BASE is a launcher copy of `d55ad24` with `flare-0.7.10-vision-3` (sha256 `25d68cdb…`) and the shipped core `gb10-tp1-202612231840`. The matched arm is the new launcher with `flare-0.7.11-vision` and the new core. Both started without `.env`, so both used the managed defaults. One GB10, driver `620.73.04`, kernel `7.3.0-1003-nvidia-64k`. Each block started a fresh server and ran the [December 25 panel](#drafters-hugepages-and-three-upstream-changes); the arm order alternated over three passes. No request failed and every non-zero exit was a grade miss. Receipts are in the ignored `work/bench-20261225/results/m0711`; `table.py m0711 3 BASE M0711` prints every row.
+
+| Median [range] over three passes, or per pass | 0.7.9 export, 0.7.10 runtime | 0.7.11 for both |
+|---|---|---|
+| Cold mix wall, s | 66.47 [65.01, 67.01] | 67.27 [66.29, 68.07] |
+| Cold mix exact / 60 | 46, 47, 49 | 49, 47, 47 |
+| 1 / 8 clients, tok/s | 110.71 [107.71, 111.54] / 350.60 [350.59, 356.27] | 111.09 [109.06, 114.42] / 333.53 [333.44, 344.57] |
+| Emitted tokens per verification step | 3.421 [3.383, 3.445] | 3.397 [3.381, 3.448] |
+| Retention loop, s; exact / 4 | 6.63 [6.32, 6.96]; 2, 1, 2 | 6.79 [6.59, 6.81]; 2, 2, 1 |
+| Prefix reuse after removing prior reasoning | 99.96% in every pass | 99.96% in every pass |
+| Tool / edit decode, tok/s | 204.38 [199.29, 206.99] / 120.18 [119.86, 123.19] | 210.17 [206.30, 216.02] / 125.37 [124.18, 126.42] |
+| Tool exact; edit exact / 16 | 16, 16, 16; 4, 5, 3 | 16, 16, 16; 6, 5, 4 |
+| Attachment replay correct | 48/48 in every pass | 48/48 in every pass |
+| 8-client media burst graded; summed req/s | 1,523/1,536; 25.08 [24.85, 25.09] | 1,527/1,536; 24.83 [24.70, 24.83] |
+| `bench.py` code / chat decode, tok/s | 119.4 [113.3, 122.5] / 75.1 [74.6, 76.5] | 118.4 [114.6, 121.7] / 75.7 [74.0, 77.9] |
+| `bench.py` uncached prefill, tok/s: 6,315 / 12,606 / 25,178 / 50,320 tokens | 5,892 / 6,454 / 6,721 / 6,689 | 5,795 / 6,482 / 6,720 / 6,645 |
+| Newcomer first token p50 / p95, s | 0.172 / 0.503 | 0.173 / 0.544 |
+
+**No measurable difference on the cold mix.** `compare_draft_mix.py` put the matched pair's time per output token at +0.4%, +2.4% and +1.9% of BASE's, and every 95% paired-burst interval included zero (−2.5 to +4.2, −0.9 to +6.7 and −0.7 to +4.5). Uncached prefill stayed within 2% at every size; a reserved KV-codec partition would cost about a sixth of the SMs.
+
+**Three rows moved outside the other arm's range, in both directions.** The 8-client rate was lower in every pass (−4.9%, −4.9% and −3.3%). The newcomer's p95 first token was higher in every pass (0.457 to 0.652 s, 0.511 to 0.544 s and 0.503 to 0.515 s). Edit decode was 4.3% higher. We did not find the cause. The new core tuned its kernels from an empty cache, and [same-pins re-exports](#drafters-hugepages-and-three-upstream-changes) already differ in 150 to 176 of their 731 kernel selections. No same-pins control was exported this time and no profiler ran, so three passes cannot separate the release from that export's tuning.
+
+**On a network bind.** The operator's server binds `0.0.0.0` with an API key. Restarted on the matched pair, it rejected a request without the key, answered a streamed text request and `visioncheck.py`, ran eight requests on eight active lanes with 8/8 exact answers, and `bench_image_replay.py --mode cache --reps 1` graded 16/16 with 10 cache hits and no paired launches. These are single runs.
 
 ### Unbound v2.0 against v1.4
 

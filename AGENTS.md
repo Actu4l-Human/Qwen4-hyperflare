@@ -4,7 +4,7 @@
 
 `Qwen4-hyperflare` prepares, locally signs, serves, and benchmarks **Qwen4-35B-A3B-Unbound-NVFP4** (and pinned alternative Qwen4 checkpoints/adapters) on a single **NVIDIA DGX Spark (GB10 / SM121, Ubuntu `aarch64`, Python 3.12)** using **NVIDIA Hyperflare** (`Ignition` for core export and native Rust `flare` for OpenAI-compatible serving on `127.0.0.1:8888/v1`).
 
-The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter, packed short-text prefill, and a managed Flare 0.7.10 source build with stacked turn retention and an 8-entry scoped per-attachment vision embedding cache, serving a core exported by Ignition 0.7.9 (`--no-gpu-kv-codec`).
+The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter and packed short-text prefill. The managed Ignition exporter and Flare runtime come from the same Hyperflare 0.7.11 revision. Ignition exports with `--no-gpu-kv-codec`. The patched Flare build includes stacked turn retention and an 8-entry scoped per-attachment vision embedding cache.
 
 ## Directory & File Map
 
@@ -20,7 +20,7 @@ The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pair
   - `qwen4_view.py`, `qwen4_convert.py`, `qwen4_bf16.py`, `qwen4_merge.py`, `qwen4_nvidia.py`, `qwen4_eidonix.py`, `qwen4_swift.py` — hash-verified checkpoint view builders and format/adapter converters (never execute remote model-repo Python or mutate raw Hugging Face snapshots).
 - `patches/` — pinned unified diffs for `hyperflare-inference`, `hyperflare-recipes`, and `flashinfer` (`hyperflare-qwen4-*.patch`, `hyperflare-vision-embeddings.patch`, `hyperflare-multi-vision.patch`, `flashinfer-*.patch`, etc.).
 - `requirements/`
-  - `uv-079.lock` — frozen dependency lockfile for the default 0.7.9 managed Ignition exporter environment.
+  - `uv-079.lock`: frozen dependency lockfile for the managed 0.7.11 Ignition exporters. The upstream lock is unchanged from 0.7.9 through 0.7.11.
   - `uv.lock` — frozen dependency lockfile for legacy 0.7.5 exporter profiles and experiments.
   - `media.txt` — hash-pinned wheels (`--require-hashes --only-binary :all:`) for the optional local CPU media/PDF/video environment (`work/media`).
 - `tools/`
@@ -74,6 +74,6 @@ There is no configured Python linter, formatter, or package build command; rely 
 
 - **Literal `.env` parsing:** `scripts/config.sh` parses `.env` as data, never sourcing it as shell code. Reject unknown keys and shell expansions (`~`, `$HOME`). Precedence is CLI flags > exported environment variables > `.env` > defaults.
 - **Pinned digests & patch hygiene:** Every downloaded binary (`flare`, `uv`, Rust sysroot), checkpoint shard, drafter, and patch digest is verified in `tools/qwen4_assets.py`, `tools/qwen4_setup.py`, and `scripts/qwen4_*.py`. Never disable SHA-256 verification, execute Python code from Hugging Face repositories, or modify raw snapshots in `$HF_CACHE/hub` (always publish normalized views under `$HF_CACHE/hyperflare-qwen4`).
-- **Core record separation:** Incompatible export geometries, drafters, target conversions, kernel profiles, or vision-cache modes must map to distinct `$STATE_DIR/core-*.path` markers so an incompatible signed core is never silently reused.
+- **Core record separation:** Incompatible export geometries, drafters, target conversions, kernel profiles, or vision-cache modes must map to distinct `$STATE_DIR/core-*.path` markers so an incompatible signed core is never silently reused. Attachment-cache records also include the exporter release.
 - **Sandboxed media & client safety:** Media conversion workers (`image_worker.py`, `video_worker.py`, `pdf_worker.py`, `media_gateway.py`) drop privileges with `libseccomp` and process limits; inference clients ignore ambient proxy variables, refuse HTTP redirects, and never send API keys over non-loopback plaintext HTTP.
 - **State & secret hygiene:** Keep `STATE_DIR` (`0700`, contains private development signing key and trust store), `.env`, `flare.log`, and `work/` artifacts out of Git. Never fabricate benchmark numbers or alter historical runs in `BENCHMARKS.md`.

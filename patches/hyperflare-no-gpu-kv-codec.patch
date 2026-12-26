@@ -1,8 +1,8 @@
 diff --git a/docs/cli-design.md b/docs/cli-design.md
-index 94ea4a316..314cffe7c 100644
+index f1b30e27..29bf77bb 100644
 --- a/docs/cli-design.md
 +++ b/docs/cli-design.md
-@@ -171,6 +171,12 @@ errors, and resolved values serialize into `PreparationManifest`.
+@@ -198,6 +198,12 @@ errors, and resolved values serialize into `PreparationManifest`.
    Unified export variants apply their declared `strip_flags` and `extra_args`
    to each child deployment's `explicit_flags` during planning and
    `adjust_resolved` as well as child argv rewriting.
@@ -16,7 +16,7 @@ index 94ea4a316..314cffe7c 100644
    (request capacity, actual proposal draws, per-request width, aggregate target
    rows); standalone proposal/verification graphs are not loadable. `--no-mtp`
 diff --git a/docs/model-preparation.md b/docs/model-preparation.md
-index 980378042..e66e017b4 100644
+index 98037804..e66e017b 100644
 --- a/docs/model-preparation.md
 +++ b/docs/model-preparation.md
 @@ -66,8 +66,9 @@ OpenSSL headers, Python headers, and liburing headers (on Ubuntu:
@@ -32,7 +32,7 @@ index 980378042..e66e017b4 100644
  `$TMPDIR`. `[paths] cuda` selects a toolkit directory; otherwise non-Windows
  hosts follow `CUDA_HOME` and `/usr/local/cuda` rules in
 diff --git a/docs/prefix-cache-offload.md b/docs/prefix-cache-offload.md
-index 2376c3794..b38c7152b 100644
+index 080ded40..5be5b9b3 100644
 --- a/docs/prefix-cache-offload.md
 +++ b/docs/prefix-cache-offload.md
 @@ -49,7 +49,13 @@ Ignition export into a cubin stored in the signed core as
@@ -51,10 +51,10 @@ index 2376c3794..b38c7152b 100644
  caps the active preparation SM budget to the compute SMs remaining after
  reserving the aligned GPU KV codec partition (matching Helios's
 diff --git a/ignition/cli/__init__.py b/ignition/cli/__init__.py
-index 1fd6ad761..7b32123c3 100644
+index 585a97b3..ae21e1d0 100644
 --- a/ignition/cli/__init__.py
 +++ b/ignition/cli/__init__.py
-@@ -122,6 +122,10 @@ def command(name, handler, summary):
+@@ -190,6 +190,10 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                             help="comma-separated tensor-parallel sizes to export into one shared core, e.g. 1,2,4")
      exporting.add_argument("--fail-on-divergence", action="store_true",
                             help="fail unified multi-TP export if any shared or partitioned tensor diverges across deployments")
@@ -66,10 +66,10 @@ index 1fd6ad761..7b32123c3 100644
                             help=argparse.SUPPRESS)
      exporting.add_argument("--_lcm-shards", dest="lcm_shards", type=int,
 diff --git a/ignition/cli/serve.py b/ignition/cli/serve.py
-index 9a9c33abb..83f015306 100644
+index 37b2d11e..1f07313f 100644
 --- a/ignition/cli/serve.py
 +++ b/ignition/cli/serve.py
-@@ -970,12 +970,14 @@ def export(args) -> int:
+@@ -976,12 +976,14 @@ def export(args) -> int:
          and reuse_weights is None
          else cache
      )
@@ -86,7 +86,7 @@ index 9a9c33abb..83f015306 100644
          kwargs = {} if destination is None else {"destination": destination}
          if weight_source is not None:
 diff --git a/ignition/preparation/core_snapshot.py b/ignition/preparation/core_snapshot.py
-index 94f10791e..bbd6fa9e9 100644
+index 94f10791..bbd6fa9e 100644
 --- a/ignition/preparation/core_snapshot.py
 +++ b/ignition/preparation/core_snapshot.py
 @@ -23,6 +23,13 @@ class ExportOptions:
@@ -138,28 +138,8 @@ index 94f10791e..bbd6fa9e9 100644
          )
      )
      try:
-diff --git a/ignition/preparation/host_ranks.py b/ignition/preparation/host_ranks.py
-index 0fd2aa355..18206bec1 100644
---- a/ignition/preparation/host_ranks.py
-+++ b/ignition/preparation/host_ranks.py
-@@ -1117,6 +1117,7 @@ def _ensure_peer_atom_dir():
-                 lcm_atom_dir=prep_atom_dir,
-                 lcm_shards=prep_lcm_shards,
-                 reserve_kv_codec_sms=False if prep_options is None else prep_options.reserve_kv_codec_sms,
-+                embed_gpu_kv_codec=True if prep_options is None else prep_options.embed_gpu_kv_codec,
-             )
-             if (prep_options is not None or prep_lcm_shards is not None)
-             else contextlib.nullcontext()
-@@ -1177,6 +1178,7 @@ def _ensure_peer_atom_dir():
-                     lcm_atom_dir=export_atom_dir,
-                     lcm_shards=settings.lcm_shards,
-                     reserve_kv_codec_sms=settings.reserve_kv_codec_sms,
-+                    embed_gpu_kv_codec=settings.embed_gpu_kv_codec,
-                 )
-                 with context:
-                     core = export_model(model, recorder, storage, path, options=options,
 diff --git a/ignition/preparation/rebuild_manifest.py b/ignition/preparation/rebuild_manifest.py
-index 17c53d2a0..0a30e7fa4 100644
+index 17c53d2a..0a30e7fa 100644
 --- a/ignition/preparation/rebuild_manifest.py
 +++ b/ignition/preparation/rebuild_manifest.py
 @@ -431,12 +431,15 @@ def _members(value):
@@ -193,10 +173,10 @@ index 17c53d2a0..0a30e7fa4 100644
  
  SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
 diff --git a/ignition/preparation/runtime_core.py b/ignition/preparation/runtime_core.py
-index 9220b01b2..0cc08c693 100644
+index 9a5a8f95..fa24d306 100644
 --- a/ignition/preparation/runtime_core.py
 +++ b/ignition/preparation/runtime_core.py
-@@ -463,7 +463,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+@@ -476,7 +476,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
      """Hand captured handles and preparation metadata to the native exporter."""
      import flare_heliopause
      from .tensor_metadata import live_metadata
@@ -205,7 +185,7 @@ index 9220b01b2..0cc08c693 100644
      from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
      from .host_memory import release_unused
      from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
-@@ -557,7 +557,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+@@ -573,7 +573,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
          and isinstance(model_contract.get("cache"), dict)
          and bool(model_contract["cache"].get("codec_layout"))
      )
@@ -215,10 +195,10 @@ index 9220b01b2..0cc08c693 100644
              GPU_CODEC_MODULE_NAME,
              codec_sm_headroom_warning,
 diff --git a/tests/preparation/test_host_ranks.py b/tests/preparation/test_host_ranks.py
-index 529e566b1..067d090d3 100644
+index 5fc38335..1f8793e0 100644
 --- a/tests/preparation/test_host_ranks.py
 +++ b/tests/preparation/test_host_ranks.py
-@@ -621,7 +621,10 @@ def fake_export_model(*args, **kwargs):
+@@ -688,7 +688,10 @@ def test_serve_peer_remaps_kernel_cache_and_forwards_export_options(tmp_path, mo
  
  
  @pytest.mark.parametrize("cache_enabled", [True, False])
@@ -230,7 +210,7 @@ index 529e566b1..067d090d3 100644
      import contextlib
      import signal
      from pathlib import Path
-@@ -644,6 +647,7 @@ def prepare(snapshot, config, *, rank, group, progress=None):
+@@ -711,6 +714,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
          observed["prep_atom_dir"] = None if active is None else active.lcm_atom_dir
          observed["prep_kernel_cache"] = None if active is None else active.kernel_cache
          observed["prep_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
@@ -238,7 +218,7 @@ index 529e566b1..067d090d3 100644
          return SimpleNamespace(
              memory_report={},
              manifest=lambda: None,
-@@ -697,6 +701,7 @@ def fake_export_model(*args, **kwargs):
+@@ -764,6 +768,7 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
          observed["export_remote_cache"] = active.remote_cache
          observed["export_kernel_cache"] = active.kernel_cache
          observed["export_reserve_kv_codec_sms"] = core_snapshot.should_reserve_kv_codec_sms()
@@ -246,7 +226,7 @@ index 529e566b1..067d090d3 100644
          observed["export_progress"] = kwargs.get("progress")
          return SimpleNamespace(memory_inventory={}, native_output=None, owners=("model",))
  
-@@ -707,7 +712,8 @@ def fake_export_model(*args, **kwargs):
+@@ -774,7 +779,8 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
          remote_cache=cache_enabled,
          lcm_atom_dir=atom_dir,
          lcm_shards=4,
@@ -256,7 +236,7 @@ index 529e566b1..067d090d3 100644
      )
      assignment = {
          "config": BasePreparationConfig(kernel_cache=rank0_cache),
-@@ -758,9 +764,11 @@ def fake_export_model(*args, **kwargs):
+@@ -825,9 +831,11 @@ def test_serve_peer_binds_lcm_export_options_before_prepare_and_during_export(tm
      assert (observed["prep_cache"] is not None) is cache_enabled
      assert observed["prep_lcm_shards"] == 4
      assert observed["prep_kernel_cache"] == Path(peer_cache)
@@ -270,17 +250,11 @@ index 529e566b1..067d090d3 100644
      assert observed["export_progress"] is peer_progress
      assert (observed["export_cache"] is not None) is cache_enabled
      assert observed["export_remote_cache"] is cache_enabled
-@@ -1338,5 +1346,3 @@ def topo(name):
-                 s.close()
-             except OSError:
-                 pass
--
--
 diff --git a/tests/test_kv_codec.py b/tests/test_kv_codec.py
-index 6baf32090..37efa7d1e 100644
+index a8ef7d66..0d0f1495 100644
 --- a/tests/test_kv_codec.py
 +++ b/tests/test_kv_codec.py
-@@ -491,6 +491,138 @@ def _fake_prepare(_args, **_kw):
+@@ -524,6 +524,138 @@ def test_cli_export_reserves_kv_codec_sms_only_for_paged_kv_recipes(monkeypatch,
      assert _run_with_page_tokens(0) is False
  
  
@@ -419,7 +393,7 @@ index 6baf32090..37efa7d1e 100644
  def test_query_and_reserve_codec_sm_budget_live_gpu():
      import os
      import torch
-@@ -518,3 +650,32 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
+@@ -551,3 +683,32 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
          assert active_codec_sm_budget(0) == budget
          assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
      assert get_active_sm_count(0) == baseline

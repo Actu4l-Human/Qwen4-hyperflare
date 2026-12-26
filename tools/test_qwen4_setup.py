@@ -23,8 +23,8 @@ class SetupTest(unittest.TestCase):
                                                    side_effect=AssertionError('unexpected Rust download')))
 
     def test_offline_missing_tools_never_prompt_or_download(self):
-        for component in ('runtime', 'runtime-0.7.9-vision', 'exporter', 'exporter-0.7.9-multi-vision',
-                          'exporter-0.7.9-multi-vision-drafters', 'exporter-0.7.9-bf12'):
+        for component in ('runtime', 'runtime-0.7.11-vision', 'exporter', 'exporter-0.7.11-multi-vision',
+                          'exporter-0.7.11-multi-vision-drafters', 'exporter-0.7.11-bf12'):
             with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
                 setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_not_called()
@@ -186,10 +186,10 @@ esac
             (stage / 'scratch').touch()
             return self.provide_vision_runtime(stage / 'flare')
 
-        component = 'runtime-0.7.9-vision'
+        component = 'runtime-0.7.11-vision'
         with patch.object(setup, 'build_vision_runtime', side_effect=build):
             setup.ensure(self.root, component, offline=False)
-        target = self.root / 'flare-0.7.10-vision-3'
+        target = self.root / 'flare-0.7.11-vision'
         self.assertEqual(sorted(p.name for p in target.iterdir()), ['flare'])
         self.assertEqual(list(self.root.glob('build-*')), [])
         with patch.object(setup, 'build_vision_runtime', side_effect=AssertionError('offline build')):
@@ -200,7 +200,7 @@ esac
 
     def test_vision_runtime_rejects_incompatible_or_damaged_installations(self):
         self.root.mkdir(mode=0o700)
-        target = self.root / 'flare-0.7.10-vision-3/flare'
+        target = self.root / 'flare-0.7.11-vision/flare'
         cases = (
             {'version': '0.7.5'},
             {'vision': '--vision-attachment-cache-entries-extra'},
@@ -214,8 +214,8 @@ esac
                 if options is None:
                     target.write_bytes(b'truncated executable')
                 before = target.read_bytes()
-                with self.assertRaisesRegex(RuntimeError, 'move .*flare-0.7.10-vision-3 aside'):
-                    setup.ensure(self.root, 'runtime-0.7.9-vision', offline=True)
+                with self.assertRaisesRegex(RuntimeError, 'move .*flare-0.7.11-vision aside'):
+                    setup.ensure(self.root, 'runtime-0.7.11-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
         self.download.assert_not_called()
@@ -225,8 +225,8 @@ esac
         previous = self.provide_vision_runtime(self.root / 'flare/flare', version='0.7.5')
         agent = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
         before = (previous.read_bytes(), agent.read_bytes())
-        component = 'runtime-0.7.9-vision'
-        target = self.root / 'flare-0.7.10-vision-3'
+        component = 'runtime-0.7.11-vision'
+        target = self.root / 'flare-0.7.11-vision'
 
         def build(stage, lock_fd):
             binary = self.provide_vision_runtime(stage / 'flare', vision='--vision-embedding-cache-entries')
@@ -280,9 +280,9 @@ esac
                                          GITHUB_TOKEN='not-forwarded', HTTPS_PROXY='not-forwarded',
                                          RUSTFLAGS='not-forwarded')),
               patch.object(setup.subprocess, 'run', side_effect=command) as commands):
-            setup.ensure(self.root, 'runtime-0.7.9-vision', offline=False)
+            setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
         git = [args[0] for args, _ in commands.call_args_list if args[0][0] == 'git']
-        revision = '94820e10a32ce33f981276e3a321e67b62901800'
+        revision = 'bf94837e48acaba844eea1718be6f32c2115d4c2'
         fetch, = (args for args in git if 'fetch' in args)
         self.assertEqual(fetch[-2:], ('https://github.com/NVIDIA/hyperflare-inference.git', revision))
         checkout, = (args for args in git if 'checkout' in args)
@@ -308,11 +308,11 @@ esac
                     (patches / path).write_bytes(payload)
                 with patch.object(setup, 'PROJECT', project):
                     with self.assertRaisesRegex(RuntimeError, f'{name}: SHA-256 mismatch'):
-                        setup.ensure(self.root, 'runtime-0.7.9-vision', offline=False)
+                        setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
         self.prereqs.assert_not_called()
 
     def test_vision_runtime_retry_reclaims_an_interrupted_build(self):
-        component = 'runtime-0.7.9-vision'
+        component = 'runtime-0.7.11-vision'
 
         def interrupt(stage, lock_fd):
             (stage / 'partial').touch()
@@ -321,12 +321,12 @@ esac
         with patch.object(setup, 'build_vision_runtime', side_effect=interrupt):
             with self.assertRaises(KeyboardInterrupt):
                 setup.ensure(self.root, component, offline=False)
-        self.assertFalse((self.root / 'flare-0.7.10-vision-3').exists())
+        self.assertFalse((self.root / 'flare-0.7.11-vision').exists())
         stage, = self.root.glob('build-*')
         unrelated = self.root / 'build-external'
         unrelated.mkdir()
         with patch.object(setup, 'build_vision_runtime',
-                          side_effect=lambda stage, fd: self.provide_vision_runtime(stage / 'flare', version='0.7.10')):
+                          side_effect=lambda stage, fd: self.provide_vision_runtime(stage / 'flare', version='0.7.11')):
             setup.ensure(self.root, component, offline=False)
         self.assertFalse(stage.exists())
         self.assertTrue(unrelated.is_dir())

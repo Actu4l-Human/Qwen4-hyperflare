@@ -70,7 +70,7 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   elif [[ $FLARE_PROFILE == dflash2-head ]]; then
     export_cmd+=(--target-head-quantization mxfp8)
   fi
-  if [[ $exporter == exporter-0.7.9-* ]]; then
+  if [[ $exporter == exporter-$matched_release-* ]]; then
     export_cmd+=(--no-gpu-kv-codec)
   fi
   if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
@@ -224,10 +224,10 @@ unset HF_TOKEN HUGGING_FACE_HUB_TOKEN API_KEY SECOND_API_KEY TENSORFOLD_API_KEY
 if [[ -z ${IGNITION_BIN:-} ]]; then
   # Ignition keeps the development signer beside its config. Never borrow another
   # installation's signing key, kernel cache or configured checkpoint source.
-  "$launcher_python" -I - "$hub" "$STATE_DIR" > "$output.toml" <<'PY'
+  "$launcher_python" -I - "$hub" "$STATE_DIR" "${matched_release//./}" > "$output.toml" <<'PY'
 import json, os, sys
 from pathlib import Path
-hub, state = sys.argv[1], Path(sys.argv[2])
+hub, state, release = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 print('[paths]')
 kernels = 'kernels'
 if os.environ['B12X_PROFILE'] != 'pinned':
@@ -237,7 +237,7 @@ if os.environ['PREFILL_KERNELS'] != 'stock':
 if os.environ['QWEN4_EXPERIMENT'] != 'stock':
     kernels += '-' + os.environ['QWEN4_EXPERIMENT']
 if os.environ['VISION_MULTI_IMAGE'] == '1':
-    kernels += '-079-multi-vision'
+    kernels += f'-{release}-multi-vision'
 if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:

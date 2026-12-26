@@ -34,7 +34,7 @@ if a[0] == 'inspect':
     sys.exit(1 if 'invalid' in Path(a[1]).name else 0)
 assert 'HF_TOKEN' not in os.environ
 version = os.getenv('FIXTURE_FLARE_VERSION', '0.7.5')
-new_runtime = version in ('0.7.7', '0.7.9') or bool(os.getenv('MODERN_SOURCE_BUILD'))
+new_runtime = version in ('0.7.7', '0.7.9', '0.7.11') or bool(os.getenv('MODERN_SOURCE_BUILD'))
 legacy = ('--mtp-max-verification-token-budget', '--mtp-adaptive-verification-alpha')
 if a == ['--version']:
     print(f'flare {version}')
@@ -425,15 +425,19 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.addCleanup(self.invoke, stop=True)
         self.invoke()
         original = self.record.read_bytes()
-        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', FIXTURE_FLARE_VERSION='0.7.9',
-                       VISION_EMBEDDING_CACHE_ENTRIES='8')
+        options = dict(FLARE_PROFILE='dflash2-mxfp8', FLARE_PRESET='agent', VISION_EMBEDDING_CACHE_ENTRIES='8')
         old, new = '--vision-embedding-cache-entries', '--vision-attachment-cache-entries'
         for enabled, binary, core, required in (
                 ('1', 'single', new, new), ('0', 'multi', old, old),
                 ('1', 'multi', old, new), ('0', 'single', new, old)):
             self.invoke('restart', **options, VISION_MULTI_IMAGE=enabled, VISION_ROWS=binary,
+                        FIXTURE_FLARE_VERSION='0.7.11' if enabled == '1' else '0.7.9',
                         PREP_FLAGS=json.dumps([core, '8']), ok=False, errors=(required,))
             self.assertEqual(self.record.read_bytes(), original)
+        self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi', FIXTURE_FLARE_VERSION='0.7.9',
+                    PREP_FLAGS=json.dumps([new, '8']), ok=False, errors=('Flare 0.7.11 binary',))
+        self.assertEqual(self.record.read_bytes(), original)
+        options['FIXTURE_FLARE_VERSION'] = '0.7.11'
         self.invoke('restart', **options, VISION_MULTI_IMAGE='1', VISION_ROWS='multi',
                     PREP_FLAGS=json.dumps([new, '8']))
         self.assertIn(new, json.loads(self.record.read_text())['command'])
@@ -562,11 +566,11 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     else:
                         for cmd in (export, run):
                             self.assertEqual(cmd[cmd.index(flag) + 1], '8')
-                        self.assertIn('dari-multi-vision8-batch-packed-images2.path', run[2])
+                        self.assertIn('dari-multi-vision8-0.7.11-batch-packed-images2.path', run[2])
                         self.assertIn('--no-scheduler-cost-cache', run)
                         self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
                         self.assertNotIn('--mtp-adaptive-verification-alpha', run)
-                        self.assertTrue(run[0].endswith('/flare-0.7.10-vision-3/flare'))
+                        self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'))
         self.env['PARALLEL'] = '8'
         for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
                          dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(FLARE_VERSION='0.7.5')):
@@ -601,8 +605,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(run[run.index('--host') + 1], '0.0.0.0')
         self.assertEqual(run[run.index('--api-key-file') + 1], '/private/key')
         self.assertEqual(run[run.index('--vision-attachment-cache-entries') + 1], '8')
-        self.assertIn('core-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path', run[2])
-        self.assertTrue(run[0].endswith('/flare-0.7.10-vision-3/flare'), run[0])
+        self.assertIn('core-dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2.path', run[2])
+        self.assertTrue(run[0].endswith('/flare-0.7.11-vision/flare'), run[0])
 
     def test_single_lane_bf12_does_not_reuse_the_mxfp8_head(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
@@ -699,10 +703,10 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 from pathlib import Path
 assert "HF_TOKEN" not in os.environ
 tools = Path(os.environ["QWEN4_TOOLS"])
-if sys.argv[1] == "runtime-0.7.9-vision":
-    source, target = "flare", tools / "flare-0.7.10-vision-3/flare"
+if sys.argv[1] == "runtime-0.7.11-vision":
+    source, target = "flare", tools / "flare-0.7.11-vision/flare"
 else:
-    assert sys.argv[1] == "exporter-0.7.9-multi-vision"
+    assert sys.argv[1] == "exporter-0.7.11-multi-vision"
     source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
 if not target.exists():
     target.parent.mkdir(parents=True)
@@ -717,13 +721,13 @@ if not target.exists():
                        PREP_FLAGS=json.dumps(['--vision-attachment-cache-entries', '8']))
         self.env.update(fixture)
         self.state = self.root / '.local/state/qwen4-hyperflare'
-        self.assertIn('flare-0.7.10-vision-3', self.invoke('--dry-run'))
+        self.assertIn('flare-0.7.11-vision', self.invoke('--dry-run'))
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.state.exists())
         self.addCleanup(self.invoke, stop=True)
         self.assertIn('Hyperflare ready', self.invoke())
         process = self.record.read_bytes()
-        marker = self.state / 'core-dflash2-mxfp8-dari-multi-vision8-batch-packed-images2.path'
+        marker = self.state / 'core-dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2.path'
         command = json.loads(process)['command']
         self.assertEqual(command[2], marker.read_text().strip())
         self.assertEqual(command[command.index('--max-concurrency') + 1], '8')
