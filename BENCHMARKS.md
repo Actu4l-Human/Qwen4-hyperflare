@@ -10,10 +10,10 @@ The managed default builds its Ignition exporter and its patched Flare runtime f
 - **Repeated screenshots or scans in one trusted session:** the [cache-only arm](#independent-attachment-replay-and-eligible-pairs) took 7.24% less time than the previous stock 0.7.5 default over 1,008 mixed requests; p95 first-token latency fell from 4.33 to 3.74 seconds. The [managed setup](README.md#reuse-images-in-a-private-session) builds the pinned patched 0.7.9 runtime and prepares a separate signed core. Requests without an explicit private scope do not read or fill this cache.
 - **Coding-agent sessions:** on the previous uncached core, the [agent preset](README.md#opt-in-agent-runtime) saved 6.76% on the repository turns but was effectively tied across the full [fixed-output replay](#fixed-output-agent-replay). The separately calibrated 1.10 draft scale, PDL and BF12 target head remain opt-in or un-promoted.
 - **Short videos:** [native temporal pairs](#temporal-frame-pairs-versus-labelled-stills) halved visual tokens on the tested clips. They use a different representation; this is not a transparent image-cache optimization.
-- **One long message edited near its end:** the [upstream runtime fixes](#upstream-runtime-fixes-on-the-079-default) reused 99.7% of a ~29,850-token message on the third variant and answered in 0.11–0.15 s instead of 4.72–4.78 s. The second variant paid 1–4% more. Cold mixed traffic showed no established change.
+- **One long message edited near its end:** the [upstream runtime fixes](#upstream-runtime-fixes-on-the-079-default) reused 99.7% of a ~29,850-token message on the third variant and answered in 0.11–0.15 s instead of 4.72–4.78 s. The second variant paid 1–4% more. Cold mixed traffic showed no established change. [Chunk-end checkpoints (PR #1352)](#chunk-end-checkpoints-pr-1352) let 6 of 18 first edits with a short tail reuse the message, answering in 0.08–0.17 s instead of 1.9–3.2 s, with no measurable cost elsewhere. They are in the managed runtime.
 - **Long prompts with a reasoning budget:** [393,216 shared KV tokens](#shared-kv-capacity) halved one 256K request's time and finished five mixed rounds 19.8% sooner than 262,144, at the cost of 1.3 GiB and slower short replies inside heavy long-prompt bursts.
 - **Long edits:** [placing the source close to the question](#does-the-faster-index-reduce-application-wait) influenced decode more than the new index kernels. The [retrieval experiments](#retrieving-distant-pages-for-dari), [event-driven prefill](#event-driven-prefill-with-a-second-arrival) and [training pilot](#can-we-adapt-dari-to-unbound) are separate experiments, **not** features of the signed server.
-- **Shipped default:** the [full suite on the 0.7.11 default](#full-suite-on-the-0711-default) completed every panel without a failed request. Its speed differences from the December 24 suite on 0.7.10 are within the 2–6% that one build shows between sessions, and the lower 8-client rate of the matched pair did not recur. With reasoning off, the repair loop solved 70.0% of 240 attempts against 77.1% on the previous pair in a [paired check](#repair-loop-with-reasoning-off).
+- **Shipped default:** the [full suite on the 0.7.11 default](#full-suite-on-the-0711-default) completed every panel without a failed request. Its speed differences from the December 24 suite on 0.7.10 are within the 2–6% that one build shows between sessions, and the lower 8-client rate of the matched pair did not recur. With reasoning off, a [paired check](#repair-loop-with-reasoning-off) of the repair loop solved 70.0% of 240 attempts against 77.1% on the previous pair, but a [runtime and core crossover](#runtime-and-core-crossover) did not reproduce the drop.
 - **Upstream recipe PRs on the new host:** [five recipe PRs](#upstream-recipe-prs-on-the-new-host) tied a same-pins re-export on every panel; the one-run AA gap did not survive eight alternating repeats. Not applied.
 - **Drafter choice:** [Prexon](#drafters-hugepages-and-three-upstream-changes) decoded tool calls 3–6% and edit replays 13–19% faster than Dari over six passes, and its one export prefilled prompts of 12,606 tokens and more 3–5% slower. It is opt-in (`DFLASH_DRAFTER=prexon`); Dari stays the default. Psionic took 9–11% more time per output token.
 - **Hugepages, a scheduler recheck, overlap schedules and newer kernels:** 2 MiB hugepages for the embedding table, upstream runtime PR #1416, recipes PR #713 and FlashInfer `4c58f170` each [tied their control](#drafters-hugepages-and-three-upstream-changes). None is applied.
@@ -523,6 +523,45 @@ One attempt per case is too few to judge, so we ran a paired check. Eight fresh 
 | Completion tokens per turn; tool calls per attempt | 27.9; 2.89 | 28.6; 2.84 |
 
 **The 0.7.11 pair solved about 7 points fewer, and two cases account for it.** Paired over the 60 seed-and-case cells, the difference is −7.1 points with a 95% bootstrap interval of −13.3 to −1.2 and a sign-flip p of 0.036. Every 0.7.11 block scored below every 0.7.10 block. A Fisher exact test over attempts gives p = 0.098, but that test treats repeats of one case as independent. The suite's 7 and 6 of 12 overstated the gap. In the paired check, seed 61937 solved 8, 10, 8 and 10 of 12 on 0.7.11. The loop uses `tool_choice: "auto"`, so the [required-call grammar change](#required-qwen-tool-calls-start-at-the-call) does not apply, and turn lengths and call counts match. We did not separate the runtime from the re-exported core, which tuned its kernels from an empty cache. Loops with reasoning on and one-shot repairs did not move in the suite. This is evidence of a small drop in one setting, not of a general quality change.
+
+#### Runtime and core crossover
+
+To separate the runtime from the core, twelve fresh servers crossed both runtimes with both cores. Arm `RC` names the runtime and then the core: `0` is the BASE item above (`flare-0.7.10-vision-3` or core `gb10-tp1-202612231840`), `1` is the 0.7.11 item (`flare-0.7.11-vision`, sha256 `770f88a5…`, or core `gb10-tp1-202612252329`). The order was 00, 01, 11, 10, 11, 10, 00, 01, 10, 01, 00, 11. Each server listened on a private loopback port with the suite's flags and ran the same five seeds as the paired check, 60 attempts, plus six attempts at `batches` and `round-away` with three new seeds (41017, 41113 and 41357). That gives 180 attempts per arm on the main panel. All 792 repairs completed: 1,803 chat requests and no request error or timeout. Every first prompt was cold and identical across arms. `analyze.py` in `work/bench-20261226/trace-w43lzqb8/` checks the server identities and regrades each answer.
+
+| 180 attempts per arm | 00 | 10 | 01 | 11 |
+|---|---:|---:|---:|---:|
+| Solved | 125 (69.4%) | 134 (74.4%) | 119 (66.1%) | 132 (73.3%) |
+| Solved per server / 60 | 39, 45, 41 | 45, 41, 48 | 39, 39, 41 | 43, 41, 48 |
+| `batches` + `round-away` solved / 30 | 19 | 16 | 12 | 19 |
+| The same two cases, new seeds / 18 | 11 | 11 | 13 | 9 |
+
+**The drop did not reproduce.** The 0.7.11 pair solved 3.9 points more than the previous pair, with a paired 95% bootstrap interval over the 60 seed-and-case cells of −2.8 to +10.6. Averaged over both cores, the 0.7.11 runtime solved 6.1 points more (+0.3 to +12.2). Averaged over both runtimes, the 0.7.11 core solved 2.2 points fewer (−7.5 to +3.1). The interaction was +2.2 (−8.3 to +12.2). Within a single arm, 18 to 27 of the 60 cells changed outcome between its three servers, and the two cases that carried the first gap scored 12 to 19 of 30 depending on the arm. The first check's gap is within that variation. Most failed attempts returned a wrong expression value, in every arm. We keep 0.7.11 for both the exporter and the runtime.
+
+### Chunk-end checkpoints (PR #1352)
+
+[Upstream PR #1352](https://github.com/NVIDIA/hyperflare-inference/pull/1352) (head `8598758f`) lets a prefill step also checkpoint the end of the last full chunk of one long message. It does so only when snapshot rows are free, the copy fits the request's extra-work allowance and the remaining text is short enough to end in a terminal prefill graph. Before it, an edit near the end of one long message reused nothing on its first try, because the only checkpoints inside one message were the prompt end and earlier message boundaries. We ported its three commits onto the nine runtime patches as [one patch](patches/hyperflare-pr1352-chunk-end-checkpoints.patch); it overlaps #1270 only in `checkpoints.rs`, and both behaviours are kept. The scheduler unit tests passed 709 with 5 ignored, against 694 with 5 ignored before the port.
+
+Four fresh servers ran the shipped core `gb10-tp1-202612252329` with the default flags in the order A1, B1, B2, A2. A is `flare-0.7.11-vision` (sha256 `770f88a5…`); B is the same nine patches plus #1352 (sha256 `4a911314…`). The two launcher copies differed only in that binary, and their dry-run plans were identical. Each server first ran [`tools/bench_chunk_tail.py`](tools/bench_chunk_tail.py) with three trials and two untimed warm-up pairs, then the non-regression panels below. Each pair sends a cold single-message prompt with `max_tokens` 1 and then the same prompt with only its last ~30-token note changed, in a fresh private namespace. `work/bench-1352/compare.py` prints every row.
+
+| Tokens after the last full 4,096-token chunk | Pairs per arm | Edits that reused the prefix, A / B | Edit first token when reused | Otherwise (medians) |
+|---|---:|---:|---:|---:|
+| 63, 128 and 240 (prompts of 12,352, 16,512 and 20,720) | 18 | 0 / 6 | 0.084–0.167 s | 1.93–3.23 s |
+| 2,048 (14,336 and 22,528) | 12 | 0 / 0 | – | 2.26–3.47 s |
+| 3,581 and 4,096 (15,872 and 24,576) | 12 | 0 / 0 | – | 2.50–3.73 s |
+
+**When it fires, the first edit reaches its first token 20–33 times sooner, but it fired in a third of the short-tail pairs.** A reused edit restored every whole chunk before the change: 12,288, 16,384 or 20,480 tokens. The cold prompt that took the extra copy was at most 1.1% slower to its first token than on A. A code reading of the receipts' counters, not a trace, gives three reasons for the misses. Earlier pairs' checkpoints share the snapshot pool, and the new checkpoint never evicts one, so it is skipped when rows run out. One published chunk-end checkpoint lost its lookup key when the cache compacted it. A 2,048-token tail ran a chunk cover whose second-to-last step stops more than 3,072 tokens before the end, outside the only terminal graph of this core, which blocks the cut. A server whose snapshot rows are full will capture less often than this fresh one.
+
+| Two servers per arm | A1, A2 | B1, B2 |
+|---|---|---|
+| Cold mix wall, s; exact / 60 | 66.31, 66.27; 49, 45 | 66.90, 67.51; 50, 48 |
+| 1 / 8 clients, tok/s | 109.6 / 340.9, 112.6 / 337.8 | 107.3 / 349.6, 116.0 / 331.0 |
+| Retention loop, s; reuse after removing reasoning | 6.84, 6.82; 99.96% | 6.86, 6.64; 99.96% |
+| Tool / edit decode, tok/s | 225.1 / 131.5, 220.7 / 131.9 | 211.9 / 124.7, 214.4 / 127.1 |
+| Code edits, definition last, cold / follow-up s | 16.02 / 8.82, 16.03 / 8.87 | 15.94 / 8.76, 16.06 / 8.99 |
+| Scheduler probes exact; newcomer first token p50 | 12/12, 12/12; 0.169, 0.168 s | 12/12, 12/12; 0.167, 0.168 s |
+| 504-request mixed panel exact / 360; burst s | 359, 358; 312.48, 309.31 | 359, 357; 312.89, 312.83 |
+
+**No measurable difference elsewhere.** No request failed in any panel. Tool and edit decode were 3–6% lower on both B servers, but those prompts have about 500 tokens, far below the 8,193-token minimum for a chunk-end cut, and their accepted drafts matched (1,501–1,521 per server). The shipped build alone spread 214.0–222.3 / 121.2–131.4 tok/s over three servers of the December 26 suite. On the mixed panel both arms did the same checkpoint work: 913–938 snapshot publications and 2.01–2.04 s of extra checkpoint work per server. The managed runtime now includes #1352. The installed runtime is a fresh build of the same source and patches (sha256 `2b161f71…`); these builds are not byte-for-byte reproducible.
 
 ### Unbound v2.0 against v1.4
 
@@ -1422,6 +1461,17 @@ We reran the [dictionary edit](#keeping-the-current-edit-close-to-the-question) 
 | History, current excerpt | 20.11 s | 20.79 s | 12/12 | 134 ms | 90.5% |
 
 Each arm produced 3,451 output tokens. Cold requests saved **21.5%** and follow-up requests saved **26.3%** versus 21.2% and 28.5% previously. The earlier cold control scored 11/12; all other prior arms scored 12/12. All 24 history setups returned `OK`. Both follow-up arms reused 8,784–8,789 tokens. Including setup and selection, total time fell from **45.14 to 37.75 s** (16.4%); selection alone took under 2 ms per 12-request arm. The gain is in completing the edit, not getting the first token sooner. This is a small localized edit, not a whole-repository benchmark.
+
+**December 26 rerun on 0.7.11.** Both model-protocol passes of the [full suite](#full-suite-on-the-0711-default) ran the same two commands with seed 19649, six edits per arm. This result made `--focus auto` the client default.
+
+| Six edits per arm, two passes | Edit time | Exact | Median first visible | Draft acceptance |
+|---|---:|---:|---:|---:|
+| Cold, original order | 20.11, 19.99 s | 6, 6 | 1,396, 1,379 ms | 58.1%, 58.2% |
+| Cold, definition last | 15.99, 16.02 s | 6, 6 | 1,409, 1,384 ms | 97.0%, 96.5% |
+| History, no excerpt | 12.57, 12.94 s | 5, 6 | 79, 99 ms | 56.6%, 56.4% |
+| History, current excerpt | 8.83, 9.01 s | 6, 6 | 127, 129 ms | 90.8%, 88.6% |
+
+Every arm produced 1,725 output tokens per pass. Cold edits took 20.2% less time and follow-ups 30.1% less, averaged over the two passes.
 
 ### Chart titles with the image client
 

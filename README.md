@@ -28,7 +28,7 @@ Run `./start.sh --dry-run` to preview the plan without installing, downloading, 
 
 **What to expect on first use:**
 
-1. The launcher builds `exporter-0.7.11-multi-vision` and `runtime-0.7.11-vision` from the same [Hyperflare 0.7.11 revision, `bf94837`](https://github.com/NVIDIA/hyperflare-inference/tree/bf94837e48acaba844eea1718be6f32c2115d4c2). It applies the [nine runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/spark-0.7.5/flare-0.7.11-vision/flare`. A stock 0.7.11 binary is not a substitute. The host page size patch lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+1. The launcher builds `exporter-0.7.11-multi-vision` and `runtime-0.7.11-vision` from the same [Hyperflare 0.7.11 revision, `bf94837`](https://github.com/NVIDIA/hyperflare-inference/tree/bf94837e48acaba844eea1718be6f32c2115d4c2). It applies the [ten runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/spark-0.7.5/flare-0.7.11-vision-<patch set>/flare`. The directory name ends in a digest of the patch set, so a changed set builds a new runtime instead of reusing an older one; you can delete an older `flare-0.7.11-vision*` directory once the new server runs. A stock 0.7.11 binary is not a substitute. The host page size patch lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
 2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
@@ -150,9 +150,9 @@ The launcher selects one exporter variant per run. Do not combine independent re
 | `TARGET_HEAD_QUANTIZATION=bf12` | Selects the `bf12` exporter for the target vocabulary projection. The managed runtime serves it, with or without the attachment cache. The [earlier cached 0.7.9 test](BENCHMARKS.md#hyperflare-079-on-gb10) found it slower than the MXFP8 head on `dflash2-mxfp8`. There is no 0.7.11 GPU result or comparison with a BF16 head on `dflash2`. |
 | `PREFIX_COALESCE_MS=5000` | Opts into a bounded wait for a shared prefix on two or more lanes. Use the prefix-coalesce runtime lab build. No new core is required if you supply a matching one. |
 
-The pinned exporter uses MSE fitting for `--draft-head-quantization nvfp4`. The pinned runtime enables programmatic dependent launch on capable GPUs and supports disk restore. The managed build also carries [upstream PR #1270](https://github.com/NVIDIA/hyperflare-inference/pull/1270), which checkpoints where prompts diverge. None of these needs a separate setting or runtime variant.
+The pinned exporter uses MSE fitting for `--draft-head-quantization nvfp4`. The pinned runtime enables programmatic dependent launch on capable GPUs and supports disk restore. The managed build also carries [upstream PR #1270](https://github.com/NVIDIA/hyperflare-inference/pull/1270), which checkpoints where prompts diverge, and [upstream PR #1352](https://github.com/NVIDIA/hyperflare-inference/pull/1352), which can also checkpoint the last full prefill chunk of one long message, so an edit near its end reuses the text before it. It does so only when free snapshot rows exist and the remaining text is short; see the [chunk-end checkpoint trial](BENCHMARKS.md#chunk-end-checkpoints-pr-1352). None of these needs a separate setting or runtime variant.
 
-For a custom runtime, install Rust and the upstream build prerequisites. In a clean source directory, check out the Hyperflare revision for the selected release from `RELEASES` in [tools/qwen4_setup.py](tools/qwen4_setup.py). Apply the nine patches in `_VISION_PATCHES` order, then one lab stack:
+For a custom runtime, install Rust and the upstream build prerequisites. In a clean source directory, check out the Hyperflare revision for the selected release from `RELEASES` in [tools/qwen4_setup.py](tools/qwen4_setup.py). Apply the ten patches in `VISION_PATCHES` order from [tools/qwen4_runtime.py](tools/qwen4_runtime.py), then one lab stack:
 
 - [Hybrid draft](patches/hyperflare-hybrid-draft.patch). For scaled tracing, apply [adaptive draft](patches/hyperflare-adaptive-draft.patch) after it.
 - [Prefix coalescing](patches/hyperflare-prefix-coalesce.patch).
@@ -168,7 +168,7 @@ src="$PWD/work/flare-0711-prefix-coalesce"
   git -C "$src" checkout --detach bf94837e48acaba844eea1718be6f32c2115d4c2
   for patch in vision-embeddings multi-vision retention pr1266-shared-snapshot-pages \
       pr1288-speculative-occupancy-costs pr1320-vision-slot-release pr1270-divergence-checkpoints \
-      pr1377-host-page-size qwen-required-tool-entry prefix-coalesce; do
+      pr1377-host-page-size qwen-required-tool-entry pr1352-chunk-end-checkpoints prefix-coalesce; do
     git -C "$src" apply "$PWD/patches/hyperflare-$patch.patch"
   done
   CARGO_TARGET_DIR="$src/target" cargo build --locked --release \
@@ -320,7 +320,7 @@ For raw API calls, send an explicit nonempty `cache_salt` within one trusted sco
 The pinned source build may report `0.0.0`; verify the attachment flag in `run --help`, not the version string. On a dedicated idle loopback server, check the ordinary vision path, then check attachment hit/miss counts, partial history, eviction and isolation. Use fresh receipt paths:
 
 ```bash
-work/spark-0.7.5/flare-0.7.11-vision/flare run --help | grep -F -- --vision-attachment-cache-entries
+work/spark-0.7.5/flare-0.7.11-vision-*/flare run --help | grep -F -- --vision-attachment-cache-entries
 python3 tools/visioncheck.py
 work/media/bin/python tools/bench_image_replay.py --mode cache --reps 1 --receipt work/image-cache.json
 work/media/bin/python tools/bench_image_replay.py --mode cache --history --reps 1 --receipt work/image-cache-history.json
@@ -423,17 +423,18 @@ To measure this effect, repeat `tools/bench_turn_retention.py` with the same see
 
 ### Locality for code edits
 
-For a small, precisely specified edit, move the target definition next to the question. See the [historical matched code test](BENCHMARKS.md#code-focus-with-real-source-selection) for the effect on short edits.
+The clients move the definition a question names next to the question by default. On December 26, this layout cut the time for six cold dictionary edits from about 20.0 s to 16.0 s and for six cached follow-ups from about 12.8 s to 8.9 s. All 24 focused edits were exact; the original order missed one of its 24. See the [matched code test](BENCHMARKS.md#code-focus-with-real-source-selection).
 
 ```bash
-python3 tools/smart_client.py --source example.py --focus auto 'Explain normalize_price.'
+python3 tools/smart_client.py --source example.py 'Explain normalize_price.'
 python3 tools/smart_client.py --source example.py --focus example.py:12-34 \
   'Review this function.' --follow-up 'Return the corrected function only.'
+python3 tools/smart_client.py --source example.py --focus none 'Summarize this file.'
 ```
 
-`--focus auto` looks for one unambiguous named definition. A manual range must match a supplied path exactly, with 1-based inclusive lines. The focus is bounded to 120 lines and 8,000 characters. On the first request, the selected range comes last without duplicating lines or dropping required context. For `--follow-up`, the CLI rereads the files, uses the **initial question** to locate the current definition and appends just that excerpt. If `auto` is ambiguous, a single request uses normal selection, but a follow-up sequence fails before sending the ambiguous request. No repository walk, source execution or file writes are involved.
+With `--source`, `--focus` defaults to `auto`, which looks for one unambiguous named definition. When there is none, the request uses normal selection in the original order. `--focus none` always keeps the original order. A manual range must match a supplied path exactly, with 1-based inclusive lines. The focus is bounded to 120 lines and 8,000 characters. On the first request, the selected range comes last without duplicating lines or dropping required context. For `--follow-up`, the CLI rereads the files, uses the **initial question** to locate the current definition and appends just that excerpt. If the default finds no definition, follow-ups send the plain question. An explicit `--focus auto` instead fails before sending an ambiguous follow-up sequence. No repository walk, source execution or file writes are involved.
 
-In Python, `reply, selection = chat.ask_sources({"example.py": text}, question, focus="auto")` returns line citations. For an updated excerpt, pass the new source text and `excerpt_only=True`. Shorter is not always better: preserve the rest of the context when it may affect the answer.
+In Python, `chat.ask_sources({"example.py": text}, question)` and `Session.append_sources` also default to `focus="auto"` and return line citations. Pass `focus=None` to keep the original order. For an updated excerpt, pass the new source text and `excerpt_only=True`. Shorter is not always better: preserve the rest of the context when it may affect the answer.
 
 ### Automatic staging for different questions
 
@@ -511,7 +512,7 @@ The December 26 [full suite on the 0.7.11 default](BENCHMARKS.md#full-suite-on-t
 
 Most rates are 2–5% higher than on December 24. The same 0.7.11 build, measured on December 25, differs from this run by 2–6% on several rows. The differences are therefore within the drift between sessions and are not attributed to the release. On this host, one AA replay cannot show a change under about 15%, so the 278.14 s row does not establish a gain.
 
-With reasoning off, the repair loop solved fewer cases on 0.7.11. In a [paired check](BENCHMARKS.md#repair-loop-with-reasoning-off) of 240 attempts per arm, it solved 70.0%, against 77.1% for the 0.7.9 export on the 0.7.10 runtime. The 95% interval for the difference is −13.3 to −1.2 points, and two of the twelve cases account for it. Repair loops with reasoning on and one-shot repairs did not change in the suite. We did not separate the runtime from the re-exported core as the cause.
+With reasoning off, a first [paired check](BENCHMARKS.md#repair-loop-with-reasoning-off) of the repair loop solved 70.0% on 0.7.11 against 77.1% for the 0.7.9 export on the 0.7.10 runtime. A [crossover of both runtimes with both cores](BENCHMARKS.md#runtime-and-core-crossover) did not reproduce the drop: the 0.7.11 pair solved 73.3% and the previous pair 69.4%, over 180 attempts each. Neither the runtime nor the core lowered the solve rate. We read the first check as run-to-run variation in two cases, not as a regression.
 
 The five recipe PRs merged upstream since the pinned `92d9f7f3` (#662, #671, #673, #674 and #683: L2 cache hints and a vocabulary-sampling reduction) [tied a same-pins re-export](BENCHMARKS.md#upstream-recipe-prs-on-the-new-host) on every panel. The 0.7.10 setup kept its recipe pin and existing core at the time. The matched 0.7.11 exporter and runtime were [compared with that pair](BENCHMARKS.md#hyperflare-0711-for-the-exporter-and-the-runtime) afterwards, in three interleaved passes.
 
