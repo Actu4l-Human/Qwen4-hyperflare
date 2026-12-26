@@ -237,22 +237,34 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertNotIn('--language-model-only', default.stdout)
         network = self.prepare(DRY_RUN='1', IGNITION_BIN='', HOST='0.0.0.0')
         self.assertEqual((network.returncode, network.stdout), (0, default.stdout), network.stderr)
-        for settings in (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), dict(VISION_MULTI_IMAGE='0'),
-                         dict(FLARE_VERSION='0.7.5'), dict(DFLASH_ALPHA='1.5')):
+        # Turning the image cache off keeps the release; only the release or a 0.7.5-only setting changes the exporter.
+        newest = ('/exporter-0.7.11-multi-vision/venv/bin/ignition', 'core-dflash2-mxfp8-dari-0.7.11-batch-packed-images2.path')
+        older = ('/exporter-packed/venv/bin/ignition', 'core-dflash2-mxfp8-dari-batch-packed-images2.path')
+        for settings, (exporter, record) in ((dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), newest),
+                                             (dict(VISION_MULTI_IMAGE='0'), newest),
+                                             (dict(FLARE_VERSION='0.7.5'), older), (dict(DFLASH_ALPHA='1.5'), older)):
             with self.subTest(settings=settings):
-                stock = self.prepare(DRY_RUN='1', IGNITION_BIN='', **settings)
-                self.assertEqual(stock.returncode, 0, stock.stderr)
-                self.assertIn('/exporter-packed/venv/bin/ignition', stock.stdout)
-                self.assertIn('core-dflash2-mxfp8-dari-batch-packed-images2.path', stock.stdout)
-                self.assertNotIn('--vision-attachment-cache-entries', stock.stdout)
+                uncached = self.prepare(DRY_RUN='1', IGNITION_BIN='', **settings)
+                self.assertEqual(uncached.returncode, 0, uncached.stderr)
+                self.assertIn(exporter, uncached.stdout)
+                self.assertIn(record, uncached.stdout)
+                self.assertEqual('--no-gpu-kv-codec' in uncached.stdout, exporter == newest[0])
+                self.assertNotIn('--vision-attachment-cache-entries', uncached.stdout)
         (self.checkout / '.env').write_text('FLARE_VISION_PACK_PAIRS=1\n')
         single = self.prepare(DRY_RUN='1', IGNITION_BIN='', PARALLEL='1')
         self.assertEqual(single.returncode, 0, single.stderr)
-        self.assertIn('core-dflash2-mxfp8-dari.path', single.stdout)
-        self.assertNotIn('--vision-attachment-cache-entries', single.stdout)
+        for arg in ('/exporter-0.7.11-multi-vision/venv/bin/ignition', '--max-concurrency 1', '--no-gpu-kv-codec',
+                    'core-dflash2-mxfp8-dari-0.7.11.path'):
+            self.assertIn(arg, single.stdout)
+        for arg in ('--vision-attachment-cache-entries', '--packed-prefill', '--image-concurrency'):
+            self.assertNotIn(arg, single.stdout)
+        # A custom exporter has no known release; the newest exports never use one.
+        custom = self.prepare(DRY_RUN='1', FLARE_VERSION='0.7.11')
+        self.assertNotEqual(custom.returncode, 0, custom.stdout)
+        self.assertIn('unset IGNITION_BIN', custom.stderr)
         self.assertFalse(self.state.exists())
 
-    def test_attachment_only_drafters_get_their_own_exporter_and_core_or_are_refused(self):
+    def test_newest_release_drafters_get_their_own_exporter_and_core_or_are_refused(self):
         del self.env['FLARE_PROFILE']
         options = dict(DRY_RUN='1', IGNITION_BIN='')
         for draft in ('prexon', 'psionic'):
@@ -270,9 +282,19 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                 self.assertIn(f'core-dflash2-mxfp8-{draft}-multi-vision16-0.7.11-batch-packed-images2.path', explicit.stdout)
                 network = self.prepare(**options, DFLASH_DRAFTER=draft, HOST='0.0.0.0')
                 self.assertEqual((network.returncode, network.stdout), (0, result.stdout), network.stderr)
-                # Every other profile exports with a recipe that does not pin these drafters.
-                for settings in (dict(PARALLEL='1'), dict(VISION_EMBEDDING_CACHE_ENTRIES='0'),
-                                 dict(FLARE_VERSION='0.7.5'), dict(FLARE_PROFILE='dflash2-head'),
+                # The same exporter builds the uncached and single-lane cores of this release.
+                for settings, record in ((dict(PARALLEL='1'), f'core-dflash2-mxfp8-{draft}-0.7.11.path'),
+                                         (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'),
+                                          f'core-dflash2-mxfp8-{draft}-0.7.11-batch-packed-images2.path')):
+                    with self.subTest(settings=settings):
+                        uncached = self.prepare(**options, DFLASH_DRAFTER=draft, **settings)
+                        self.assertEqual(uncached.returncode, 0, uncached.stderr)
+                        self.assertIn('/exporter-0.7.11-multi-vision-drafters/venv/bin/ignition', uncached.stdout)
+                        self.assertIn(f'--dflash2-drafter {draft}', uncached.stdout)
+                        self.assertIn(record, uncached.stdout)
+                        self.assertNotIn('--vision-attachment-cache-entries', uncached.stdout)
+                # Every other release and profile exports with a recipe that does not pin these drafters.
+                for settings in (dict(FLARE_VERSION='0.7.5'), dict(FLARE_PROFILE='dflash2-head'),
                                  dict(QWEN4_EXPERIMENT='mse-head'), dict(TARGET_HEAD_QUANTIZATION='bf12')):
                     with self.subTest(settings=settings):
                         refused = self.prepare(**options, DFLASH_DRAFTER=draft, **settings)

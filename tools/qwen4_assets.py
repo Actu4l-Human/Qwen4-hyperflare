@@ -36,18 +36,6 @@ _FLARE = _Asset(
     512 * _MIB,
     1024 * _MIB,
 )
-_FLARE_077 = _Asset(
-    "https://github.com/NVIDIA/hyperflare-inference/releases/download/v0.7.7/flare-linux-arm64.tgz",
-    "b87f314ceacc53db98f776704edd89122d93cc24e92825dfc4e45ce2d3357484",
-    512 * _MIB,
-    1024 * _MIB,
-)
-_FLARE_079 = _Asset(
-    "https://github.com/NVIDIA/hyperflare-inference/releases/download/v0.7.9/flare-linux-arm64.tgz",
-    "9189b7af7496093d8dddaf6c65ac157d94e4d00707788b55d0eff5626c8c9839",
-    512 * _MIB,
-    1024 * _MIB,
-)
 _UV = _Asset(
     f"https://github.com/astral-sh/uv/releases/download/0.13.6/{_UV_DIR}.tar.gz",
     "229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d",
@@ -144,18 +132,10 @@ def _executable(path: Path, asset: _Asset) -> Path:
     return path
 
 
-def install_flare(root: Path, *, version: str = "0.7.5") -> Path:
-    """Install a pinned Flare runtime and notices under the caller's private staging root."""
-    if version == "0.7.5":
-        asset = _FLARE
-    elif version == "0.7.7":
-        asset = _FLARE_077
-    elif version == "0.7.9":
-        asset = _FLARE_079
-    else:
-        raise RuntimeError("unsupported Flare version; expected 0.7.5, 0.7.7 or 0.7.9")
-    _unpack(root, asset, root)
-    return _executable(root / "flare/flare", asset)
+def install_flare(root: Path) -> Path:
+    """Install the pinned stock Flare 0.7.5 runtime and notices under the caller's private staging root."""
+    _unpack(root, _FLARE, root)
+    return _executable(root / "flare/flare", _FLARE)
 
 
 def install_rust(root: Path) -> None:

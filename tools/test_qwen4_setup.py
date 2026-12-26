@@ -136,7 +136,7 @@ class SetupTest(unittest.TestCase):
         self.assertTrue((self.root / 'exporter/venv/bin/ignition').is_file())
 
     def test_runtime_only_publishes_a_matching_release_and_needs_no_compiler(self):
-        def download(stage, *, version):
+        def download(stage):
             cli = stage / 'flare/flare'
             cli.parent.mkdir()
             cli.write_text(f'#!/bin/sh\necho flare {reported}\n')
@@ -155,16 +155,7 @@ class SetupTest(unittest.TestCase):
         self.prereqs.assert_not_called()
         self.build.assert_not_called()
         self.assertTrue(os.access(self.root / 'flare/flare', os.X_OK))
-        with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
-            setup.ensure(self.root, 'runtime-0.7.7', offline=True)
-        with self.assertRaisesRegex(RuntimeError, 'version'):
-            setup.ensure(self.root, 'runtime-0.7.7', offline=False)
-        reported = '0.7.7'
-        setup.ensure(self.root, 'runtime-0.7.7', offline=False)
-        setup.ensure(self.root, 'runtime-0.7.7', offline=True)
-        self.assertIn('flare 0.7.7', (self.root / 'flare-0.7.7/flare').read_text())
         self.assertIn('flare 0.7.5', (self.root / 'flare/flare').read_text())
-        self.assertEqual(self.download.call_args.kwargs, {'version': '0.7.7'})
 
     @staticmethod
     def provide_vision_runtime(binary, *, version='0.0.0', vision='--vision-attachment-cache-entries',
@@ -223,8 +214,8 @@ esac
     def test_vision_runtime_does_not_publish_a_failed_or_incompatible_build(self):
         self.root.mkdir(mode=0o700)
         previous = self.provide_vision_runtime(self.root / 'flare/flare', version='0.7.5')
-        agent = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
-        before = (previous.read_bytes(), agent.read_bytes())
+        unmanaged = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
+        before = (previous.read_bytes(), unmanaged.read_bytes())
         component = 'runtime-0.7.11-vision'
         target = self.root / 'flare-0.7.11-vision'
 
@@ -245,7 +236,7 @@ esac
                 setup.ensure(self.root, component, offline=False)
         self.assertFalse(target.exists())
         self.assertEqual(list(self.root.glob('build-*')), [])
-        self.assertEqual((previous.read_bytes(), agent.read_bytes()), before)
+        self.assertEqual((previous.read_bytes(), unmanaged.read_bytes()), before)
 
     def test_vision_runtime_build_uses_a_pinned_source_and_sanitized_environment(self):
         def run(command, **options):

@@ -43,12 +43,17 @@ export DRY_RUN=${DRY_RUN-0}
 [[ $DRY_RUN == 0 || $DRY_RUN == 1 ]] || die 'DRY_RUN must be 0 or 1'
 [[ ${1:-} != stop ]] || return 0
 
-# The runtime-only preset is resolved after parsing start.sh's CLI. Keep an
-# omitted version distinguishable from an explicit, incompatible release pin.
-case ${FLARE_VERSION:-} in ''|0.7.5|0.7.7|0.7.9|0.7.11) ;; *) die 'FLARE_VERSION must be 0.7.5, 0.7.7, 0.7.9 or 0.7.11' ;; esac
-# One release builds the attachment exporter and the runtime that serves its
-# cores. Their records carry it, so a core from another exporter is never paired with it.
-matched_release=0.7.11
+# FLARE_VERSION selects one Hyperflare release. That release builds the exporter,
+# the runtime and the core record of a managed launch; see the resolution below.
+# 0.7.7 and 0.7.9 have no managed exporter: they only declare a custom FLARE_BIN.
+latest_release=0.7.11
+case ${FLARE_VERSION:-} in
+  ''|0.7.5|"$latest_release") ;;
+  0.7.7|0.7.9)
+    [[ -n ${FLARE_BIN:-} ]] ||
+      die "FLARE_VERSION=$FLARE_VERSION has no matching managed exporter; use 0.7.5 or $latest_release" ;;
+  *) die "FLARE_VERSION must be 0.7.5 or $latest_release (0.7.7 or 0.7.9 only with a custom FLARE_BIN)" ;;
+esac
 export TARGET_HEAD_QUANTIZATION=${TARGET_HEAD_QUANTIZATION:-}
 case $TARGET_HEAD_QUANTIZATION in ''|bf12) ;; *) die 'TARGET_HEAD_QUANTIZATION must be empty or bf12' ;; esac
 export QWEN4_TARGET=${QWEN4_TARGET:-unbound}
@@ -245,6 +250,35 @@ elif [[ -n $draft_suffix ]]; then
   select_variant hybrid-draft "$draft_suffix"
 fi
 
+# The newest exporters build Unbound dflash2-mxfp8 with the drafters below and
+# the BF12 target head. The older profiles and experiments exist only on 0.7.5.
+new_profile=0
+if [[ $unbound_layout == 1 && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned && $PREFILL_KERNELS == stock &&
+      -z $recipe_variant && ! -v DFLASH_ALPHA &&
+      ( ${VISION_MULTI_IMAGE:-0} == 1 || ${VISION_EMBEDDING_CACHE_ENTRIES:-0} == 0 ) ]]; then
+  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+    if [[ $FLARE_PROFILE == dflash2 || $FLARE_PROFILE == dflash2-mxfp8 ]]; then new_profile=1; fi
+  elif [[ $FLARE_PROFILE == dflash2-mxfp8 && ( $DFLASH_DRAFTER == dari || $attachment_drafter == 1 ) ]]; then
+    new_profile=1
+  fi
+fi
+# The one place a release is chosen. Unset means the newest release that builds
+# these settings; a custom binary is an older lab path unless it declares otherwise.
+if [[ -n ${FLARE_VERSION:-} ]]; then
+  release=$FLARE_VERSION
+elif [[ $new_profile == 1 && -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} ]]; then
+  release=$latest_release
+else
+  release=0.7.5
+fi
+newest_builds='Unbound dflash2-mxfp8 with Dari, Prexon or Psionic, and TARGET_HEAD_QUANTIZATION=bf12 on dflash2 or dflash2-mxfp8'
+if [[ $release == "$latest_release" && $new_profile == 0 ]]; then
+  [[ ! -v DFLASH_ALPHA ]] ||
+    die "Hyperflare $latest_release does not support DFLASH_ALPHA; unset it or set FLARE_VERSION=0.7.5"
+  die "FLARE_VERSION=$latest_release builds only $newest_builds; unset FLARE_VERSION or set it to 0.7.5 for these settings"
+fi
+export QWEN4_RELEASE=$release
+
 # The bind address never selects the profile. start.sh resolves --parallel
 # and --core later, so keep the singleton marker intact.
 export QWEN4_AUTO_VISION=0
@@ -253,8 +287,7 @@ if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
       ( $DFLASH_DRAFTER == dari || $attachment_drafter == 1 ) && $KV_CACHE_FORMAT == fp8 && $B12X_PROFILE == pinned &&
       $PREFILL_KERNELS == stock && $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
-      ${FLARE_VERSION:-$matched_release} == "$matched_release" && ! -v DFLASH_ALPHA &&
-      -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
+      $release == "$latest_release" && -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
   QWEN4_AUTO_VISION=1
   VISION_MULTI_IMAGE=1
   VISION_EMBEDDING_CACHE_ENTRIES=8
@@ -276,7 +309,9 @@ elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
 fi
 if [[ $VISION_MULTI_IMAGE == 1 ]]; then
   [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
-  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES-$matched_release"
+  [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
+  [[ $PREFILL_KERNELS == stock ]] || die 'multi-vision requires PREFILL_KERNELS=stock'
+  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   select_variant vision-embeddings "-vision$VISION_EMBEDDING_CACHE_ENTRIES"
 fi
@@ -290,19 +325,45 @@ if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
     [[ $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
       die 'multi-vision with TARGET_HEAD_QUANTIZATION=bf12 requires dflash2-mxfp8 and Dari'
   fi
-  variant_suffix+="-bf12"
 elif [[ -n $variant_suffix ]]; then
   [[ $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
      ( $DFLASH_DRAFTER == dari || ( $recipe_variant == multi-vision && $attachment_drafter == 1 ) ) ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
-if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
-  extended_exporter=exporter-$matched_release-bf12
-elif [[ $recipe_variant == multi-vision ]]; then
-  [[ $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] || die 'multi-vision requires B12X_PROFILE=pinned and FP8 KV'
-  [[ $PREFILL_KERNELS == stock ]] || die "$recipe_variant requires PREFILL_KERNELS=stock"
-  extended_exporter=exporter-$matched_release-multi-vision
-  if [[ $attachment_drafter == 1 ]]; then extended_exporter+=-drafters; fi
+# These exist only in the newest exporters. Refuse them instead of pairing
+# that exporter with an older runtime.
+if [[ $release != "$latest_release" ]]; then
+  newest_only=
+  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+    newest_only='TARGET_HEAD_QUANTIZATION=bf12'
+  elif [[ $VISION_MULTI_IMAGE == 1 ]]; then
+    newest_only='VISION_MULTI_IMAGE=1'
+  elif [[ $attachment_drafter == 1 ]]; then
+    newest_only="DFLASH_DRAFTER=$DFLASH_DRAFTER"
+  fi
+  if [[ -n $newest_only && -n ${FLARE_VERSION:-} ]]; then
+    die "$newest_only requires Hyperflare $latest_release, but FLARE_VERSION selects $release; unset FLARE_VERSION or set it to $latest_release"
+  elif [[ -n $newest_only && $new_profile == 1 ]]; then
+    die "$newest_only requires Hyperflare $latest_release, which a custom binary does not select; unset IGNITION_BIN and FLARE_BIN, or set FLARE_VERSION=$latest_release with a custom FLARE_BIN"
+  elif [[ -n $newest_only ]]; then
+    die "$newest_only requires Hyperflare $latest_release, which builds only $newest_builds${DFLASH_ALPHA+; unset DFLASH_ALPHA}"
+  fi
+  unset newest_only
+fi
+# Every record of the newest release names it, so a core from another exporter
+# is never paired with its runtime. The 0.7.5 records keep their original names.
+release_suffix=
+if [[ $release == "$latest_release" ]]; then release_suffix="-$latest_release"; fi
+variant_suffix+=$release_suffix
+if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then variant_suffix+=-bf12; fi
+if [[ $release == "$latest_release" ]]; then
+  if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
+    extended_exporter=exporter-$latest_release-bf12
+  else
+    # Also builds the uncached and single-lane cores of this profile.
+    extended_exporter=exporter-$latest_release-multi-vision
+    if [[ $attachment_drafter == 1 ]]; then extended_exporter+=-drafters; fi
+  fi
 elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == agent-v[23] || -n $recipe_variant ]]; then
   [[ $FLARE_PROFILE == dflash2* && $B12X_PROFILE == pinned && $KV_CACHE_FORMAT == fp8 ]] ||
     die 'extended recipes require DFlash2 with B12X_PROFILE=pinned and FP8 KV'
@@ -314,8 +375,8 @@ elif [[ $unbound_layout == 0 || $PREFILL_KERNELS != stock || $DFLASH_DRAFTER == 
     extended_exporter+="-$PREFILL_KERNELS"
   fi
 fi
-[[ $attachment_drafter == 0 || $extended_exporter == exporter-$matched_release-multi-vision-drafters ]] ||
-  die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires the attachment-cache profile (the batch default or VISION_MULTI_IMAGE=1)"
+[[ $attachment_drafter == 0 || $extended_exporter == exporter-$latest_release-multi-vision-drafters ]] ||
+  die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires Hyperflare $latest_release on dflash2-mxfp8 without TARGET_HEAD_QUANTIZATION=bf12"
 case $FLARE_PROFILE in
   mtp)
     [[ $DFLASH_DRAFTER == radixark && $PREFILL_CHUNK_SIZE == 4096 && $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 &&
@@ -342,8 +403,8 @@ case $FLARE_PROFILE in
     if [[ $B12X_PROFILE != pinned ]]; then stem+="-b12x-$B12X_PROFILE"; fi
     if [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 1 ]]; then stem+="-deterministic"; fi
     if [[ $QWEN4_AUTO_VISION == 1 ]]; then
-      # A single-lane override drops automatic vision, not the requested target head.
-      export CORE_MARKER="$stem${TARGET_HEAD_QUANTIZATION:+-$TARGET_HEAD_QUANTIZATION}.path"
+      # A single-lane override drops automatic vision, not the release or the requested target head.
+      export CORE_MARKER="$stem$release_suffix${TARGET_HEAD_QUANTIZATION:+-$TARGET_HEAD_QUANTIZATION}.path"
       stem+="$variant_suffix"
     else
       export CORE_MARKER="$stem.path"

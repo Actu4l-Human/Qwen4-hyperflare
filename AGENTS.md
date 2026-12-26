@@ -4,7 +4,7 @@
 
 `Qwen4-hyperflare` prepares, locally signs, serves, and benchmarks **Qwen4-35B-A3B-Unbound-NVFP4** (and pinned alternative Qwen4 checkpoints/adapters) on a single **NVIDIA DGX Spark (GB10 / SM121, Ubuntu `aarch64`, Python 3.12)** using **NVIDIA Hyperflare** (`Ignition` for core export and native Rust `flare` for OpenAI-compatible serving on `127.0.0.1:8888/v1`).
 
-The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter and packed short-text prefill. The managed Ignition exporter and Flare runtime come from the same Hyperflare 0.7.11 revision. Ignition exports with `--no-gpu-kv-codec`. The patched Flare build includes stacked turn retention and an 8-entry scoped per-attachment vision embedding cache.
+The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pairs Unbound NVFP4 with the Dari Agent DFlash2 drafter and packed short-text prefill. `FLARE_VERSION` selects one Hyperflare release per managed launch, and that release builds the Ignition exporter, the Flare runtime and the core record. Unset, it resolves to 0.7.11 for the default Unbound `dflash2-mxfp8` family (Dari, Prexon or Psionic) and for `TARGET_HEAD_QUANTIZATION=bf12`, and to 0.7.5 for the older profiles and experiments. On the default profile, both tools come from the same Hyperflare 0.7.11 revision. The 0.7.11 exporters pass `--no-gpu-kv-codec`. The patched 0.7.11 Flare build includes stacked turn retention and an 8-entry scoped per-attachment vision embedding cache.
 
 ## Directory & File Map
 
@@ -13,7 +13,7 @@ The default profile (`dflash2-mxfp8`, `PARALLEL=8`, `DFLASH_IMAGE_SLOTS=2`) pair
 - `README.md` — operator documentation, serving profiles, media gateway usage, and Hyperflare vs. TensorFold comparisons.
 - `BENCHMARKS.md` — full GB10 experimental record and reproduction notes (preserve historical measurements).
 - `scripts/`
-  - `config.sh` — literal `.env` parser, allowlisted variable validation, target/drafter/profile resolution, and core marker naming.
+  - `config.sh` — literal `.env` parser, allowlisted variable validation, target/drafter/profile resolution, release resolution (exported as `QWEN4_RELEASE`), and core marker naming.
   - `prepare.sh` — checkpoint verification, view/adapter normalization, managed exporter selection, and Ignition core export.
   - `check-offline.sh` — CPU-only CI gate (`bash -n` across shell scripts, `unittest` discovery under `tools/`, and `tools/test_bench_stats.py`).
   - `check-recipe.py` — extracts and runs CPU numeric regressions against a patched `hyperflare-recipes` checkout.
@@ -74,6 +74,7 @@ There is no configured Python linter, formatter, or package build command; rely 
 
 - **Literal `.env` parsing:** `scripts/config.sh` parses `.env` as data, never sourcing it as shell code. Reject unknown keys and shell expansions (`~`, `$HOME`). Precedence is CLI flags > exported environment variables > `.env` > defaults.
 - **Pinned digests & patch hygiene:** Every downloaded binary (`flare`, `uv`, Rust sysroot), checkpoint shard, drafter, and patch digest is verified in `tools/qwen4_assets.py`, `tools/qwen4_setup.py`, and `scripts/qwen4_*.py`. Never disable SHA-256 verification, execute Python code from Hugging Face repositories, or modify raw snapshots in `$HF_CACHE/hub` (always publish normalized views under `$HF_CACHE/hyperflare-qwen4`).
-- **Core record separation:** Incompatible export geometries, drafters, target conversions, kernel profiles, or vision-cache modes must map to distinct `$STATE_DIR/core-*.path` markers so an incompatible signed core is never silently reused. Attachment-cache records also include the exporter release.
+- **Core record separation:** Incompatible export geometries, drafters, target conversions, kernel profiles, or vision-cache modes must map to distinct `$STATE_DIR/core-*.path` markers so an incompatible signed core is never silently reused. Every 0.7.11 record carries `-0.7.11`; 0.7.5 records keep their untagged names.
+- **One release per managed launch:** `scripts/config.sh` resolves the release once and exports it as `QWEN4_RELEASE`. The exporter, the runtime and the core record all derive from it. Never add a second place that chooses a version. `FLARE_VERSION` accepts `0.7.5` and `0.7.11`. It accepts `0.7.7` and `0.7.9` only with a custom `FLARE_BIN`, and the exporter then stays the 0.7.5 family. Reject any setting that the selected release cannot build. Never pair an exporter from one release with a managed runtime from another.
 - **Sandboxed media & client safety:** Media conversion workers (`image_worker.py`, `video_worker.py`, `pdf_worker.py`, `media_gateway.py`) drop privileges with `libseccomp` and process limits; inference clients ignore ambient proxy variables, refuse HTTP redirects, and never send API keys over non-loopback plaintext HTTP.
 - **State & secret hygiene:** Keep `STATE_DIR` (`0700`, contains private development signing key and trust store), `.env`, `flare.log`, and `work/` artifacts out of Git. Never fabricate benchmark numbers or alter historical runs in `BENCHMARKS.md`.

@@ -33,6 +33,9 @@ if [[ -n $extended_exporter ]]; then
   if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
     [[ -z ${IGNITION_BIN:-} ]] || die 'TARGET_HEAD_QUANTIZATION=bf12 selects a managed exporter; unset IGNITION_BIN'
   fi
+  if [[ $QWEN4_RELEASE == "$latest_release" ]]; then
+    [[ -z ${IGNITION_BIN:-} ]] || die "Hyperflare $latest_release exports use the managed exporter; unset IGNITION_BIN"
+  fi
 elif [[ $B12X_PROFILE != pinned ]]; then
   [[ -z ${IGNITION_BIN:-} ]] || die 'B12X_PROFILE selects a managed exporter; unset IGNITION_BIN'
   exporter="exporter-$B12X_PROFILE"
@@ -70,7 +73,7 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   elif [[ $FLARE_PROFILE == dflash2-head ]]; then
     export_cmd+=(--target-head-quantization mxfp8)
   fi
-  if [[ $exporter == exporter-$matched_release-* ]]; then
+  if [[ $exporter == exporter-$latest_release-* ]]; then
     export_cmd+=(--no-gpu-kv-codec)
   fi
   if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
@@ -224,7 +227,9 @@ unset HF_TOKEN HUGGING_FACE_HUB_TOKEN API_KEY SECOND_API_KEY TENSORFOLD_API_KEY
 if [[ -z ${IGNITION_BIN:-} ]]; then
   # Ignition keeps the development signer beside its config. Never borrow another
   # installation's signing key, kernel cache or configured checkpoint source.
-  "$launcher_python" -I - "$hub" "$STATE_DIR" "${matched_release//./}" > "$output.toml" <<'PY'
+  kernel_release=
+  if [[ $QWEN4_RELEASE == "$latest_release" ]]; then kernel_release=${latest_release//./}; fi
+  "$launcher_python" -I - "$hub" "$STATE_DIR" "$kernel_release" > "$output.toml" <<'PY'
 import json, os, sys
 from pathlib import Path
 hub, state, release = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
@@ -236,7 +241,9 @@ if os.environ['PREFILL_KERNELS'] != 'stock':
     kernels += '-' + os.environ['PREFILL_KERNELS']
 if os.environ['QWEN4_EXPERIMENT'] != 'stock':
     kernels += '-' + os.environ['QWEN4_EXPERIMENT']
-if os.environ['VISION_MULTI_IMAGE'] == '1':
+# Each exporter release tunes its own kernels. The 0.7.11 exporters share one
+# source tree, with or without the attachment cache.
+if release:
     kernels += f'-{release}-multi-vision'
 if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
@@ -262,7 +269,14 @@ PY
     *) unset QWEN4_PARALLEL_TOPK ;;
   esac
 fi
-log "Exporting $FLARE_PROFILE on GPU 0; first-time tuning and graph capture may take an hour or more."
+# Name the release that built the exporter; a custom runtime may declare another.
+exporter_note=
+if [[ -z ${IGNITION_BIN:-} ]]; then
+  exporter_release=0.7.5
+  if [[ $exporter == exporter-$latest_release-* ]]; then exporter_release=$latest_release; fi
+  exporter_note=" with the Hyperflare $exporter_release exporter"
+fi
+log "Exporting $FLARE_PROFILE$exporter_note on GPU 0; first-time tuning and graph capture may take an hour or more."
 "${export_cmd[@]}" | tee "$output"
 
 # Ignition prints the leased directory on stdout; it may also print a Hugging Face target.

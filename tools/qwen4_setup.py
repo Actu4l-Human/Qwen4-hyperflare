@@ -45,10 +45,10 @@ _VISION_PATCHES = {
     # Local: a required Qwen tool call starts at the call instead of after free prose.
     'hyperflare-qwen-required-tool-entry.patch': 'f983d30613edfc31630d8f06e5e64083905e427e9273a8031175dc636e36f6a4',
 }
+# One runtime per managed release: the stock 0.7.5 archive, and the patched source
+# build that serves every 0.7.11 core, with or without the attachment cache.
 RUNTIMES = {
     'runtime': ('flare', '0.7.5'),
-    'runtime-0.7.7': ('flare-0.7.7', '0.7.7'),
-    'runtime-0.7.9': ('flare-0.7.9', '0.7.9'),
     # The help text cannot tell patch sets apart; a new patch set needs a new directory.
     _VISION_RUNTIME: ('flare-0.7.11-vision', '0.7.11'),
 }
@@ -461,7 +461,7 @@ def ensure(root, component, *, offline):
             version = RUNTIMES[component][1]
             print(f'[setup] Downloading and verifying Flare {version} for Linux arm64...', flush=True)
             with tempfile.TemporaryDirectory(dir=root) as stage:
-                binary = install_flare(Path(stage), version=version)
+                binary = install_flare(Path(stage))
                 if subprocess.check_output([binary, '--version'], text=True, timeout=15).strip() != f'flare {version}':
                     raise RuntimeError('unexpected Flare version; refusing to install')
                 binary.parent.rename(target)
