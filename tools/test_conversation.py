@@ -285,6 +285,45 @@ class ConversationTest(unittest.TestCase):
                                    '--follow-up', 'Repeat it.'])
         self.assertEqual(self.requests, [])
 
+    def test_source_requests_focus_automatically_unless_disabled(self):
+        self.replies.extend([answer(), answer()])
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            path = Path(d) / 'billing.py'
+            path.write_text('def price():\n    return 1\nother = 9')
+            self.assertEqual(smart_client.main(['--source', str(path), 'Explain price.']), 0)
+            self.assertEqual(smart_client.main(['--source', str(path), '--focus', 'none', 'Explain price.']), 0)
+        focused, original = (r['messages'][-1]['content'] for r in self.requests)
+        self.assertLess(focused.index('other = 9'), focused.index('def price'))
+        self.assertLess(original.index('def price'), original.index('other = 9'))
+
+    def test_default_focus_follow_up_repeats_only_the_current_definition(self):
+        self.replies.extend([answer('noted'), answer('done')])
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            path = Path(d) / 'billing.py'
+            path.write_text('def price():\n    return 1\nother = 9')
+            result = smart_client.main(['--source', str(path), 'Explain price.', '--follow-up', 'Fix it.'])
+        self.assertEqual(result, 0)
+        latest = self.requests[1]['messages'][-1]['content']
+        self.assertIn('def price():\n    return 1', latest)
+        self.assertNotIn('other = 9', latest)
+
+    def test_ambiguous_default_focus_follow_up_keeps_the_plain_conversation(self):
+        self.replies.extend([answer('noted'), answer('done')])
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            path = Path(d) / 'a.py'
+            path.write_text('count = 1\ncount = 2')
+            result = smart_client.main(['--source', str(path), 'Explain count.', '--follow-up', 'Repeat it.'])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.requests[1]['messages'][-1], {'role': 'user', 'content': 'Repeat it.'})
+
+    def test_library_sources_focus_automatically_by_default(self):
+        self.replies.append(answer())
+        sources = {'demo.py': 'def inc(x):\n    return x\n\n# unrelated payload'}
+        _, selection = self.session.conversation().ask_sources(sources, 'explain inc')
+        self.assertEqual(selection.citations[-1], 'demo.py:1-2')
+        first = self.requests[0]['messages'][0]['content']
+        self.assertLess(first.index('unrelated payload'), first.index('def inc'))
+
     def test_cli_focus_does_not_resend_surrounding_files(self):
         self.replies.extend([answer('noted'), answer('done')])
         with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

@@ -71,7 +71,7 @@ class Conversation:
             raise client.ApiError('supply nonempty text or content parts; metadata requires text')
         return self._turn(content, None, options)
 
-    def ask_sources(self, sources, question, *, focus=None, excerpt_only=False, budget=12000, embed=None, **options):
+    def ask_sources(self, sources, question, *, focus='auto', excerpt_only=False, budget=12000, embed=None, **options):
         """Return (reply, selection); excerpt_only repeats only a current, cited edit target."""
         messages, selection = self._session.append_sources([], sources, question, focus=focus,
                                                           excerpt_only=excerpt_only, budget=budget, embed=embed)

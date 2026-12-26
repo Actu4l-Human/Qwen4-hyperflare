@@ -89,8 +89,11 @@ class Session:
             self._documents = DocumentSession()
         return self._documents.append(messages, data, question, pages=pages, mode=mode)
 
-    def append_sources(self, messages, sources, question, *, budget=12000, embed=None, focus=None, excerpt_only=False):
-        """Place a cited edit target last, or append just its current text on a follow-up."""
+    def append_sources(self, messages, sources, question, *, budget=12000, embed=None, focus='auto', excerpt_only=False):
+        """Place a cited edit target last, or append just its current text on a follow-up.
+
+        The default focus='auto' moves one unambiguous named definition last and otherwise keeps normal
+        selection; focus=None keeps the original order."""
         from context_select import focused_excerpt, select
         if excerpt_only:
             result = focused_excerpt(sources, question, focus)
@@ -312,8 +315,9 @@ def main(argv=None):
     media = p.add_mutually_exclusive_group()
     media_input.add_arguments(p, media)
     media.add_argument('--source', type=Path, action='append', help='explicitly selected local code or text; repeat for multiple sources')
-    p.add_argument('--focus', metavar='auto|PATH:FIRST-LAST',
-                   help='put a current --source excerpt last; repeat just that excerpt on follow-ups')
+    p.add_argument('--focus', metavar='auto|none|PATH:FIRST-LAST',
+                   help='put a current --source excerpt last and repeat just that excerpt on follow-ups; '
+                        'default auto when --source is given, falling back to normal selection; none keeps the order')
     p.add_argument('--context-budget', type=int, help='retrieval character target; uncertain results may use the entire source')
     p.add_argument('--embedding-model', type=Path, help='verified local MiniLM directory')
     p.add_argument('--ocr', choices=('en', 'ru'), help='extract the transcript of --image before answering')
@@ -324,6 +328,11 @@ def main(argv=None):
         raise client.ApiError('point API_URL directly at a loopback server')
     if args.focus is not None and not args.source:
         p.error('--focus requires --source')
+    default_focus = args.source and args.focus is None
+    if default_focus:
+        args.focus = 'auto'
+    elif args.focus == 'none':
+        args.focus = None
     if any(not text.strip() for text in args.follow_up):
         p.error('--follow-up needs a nonempty question')
     if (args.ocr and not args.image) or (args.ocr_engine and not args.ocr):
@@ -393,8 +402,14 @@ def main(argv=None):
         system, = files([args.system_file]).values()
     sources = None
     if args.source:
-        from context_select import files
+        from context_select import files, focused_excerpt
         sources = files(args.source)
+        if default_focus and args.follow_up:
+            # Only an explicit --focus auto refuses an ambiguous follow-up sequence; the default keeps the order.
+            try:
+                focused_excerpt(sources, args.question, 'auto')
+            except client.ApiError:
+                args.focus = None
     elif args.pdf:
         messages = session.append_pdf([], media_input.read_local(args.pdf, media_input.LIMITS['pdf']),
                                       args.question, pages=args.pages, mode=args.pdf_mode or 'auto')
