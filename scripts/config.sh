@@ -315,12 +315,20 @@ if [[ $extra_drafter == 1 ]]; then
     die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires Unbound dflash2-mxfp8 without TARGET_HEAD_QUANTIZATION=bf12 or another exporter variant"
 fi
 extended_exporter=exporter-$release-$exporter_variant
+# Alternate targets and every patch stack beyond the default were qualified with DFlash2 only.
+if [[ $unbound_layout == 0 || $DFLASH_DRAFTER == agent-v[23] || $exporter_variant != multi-vision ]]; then
+  [[ $FLARE_PROFILE == dflash2* ]] ||
+    die 'alternate targets, agent-v2, agent-v3 and the other exporter variants require a DFlash2 profile'
+fi
 case $FLARE_PROFILE in
   mtp)
     [[ $DFLASH_DRAFTER == radixark && $PREFILL_CHUNK_SIZE == 4096 && $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 &&
        $batch_packed == 0 && $KV_CACHE_FORMAT == fp8 ]] ||
       die 'alternate drafters, prefill, KV and deterministic MoE options require a DFlash2 profile'
-    export CORE_MARKER="$STATE_DIR/core$release_suffix.path" ;;
+    stem="$STATE_DIR/core"
+    if [[ $QWEN4_TARGET != unbound ]]; then stem+="-$QWEN4_TARGET-$PLE_DTYPE"; fi
+    export CORE_MARKER="$stem$release_suffix.path"
+    unset stem ;;
   dflash2|dflash2-head|dflash2-mxfp8|tether-mxfp8)
     if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
       [[ $DFLASH_DRAFTER == radixark && $batch_packed == 0 && $KV_CACHE_FORMAT == fp8 ]] ||
