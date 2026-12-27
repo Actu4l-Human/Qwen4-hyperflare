@@ -33,7 +33,7 @@ RUNTIMES = {f'runtime-{release}-vision': (runtime_dir(release), release) for rel
 # so a changed stack needs a new variant name.
 _BASE = ('patches/hyperflare-qwen4-079-base.patch', 'patches/hyperflare-qwen4-079-multi-vision.patch')
 DSPINE2_PATCH = 'patches/hyperflare-qwen4-dspine2.patch'
-DSPINE2_PATCH_SHA256 = '149d0819e02789cd283bd9c86bf186e80fefce03ed3f3691fbaacb82dc767d08'
+DSPINE2_PATCH_SHA256 = 'c00958fc5d18ce0c8586a82236cda6f140f65b9c75345be2a4c635dc9ae9759e'
 VARIANTS = {
     # Every profile, pinned drafter and FP8- or NVFP4-table target, with or without the attachment cache.
     'multi-vision': _BASE,

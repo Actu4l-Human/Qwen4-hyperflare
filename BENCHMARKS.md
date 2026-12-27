@@ -1138,7 +1138,51 @@ A verification step costs more with DSpine2. On the greedy mix, steps took 11.0 
 
 Quality used the 36 pinned public probes (GSM8K, MATH-500 and IFEval) with one greedy pass and four sampled seeds per server. Dari scored 31 and 31 greedy and 120 and 122 of 144 sampled. DSpine2 scored 29 and 29 greedy and 122 and 128 sampled, for 304 vs 308 of 360 overall. Greedy replies are not reproducible at eight lanes even on the same core: the two Dari visits gave identical replies on 36 of 90 prompts, and Dari vs DSpine2 agreed on 34–42 of 90. The two greedy misses are within that variation. A target-only control was not possible because these cores contain no non-speculative decode graphs.
 
-Keep Dari as the default. DSpine2 pays off only for concurrent agent work. The likely next lever is the draft's per-step cost, especially the full-vocabulary pass over the 248,320-row head that runs on every round. Receipts are in the ignored `work/dspine2-port/ab/` directory, and `work/dspine2-port/compare_ab.py` reprints the table.
+The receipts for this first comparison are in the ignored `work/dspine2-port/ab-v8/` directory.
+
+### Cutting the DSpine2 step cost
+
+An Nsight Systems trace of single-stream decode, with CUDA graph nodes traced, showed where the extra time went. A DSpine2 round took 38.9 ms against Dari's 32.3 ms. The draft phase took about 8.7 ms, against about 2.8 ms for Dari:
+
+- The full-vocabulary candidate pass over the MXFP8 head took 2.2 ms.
+- FP8 matrix multiplies through `torch._scaled_mm` took 4.2 ms, at about 150 GB/s.
+- BF16 matrix multiplies on an old cutlass path took 0.8 ms.
+- The causal tail re-read its weights on all seven steps.
+
+These changes are kept:
+
+- **NVFP4 candidate pass.** The 1,024-candidate pass uses one NVFP4 copy of the shared head, read with the same kernel as Dari's draft head. Tail scoring, and therefore the sampled distribution, stays on the MXFP8 head. On real checkpoint weights the NVFP4 shortlist kept every MXFP8 top-16 token.
+- **MXFP8 draft weights on Hyperflare's GEMV kernels.** These replace row-wise FP8 and BF16. Given the same predecessor tokens, top-1 agreement with a BF16 reference was 40 of 56, against 41 of 56 for the previous core.
+- **Tail split.** The tail's hidden-state half is projected once per round rather than seven times, which saves 104 MB of weight reads per round.
+- **Shared boundary weights.** The GDN boundary projections reuse prefixes of the draft's weights, which saves 40 MB of storage.
+
+Two changes were tried and dropped:
+
+- **NVFP4 for the whole draft body.** It cut the standalone step to 3.9 ms but halved agreement, to 21 of 56.
+- **Flare's adaptive verification for DSpine2.** On the same core it lowered acceptance at eight lanes (cold mix 3.69 vs 4.02 tokens per step) and did not change wall time.
+
+Per-round costs, now that the draft weights are read at close to memory bandwidth:
+
+| Single stream, per round | Dari | DSpine2 before | DSpine2 now |
+|---|---:|---:|---:|
+| Draft phase | ≈2.8 ms | ≈8.7 ms | ≈5 ms |
+| Round (fixed 3 × 512-token requests) | 32.4 ms | 38.9 ms | 34.9 ms |
+
+About 612 MB of draft weights are read per step, so about 2.5 ms of the draft phase is the memory floor for these formats. DSpine2 also verifies all 8 tokens per row, while Dari's adaptive verification packs fewer, which costs about 1.3 ms more target time per round at one lane.
+
+The final comparison ran three fresh servers per arm, alternating, with the optimized core. Single stream means the same 90 cold-mix requests sent one at a time. The other rows use eight concurrent requests.
+
+| Panel | Dari tok/step | DSpine2 tok/step | Dari tok/s | DSpine2 tok/s | Change |
+|---|---:|---:|---:|---:|---:|
+| Cold mix, single stream, greedy | 3.595 | 3.998 | 106.7 | 103.9 | −2.6% |
+| Cold mix, single stream, sampled | 3.654 | 3.956 | 108.0 | 103.9 | −3.8% |
+| Cold mix, 8 lanes, greedy | 3.520 | 3.931 | 320.6 | 308.7 | −3.7% |
+| Cold mix, 8 lanes, sampled | 3.443 | 3.956 | 302.9 | 303.6 | +0.2% |
+| Agent turns, 8 lanes, sampled | 4.174 | 5.737 | 138.0 | 150.6 | +9.1% |
+
+`tools/bench.py` (six seeds per arm) gave code decode 116.8 vs 111.6 tok/s (−4.5%, previously −7.2%), chat 75.9 vs 75.6 (previously −8.4%), and 50K prefill 6,872 vs 6,745 tok/s (−1.8%).
+
+The optimizations moved DSpine2 from clearly slower to roughly even on single stream and the cold mix, but it still does not beat Dari there. Keep Dari as the default, and use DSpine2 for concurrent agent work. Further gains need fewer draft weight bytes, which costs acceptance in the formats tried. The profile, every attempt and the micro-benchmark commands are in the ignored `work/dspine2-port/PERF.md`. The final receipts are in `work/dspine2-port/final/`, and `work/dspine2-port/compare_ab.py work/dspine2-port/final` reprints the table. These measurements used the optimized core served with Flare's `--no-mtp-adaptive-verification`, which matches the fixed-width export in the patch.
 
 ## New experiments on the eight-lane control
 

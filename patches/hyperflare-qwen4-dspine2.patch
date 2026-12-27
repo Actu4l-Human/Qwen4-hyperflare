@@ -587,10 +587,10 @@ index 0000000..47c4abe
 +    return dispatch
 diff --git a/hyperflare_recipes/components/dspine2/checkpoint.py b/hyperflare_recipes/components/dspine2/checkpoint.py
 new file mode 100644
-index 0000000..a05ad94
+index 0000000..e79f8b2
 --- /dev/null
 +++ b/hyperflare_recipes/components/dspine2/checkpoint.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +# SPDX-License-Identifier: Apache-2.0
 +
 +"""Load the pinned DSpine2 draft checkpoint without executing model-repo code."""
@@ -632,6 +632,7 @@ index 0000000..a05ad94
 +    *,
 +    device: torch.device | str | None = None,
 +    use_fp8: bool | None = None,
++    pack_mxfp8: bool = False,
 +    max_bs: int = 32,
 +    proposal_path: Literal["stock", "exact"] = "stock",
 +    tail_overlap: bool = False,
@@ -652,6 +653,7 @@ index 0000000..a05ad94
 +        lm_head_weight,
 +        device=torch.device(device) if device is not None else embed_weight.device,
 +        use_fp8=use_fp8,
++        pack_mxfp8=pack_mxfp8,
 +        max_bs=max_bs,
 +        proposal_path=proposal_path,
 +        tail_overlap=tail_overlap,
@@ -1067,10 +1069,10 @@ index 0000000..67d5b13
 +    return shapes
 diff --git a/hyperflare_recipes/components/dspine2/kernels.py b/hyperflare_recipes/components/dspine2/kernels.py
 new file mode 100644
-index 0000000..1d775ce
+index 0000000..6ba3f6d
 --- /dev/null
 +++ b/hyperflare_recipes/components/dspine2/kernels.py
-@@ -0,0 +1,1597 @@
+@@ -0,0 +1,1601 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Tencent. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +# Adapted for Hyperflare from Tencent/DSpine bf22f17.
@@ -1089,6 +1091,7 @@ index 0000000..1d775ce
 +import triton.language as tl
 +
 +from ._launch import kernel_out
++from .linear import PackedDraftLinear
 +
 +@triton.jit
 +def _per_token_quant_fp8_triton_kernel(
@@ -1182,13 +1185,16 @@ index 0000000..1d775ce
 +
 +def linear_fp8_or_bf16(
 +    x_bf16: Optional[torch.Tensor],
-+    w: FP8LinearWeight,
++    w: FP8LinearWeight | PackedDraftLinear,
 +    *,
 +    x_fp8: Optional[torch.Tensor] = None,
 +    x_scale: Optional[torch.Tensor] = None,
 +    scratch_fp8: Optional[torch.Tensor] = None,
 +    scratch_scale: Optional[torch.Tensor] = None,
 +) -> torch.Tensor:
++    if isinstance(w, PackedDraftLinear):
++        assert x_bf16 is not None
++        return w(x_bf16)
 +    if not w.use_fp8:
 +        assert x_bf16 is not None and w.w_bf16 is not None
 +        return F.linear(x_bf16, w.w_bf16)
@@ -2668,12 +2674,66 @@ index 0000000..1d775ce
 +        (('WRITE_FP8',), ('u_fp8_ptr', 'u_sc_ptr')),
 +    ),
 +)
+diff --git a/hyperflare_recipes/components/dspine2/linear.py b/hyperflare_recipes/components/dspine2/linear.py
+new file mode 100644
+index 0000000..3c3b685
+--- /dev/null
++++ b/hyperflare_recipes/components/dspine2/linear.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""A16 projections over immutable blockscaled DSpine2 weights."""
++
++from dataclasses import replace
++
++import torch
++from b12x.gemm.blockscaled import MXFP8LinearWeight
++from b12x.quantization.mxfp8 import dense_rows_from_bases, dense_scale_storage
++
++from hyperflare_recipes.components.linear import QuantizedProjection
++from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
++
++
++class PackedDraftLinear:
++    def __init__(self, source: torch.Tensor | MXFP8LinearWeight, rows_per_request: int):
++        self.weight = source if isinstance(source, MXFP8LinearWeight) else mxfp8_draft_head(source.contiguous())
++        self.rows_per_request = rows_per_request
++        self.projections: dict[int, QuantizedProjection] = {}
++
++    def output_prefix(self, width: int, rows_per_request: int):
++        packed = self.weight.weight
++        prefix = dense_rows_from_bases(
++            packed.values[:width], packed.scale_rows[:, :width].view(torch.uint8),
++            dense_scale_storage(packed.scale_mma)[:, :width // 128],
++        )
++        return PackedDraftLinear(replace(self.weight, weight=prefix, out_features=width), rows_per_request)
++
++    def tensors(self) -> dict[str, torch.Tensor]:
++        weight = self.weight.weight
++        return {"values": weight.values, "scale_rows": weight.scale_rows, "scale_mma": weight.scale_mma}
++
++    def prepare(self, requests, *, name, session, workspace, config=None):
++        rows = requests * self.rows_per_request
++        if rows in self.projections:
++            return
++        weight = self.weight
++        lhs = weight.weight.values.new_empty((rows, weight.in_features), dtype=torch.bfloat16)
++        out = lhs.new_empty((rows, weight.out_features))
++        self.projections[rows] = QuantizedProjection(
++            lhs, weight, out, activation_mode="a16", session=session, name=name, workspace=workspace,
++            plan_override=None if config is None else config.to_dict(),
++        ).functional(session=session)
++
++    def __call__(self, source):
++        rows = source.reshape(-1, self.weight.in_features).contiguous()
++        output = self.projections[rows.shape[0]](rows)
++        return output.view(*source.shape[:-1], self.weight.out_features)
 diff --git a/hyperflare_recipes/components/dspine2/model.py b/hyperflare_recipes/components/dspine2/model.py
 new file mode 100644
-index 0000000..ba465af
+index 0000000..0f011c0
 --- /dev/null
 +++ b/hyperflare_recipes/components/dspine2/model.py
-@@ -0,0 +1,2244 @@
+@@ -0,0 +1,2283 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Tencent. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +# Adapted for Hyperflare from Tencent/DSpine bf22f17.
@@ -2688,7 +2748,10 @@ index 0000000..ba465af
 +import torch
 +import torch.nn as nn
 +import torch.nn.functional as F
++from b12x.gemm.blockscaled import BlockscaledConfig
 +import triton
++
++from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 +
 +from . import parallel_tail as pt
 +from .config import Qwen4DSpine2Config
@@ -2712,6 +2775,7 @@ index 0000000..ba465af
 +    linear_fp8_or_bf16,
 +    max_qsa_split_rows,
 +)
++from .linear import PackedDraftLinear
 +from .tail_and_commit import (
 +    _add_and_rmsnorm_fp8_out,
 +    _cand_argmax_out,
@@ -2722,6 +2786,7 @@ index 0000000..ba465af
 +    _qsp_rms_writeback_ctx_rmsnorm_out,
 +    _qsp_top16_gather_emb_and_norm_fp8_out,
 +    _reduce_tile_argmax_out,
++    _tail_mxfp8_gate_up_out,
 +    _tail_single_e_prep_fp8_out,
 +)
 +
@@ -2740,10 +2805,18 @@ index 0000000..ba465af
 +
 +
 +def _residual_addmm(
-+    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
++    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor | PackedDraftLinear
 +) -> torch.Tensor:
 +    """Add a row-specific residual without using it as a 1-D linear bias."""
++    if isinstance(weight, PackedDraftLinear):
++        return residual + weight(x)
 +    return torch.addmm(residual, x, weight)
++
++
++def _grouped_linear(source, weight):
++    if isinstance(weight, tuple):
++        return torch.stack([w(source[i]) for i, w in enumerate(weight)])
++    return torch.bmm(source, weight)
 +
 +
 +@dataclass
@@ -3157,6 +3230,7 @@ index 0000000..ba465af
 +        *,
 +        device: Optional[torch.device] = None,
 +        use_fp8: Optional[bool] = None,
++        pack_mxfp8: bool = False,
 +        max_bs: int = 32,
 +        proposal_path: Literal["stock", "exact"] = "stock",
 +        tail_overlap: bool = False,
@@ -3204,7 +3278,23 @@ index 0000000..ba465af
 +        hk0, hk1 = 0, self._local_k_heads
 +
 +        fp8_requested = cfg.use_fp8_weights if use_fp8 is None else use_fp8
-+        self.use_fp8 = do_fp8 = bool(fp8_requested and _supports_fp8_mm(dev))
++        self.use_fp8 = do_fp8 = bool(not pack_mxfp8 and fp8_requested and _supports_fp8_mm(dev))
++        self._blockscaled_linears: list[PackedDraftLinear] = []
++        body_rows = cfg.num_proposals
++        side_rows = body_rows - 1
++
++        def pack(w, rows=body_rows, *, legacy_fp8=do_fp8):
++            if not pack_mxfp8:
++                return FP8LinearWeight.from_bf16(w, use_fp8=legacy_fp8)
++            linear = PackedDraftLinear(w, rows)
++            self._blockscaled_linears.append(linear)
++            return linear
++
++        def pack_transposed(w, rows):
++            if pack_mxfp8:
++                return pack(w, rows)
++            return w.t().contiguous()
++
 +        sd = {k: _to_device(v, dev) for k, v in self._raw_state.items()}
 +
 +        self.device = dev
@@ -3238,9 +3328,7 @@ index 0000000..ba465af
 +            if lm_core_bf.shape != (cfg.qsp_core_k, cfg.hidden_size):
 +                raise ValueError(f"Shared DSpine2 core weight has incompatible shape {tuple(lm_core_bf.shape)}")
 +            lm_core_bf = lm_core_bf.to(device=dev, dtype=torch.bfloat16)
-+        self.lm_core_pack = FP8LinearWeight.from_bf16(
-+            lm_core_bf, use_fp8=do_fp8 and self.readout is None
-+        )
++        self.lm_core_pack = pack(lm_core_bf, side_rows, legacy_fp8=do_fp8 and self.readout is None)
 +        del lm_core_bf
 +        self.emb_core_bf = self.embed_w.index_select(0, self.core_ids).contiguous()
 +
@@ -3248,10 +3336,8 @@ index 0000000..ba465af
 +        self.aux_norm_w5 = torch.stack(
 +            [sd[f"aux_fusion.norms.{i}.weight"] for i in range(5)], dim=0
 +        ).contiguous()
-+        self.aux_down = FP8LinearWeight.from_bf16(
-+            sd["aux_fusion.down.weight"], use_fp8=do_fp8
-+        )
-+        self.aux_up_w_t = sd["aux_fusion.up.weight"].to(torch.bfloat16).t().contiguous()
++        self.aux_down = pack(sd["aux_fusion.down.weight"], 1)
++        self.aux_up_w_t = pack_transposed(sd["aux_fusion.up.weight"], 1)
 +
 +        self.mtp_ew = sd["mtp_slot0.enorm.weight"].to(torch.bfloat16).contiguous()
 +        self.mtp_hw = sd["mtp_slot0.hnorm.weight"].to(torch.bfloat16).contiguous()
@@ -3259,22 +3345,17 @@ index 0000000..ba465af
 +            sd["mtp_slot0.eh_proj.weight"].float()
 +            * sd["mtp_slot0.gate"].float()[:, None]
 +        )
-+        self.mtp_eh = FP8LinearWeight.from_bf16(
-+            mtp_eh_gated.to(torch.bfloat16), use_fp8=do_fp8
-+        )
++        self.mtp_eh = pack(mtp_eh_gated.to(torch.bfloat16), 1)
 +
 +        self.si_ew = sd["slot_init.enorm.weight"].to(torch.bfloat16).contiguous()
 +        self.si_hw = sd["slot_init.hnorm.weight"].to(torch.bfloat16).contiguous()
-+        self.si_down = FP8LinearWeight.from_bf16(
-+            sd["slot_init.down.weight"], use_fp8=do_fp8
-+        )
-+        self.si_up = sd["slot_init.up"].to(torch.bfloat16).contiguous()
++        self.si_down = pack(sd["slot_init.down.weight"], 1)
++        si_up = sd["slot_init.up"].to(torch.bfloat16)
++        self.si_up = tuple(pack(w.t(), 1) for w in si_up) if pack_mxfp8 else si_up.contiguous()
 +        self.si_embed = sd["slot_init.slot_embed"].to(torch.bfloat16).contiguous()
 +
 +        if cfg.use_per_layer_ctx_inject:
-+            self.ctx_proj: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
-+                sd["context_proj.weight"], use_fp8=do_fp8
-+            )
++            self.ctx_proj = pack(sd["context_proj.weight"], 1)
 +            self.ctx_norm_w: Optional[torch.Tensor] = (
 +                sd["context_norm.weight"].to(torch.bfloat16).contiguous()
 +            )
@@ -3290,10 +3371,8 @@ index 0000000..ba465af
 +                    sd[f"layers.{li}.ctx_inject_proj.weight"].float()
 +                    * sd[f"layers.{li}.ctx_inject_gate"].float()[:, None]
 +                )
-+                w_ci_list.append(w_ci.to(torch.bfloat16).t().contiguous())
-+            self.w_ctx_inject_5_t: Optional[torch.Tensor] = torch.stack(
-+                w_ci_list, dim=0
-+            ).contiguous()
++                w_ci_list.append(pack_transposed(w_ci.to(torch.bfloat16), 1))
++            self.w_ctx_inject_5_t = tuple(w_ci_list) if pack_mxfp8 else torch.stack(w_ci_list)
 +        else:
 +            self.ctx_proj = None
 +            self.ctx_norm_w = None
@@ -3310,6 +3389,9 @@ index 0000000..ba465af
 +        self.rope_inv_freq = inv_freq.contiguous()
 +
 +        # 2. Pack 5 Decoder Layers (`QSA` + Pre-Folded Static-Gated `CLSM GDN` + `DenseSwiGLU`)
++        reuse_boundary = (pack_mxfp8 and dev.type == "cuda"
++                          and (props.major, props.minor) == (12, 1) and max_bs <= 8)
++        self._gdn_boundary_linears: dict[int, PackedDraftLinear] = {}
 +        self.layers_pack: List[dict] = []
 +        gdn_bnd_cat_map: Dict[int, List[torch.Tensor]] = {}
 +        gdn_bnd_col_cursor: Dict[int, int] = {}
@@ -3371,25 +3453,26 @@ index 0000000..ba465af
 +
 +                bnd_off = gdn_bnd_col_cursor.get(gl_int, 0)
 +                if g_mode == "readonly":
-+                    w_qz = torch.cat((gq_tp, gz_tp), dim=0).contiguous()
-+                    gdn_bnd_cat_map.setdefault(gl_int, []).append(gq_tp)
-+                    gdn_bnd_col_cursor[gl_int] = bnd_off + gq_tp.shape[0]
++                    w_qz = torch.cat((gq_tp, gz_tp), dim=0)
++                    if not reuse_boundary:
++                        gdn_bnd_cat_map.setdefault(gl_int, []).append(gq_tp)
++                        gdn_bnd_col_cursor[gl_int] = bnd_off + gq_tp.shape[0]
 +                    gdn_d = {
 +                        "mode": "readonly",
 +                        "target_lid": gl_int,
 +                        "bnd_col_off": bnd_off,
-+                        "w_qz": FP8LinearWeight.from_bf16(w_qz, use_fp8=do_fp8),
++                        "w_qz": pack(w_qz),
 +                        "conv_w": conv_q_tp,
 +                        "norm_w": sd[f"{gp}.norm.weight"]
 +                        .to(torch.bfloat16)
 +                        .contiguous(),
-+                        "out_proj": FP8LinearWeight.from_bf16(
-+                            gout_tp_scaled, use_fp8=do_fp8
-+                        ),
++                        "out_proj": pack(gout_tp_scaled),
 +                        "dummy_f32": torch.zeros(
 +                            (self._local_v_heads,), device=dev, dtype=torch.float32
 +                        ),
 +                    }
++                    if reuse_boundary:
++                        self._gdn_boundary_linears[li] = gdn_d["w_qz"].output_prefix(gq_tp.shape[0], 3)
 +                else:
 +                    kv_full = sd[f"{gp}.kv_proj.weight"]
 +                    gk_tp = kv_full[hk0 * 128 : hk1 * 128, :]
@@ -3413,9 +3496,10 @@ index 0000000..ba465af
 +                        w_qkvzab = torch.cat(
 +                            (gq_tp, gkv_tp, gz_tp, ga_tp, gb_tp), dim=0
 +                        ).contiguous()
-+                    w_qkv_bnd = torch.cat((gq_tp, gkv_tp), dim=0).contiguous()
-+                    gdn_bnd_cat_map.setdefault(gl_int, []).append(w_qkv_bnd)
-+                    gdn_bnd_col_cursor[gl_int] = bnd_off + w_qkv_bnd.shape[0]
++                    boundary_width = gq_tp.shape[0] + gkv_tp.shape[0]
++                    if not reuse_boundary:
++                        gdn_bnd_cat_map.setdefault(gl_int, []).append(torch.cat((gq_tp, gkv_tp), dim=0))
++                        gdn_bnd_col_cursor[gl_int] = bnd_off + boundary_width
 +
 +                    ckv_full = sd[f"{gp}.conv_kv_weight"]
 +                    conv_qkv = torch.cat(
@@ -3431,33 +3515,22 @@ index 0000000..ba465af
 +                        "target_lid": gl_int,
 +                        "bnd_col_off": bnd_off,
 +                        "qkvzab_cols": w_qkvzab.shape[0],
-+                        "w_qkvzab": FP8LinearWeight.from_bf16(w_qkvzab, use_fp8=do_fp8),
++                        "w_qkvzab": pack(w_qkvzab),
 +                        "conv_w": conv_qkv.to(torch.bfloat16).contiguous(),
 +                        "dt_bias": sd[f"{gp}.dt_bias"].float()[hv0:hv1].contiguous(),
 +                        "A_log": sd[f"{gp}.A_log"].float()[hv0:hv1].contiguous(),
 +                        "norm_w": sd[f"{gp}.norm.weight"]
 +                        .to(torch.bfloat16)
 +                        .contiguous(),
-+                        "out_proj": FP8LinearWeight.from_bf16(
-+                            gout_tp_scaled, use_fp8=do_fp8
-+                        ),
++                        "out_proj": pack(gout_tp_scaled),
 +                    }
++                    if reuse_boundary:
++                        self._gdn_boundary_linears[li] = gdn_d["w_qkvzab"].output_prefix(boundary_width, 3)
 +
-+            oadapt_down = (
-+                sd[f"{p}.qsa_reader.o_adapt_down.weight"]
-+                .to(torch.bfloat16)
-+                .contiguous()
-+                if cfg.qsa_use_qo_adapter
-+                else None
-+            )
-+            oadapt_up_t = (
-+                sd[f"{p}.qsa_reader.o_adapt_up.weight"]
-+                .to(torch.bfloat16)
-+                .t()
-+                .contiguous()
-+                if cfg.qsa_use_qo_adapter
-+                else None
-+            )
++            oadapt_down = (pack(sd[f"{p}.qsa_reader.o_adapt_down.weight"], legacy_fp8=False)
++                           if cfg.qsa_use_qo_adapter else None)
++            oadapt_up_t = (pack_transposed(sd[f"{p}.qsa_reader.o_adapt_up.weight"], body_rows)
++                           if cfg.qsa_use_qo_adapter else None)
 +
 +            self.layers_pack.append(
 +                {
@@ -3471,17 +3544,13 @@ index 0000000..ba465af
 +                    "attn_conv_base": sd[f"{p}.attn_conv.base_kernel"]
 +                    .to(torch.bfloat16)
 +                    .contiguous(),
-+                    "attn_conv_proj": sd[f"{p}.attn_conv.kernel_projection.weight"]
-+                    .to(torch.bfloat16)
-+                    .contiguous(),
++                    "attn_conv_proj": pack(sd[f"{p}.attn_conv.kernel_projection.weight"], legacy_fp8=False),
 +                    "mlp_conv_base": sd[f"{p}.mlp_conv.base_kernel"]
 +                    .to(torch.bfloat16)
 +                    .contiguous(),
-+                    "mlp_conv_proj": sd[f"{p}.mlp_conv.kernel_projection.weight"]
-+                    .to(torch.bfloat16)
-+                    .contiguous(),
-+                    "qsa_w_qkv": FP8LinearWeight.from_bf16(w_qkv, use_fp8=do_fp8),
-+                    "qsa_o_proj": FP8LinearWeight.from_bf16(o_proj_tp, use_fp8=do_fp8),
++                    "mlp_conv_proj": pack(sd[f"{p}.mlp_conv.kernel_projection.weight"], legacy_fp8=False),
++                    "qsa_w_qkv": pack(w_qkv),
++                    "qsa_o_proj": pack(o_proj_tp),
 +                    "qsa_q_norm_1p": q_norm_1p,
 +                    "qsa_k_norm_1p": k_norm_1p,
 +                    "qsa_q_scale_1p": q_scale_1p,
@@ -3489,17 +3558,13 @@ index 0000000..ba465af
 +                    "qsa_oadapt_down": oadapt_down,
 +                    "qsa_oadapt_up_t": oadapt_up_t,
 +                    "gdn": gdn_d,
-+                    "mlp_w_gu": FP8LinearWeight.from_bf16(w_gu, use_fp8=do_fp8),
-+                    "mlp_down": FP8LinearWeight.from_bf16(
-+                        sd[f"{p}.mlp.down_proj.weight"], use_fp8=do_fp8
-+                    ),
++                    "mlp_w_gu": pack(w_gu),
++                    "mlp_down": pack(sd[f"{p}.mlp.down_proj.weight"]),
 +                }
 +            )
 +
-+        self.gdn_bnd_packs: Dict[int, FP8LinearWeight] = {
-+            gl_k: FP8LinearWeight.from_bf16(
-+                torch.cat(ws_list, dim=0).contiguous(), use_fp8=do_fp8
-+            )
++        self.gdn_bnd_packs = {
++            gl_k: pack(torch.cat(ws_list, dim=0), 3)
 +            for gl_k, ws_list in gdn_bnd_cat_map.items()
 +        }
 +        self.final_norm_w = sd["norm.weight"].to(torch.bfloat16).contiguous()
@@ -3530,15 +3595,8 @@ index 0000000..ba465af
 +        }
 +        self.qsp_hops: List[dict] = []
 +        if cfg.enable_qsp_bridge and len(self.hop_layers) > 0:
-+            w_q_spine = FP8LinearWeight.from_bf16(
-+                sd["bridge.pfx_q.weight"].contiguous(), use_fp8=do_fp8
-+            )
-+            w_kv_spine = FP8LinearWeight.from_bf16(
-+                torch.cat(
-+                    (sd["bridge.pfx_k.weight"], sd["bridge.pfx_v.weight"]), dim=0
-+                ).contiguous(),
-+                use_fp8=do_fp8,
-+            )
++            w_q_spine = pack(sd["bridge.pfx_q.weight"])
++            w_kv_spine = pack(torch.cat((sd["bridge.pfx_k.weight"], sd["bridge.pfx_v.weight"])))
 +            for hop in range(len(self.hop_layers)):
 +                w_rgd = torch.cat(
 +                    (
@@ -3555,18 +3613,15 @@ index 0000000..ba465af
 +                )
 +                w_sc_v = float(sd["bridge.write_scales"][hop].float().item())
 +                res_sc_v = float(sd["bridge.read_res_scales"][hop].float().item())
-+                read_up_scaled_t = (
-+                    (sd[f"bridge.read_up.{hop}.weight"].float() * res_sc_v)
-+                    .to(torch.bfloat16)
-+                    .t()
-+                    .contiguous()
++                read_up_scaled_t = pack_transposed(
++                    (sd[f"bridge.read_up.{hop}.weight"].float() * res_sc_v).to(torch.bfloat16), side_rows,
 +                )
 +                self.qsp_hops.append(
 +                    {
 +                        "read_norm_w": sd[f"bridge.read_norms.{hop}.weight"]
 +                        .to(torch.bfloat16)
 +                        .contiguous(),
-+                        "w_read_gd": FP8LinearWeight.from_bf16(w_rgd, use_fp8=do_fp8),
++                        "w_read_gd": pack(w_rgd, side_rows),
 +                        "read_up_w_t": read_up_scaled_t,
 +                        "beta": beta_v,
 +                        "emb_norm_w": sd[f"bridge.emb_norms.{hop}.weight"]
@@ -3577,9 +3632,7 @@ index 0000000..ba465af
 +                        .contiguous(),
 +                        "w_q_spine": w_q_spine,
 +                        "w_kv_spine": w_kv_spine,
-+                        "write_proj": FP8LinearWeight.from_bf16(
-+                            sd[f"bridge.write_projs.{hop}.weight"], use_fp8=do_fp8
-+                        ),
++                        "write_proj": pack(sd[f"bridge.write_projs.{hop}.weight"]),
 +                        "write_scale": w_sc_v,
 +                    }
 +                )
@@ -3598,10 +3651,17 @@ index 0000000..ba465af
 +            ),
 +            dim=0,
 +        ).contiguous()
-+        self.tail_w_gu = FP8LinearWeight.from_bf16(t_gu, use_fp8=do_fp8)
-+        self.tail_down = FP8LinearWeight.from_bf16(
-+            sd["tail_corrector.down_proj.weight"], use_fp8=do_fp8
-+        )
++        if pack_mxfp8:
++            def tail_half(source):
++                packed = mxfp8_draft_head(source.contiguous()).weight
++                return packed.values, packed.scale_rows.view(torch.uint8)
++
++            self.tail_gu_h, self.tail_gu_e = (tail_half(half) for half in t_gu.chunk(2, dim=1))
++            self.tail_w_gu = None
++        else:
++            self.tail_gu_h = self.tail_gu_e = None
++            self.tail_w_gu = pack(t_gu, 1)
++        self.tail_down = pack(sd["tail_corrector.down_proj.weight"], 1)
 +        if cfg.tail_use_self_attn:
 +            t_qkv = torch.cat(
 +                (
@@ -3614,12 +3674,8 @@ index 0000000..ba465af
 +            self.tail_pfx_norm_w: Optional[torch.Tensor] = (
 +                sd["tail_corrector.pfx_norm.weight"].to(torch.bfloat16).contiguous()
 +            )
-+            self.tail_w_qkv: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
-+                t_qkv, use_fp8=do_fp8
-+            )
-+            self.tail_pfx_o: Optional[FP8LinearWeight] = FP8LinearWeight.from_bf16(
-+                sd["tail_corrector.pfx_o.weight"], use_fp8=do_fp8
-+            )
++            self.tail_w_qkv = pack(t_qkv, 1)
++            self.tail_pfx_o = pack(sd["tail_corrector.pfx_o.weight"], 1)
 +            nh_t = cfg.tail_num_heads
 +            slopes_t = torch.tensor(
 +                [-0.25 * (2.0 ** (i / max(1, nh_t - 1))) for i in range(nh_t)],
@@ -3648,6 +3704,18 @@ index 0000000..ba465af
 +        pt.setup(self, proposal_path, tail_overlap)
 +        self._raw_state.clear()
 +        self._packed = True
++
++    def prepare_linears(self, requests, *, session, workspace):
++        for index, linear in enumerate(self._blockscaled_linears):
++            linear.prepare(requests, name=f"dspine2.body.{index}.{requests}", session=session, workspace=workspace)
++        # Keep the original wide boundary GEMV's reduction geometry when taking a prefix.
++        if self._gdn_boundary_linears:
++            large = requests * 3 > 16
++            config = BlockscaledConfig(mode="a16", a16_backend="tc_gemv", tile_m=16, tile_n=16, tile_k=64,
++                                       split_k=2 if large else 4, mma_warps=4 if large else 8)
++            for layer, linear in self._gdn_boundary_linears.items():
++                linear.prepare(requests, name=f"dspine2.boundary.{layer}.{requests}", session=session,
++                               workspace=workspace, config=config)
 +
 +    def ensure_workspace(self, max_bs: int) -> DSpine2GraphWorkspace:
 +        if self._ws is None or self._ws.max_bs < max_bs:
@@ -3945,7 +4013,7 @@ index 0000000..ba465af
 +            )
 +        )
 +        tail_delta = (
-+            torch.bmm(
++            _grouped_linear(
 +                si_lat.view(c, S_snd, cfg.ctx_slot_rank).transpose(0, 1), self.si_up
 +            )
 +            .transpose(0, 1)
@@ -3991,7 +4059,7 @@ index 0000000..ba465af
 +                D=H,
 +                num_warps=8,
 +            )
-+            all_ctx_deltas = torch.bmm(ctx5_n.view(L_cnt, c, H), self.w_ctx_inject_5_t)
++            all_ctx_deltas = _grouped_linear(ctx5_n.view(L_cnt, c, H), self.w_ctx_inject_5_t)
 +            ctx0_arg = all_ctx_deltas[0]
 +        else:
 +            all_ctx_deltas = None
@@ -4027,7 +4095,6 @@ index 0000000..ba465af
 +        )
 +        xq_sc = ws.xq_sc
 +
-+        # Single fused boundary projection per unique Target GDN layer (`L34` shared across `L2` & `L3`!)
 +        gdn_bnd_proj_cache: Dict[int, torch.Tensor] = {
 +            gl_k: linear_fp8_or_bf16(
 +                gdn_bnd_x[gl_k],
@@ -4040,7 +4107,7 @@ index 0000000..ba465af
 +
 +        for li, lp in enumerate(self.layers_pack):
 +            res_attn = h
-+            ak = F.linear(hn, lp["attn_conv_proj"])
++            ak = linear_fp8_or_bf16(hn, lp["attn_conv_proj"])
 +            attn_grp128 = bool(do_fp8 and lp["qsa_w_qkv"].block_fp8)
 +            _dflash_conv2_prep_quant_fp8_out(
 +                (c, B),
@@ -4185,26 +4252,36 @@ index 0000000..ba465af
 +                    ao_2d = ao.view(N_rows, H)
 +                    ao = _residual_addmm(
 +                        ao_2d,
-+                        F.silu(F.linear(ao_2d, lp["qsa_oadapt_down"])),
++                        F.silu(linear_fp8_or_bf16(ao_2d, lp["qsa_oadapt_down"])),
 +                        lp["qsa_oadapt_up_t"],
 +                    ).view(c, B, H)
 +                go_scaled = ws.dummy_bf16
 +                has_go = False
 +            else:
 +                gl = gd["target_lid"]
-+                qkv_bnd = gdn_bnd_proj_cache[gl]
 +                ssm_pool = gdn_ssm_pools[gl]
 +                direct_st = gdn_mamba_slots is None
 +                mslots = anc_tok if direct_st else gdn_mamba_slots
++                readonly = gd["mode"] == "readonly"
++                projection = gd["w_qz" if readonly else "w_qkvzab"]
++                use_gdn_fp8 = do_fp8 and projection.use_fp8
++                current = linear_fp8_or_bf16(
++                    hn_conv if not use_gdn_fp8 else None,
++                    projection,
++                    x_fp8=(xq_2048 if use_gdn_fp8 else None),
++                    x_scale=(xq_sc if use_gdn_fp8 else None),
++                )
++                boundary = self._gdn_boundary_linears.get(li)
++                if boundary is not None:
++                    # Read the same Q/K/V weight bytes while the current projection is still in L2.
++                    qkv_bnd = boundary(gdn_bnd_x[gl])
++                    boundary_offset = 0
++                else:
++                    qkv_bnd = gdn_bnd_proj_cache[gl]
++                    boundary_offset = gd["bnd_col_off"]
 +
-+                if gd["mode"] == "readonly":
-+                    use_qz_fp8 = do_fp8 and gd["w_qz"].use_fp8
-+                    qz = linear_fp8_or_bf16(
-+                        hn_conv if not use_qz_fp8 else None,
-+                        gd["w_qz"],
-+                        x_fp8=(xq_2048 if use_qz_fp8 else None),
-+                        x_scale=(xq_sc if use_qz_fp8 else None),
-+                    ).view(c, B, k_dim_gdn + v_dim_gdn)
++                if readonly:
++                    qz = current.view(c, B, k_dim_gdn + v_dim_gdn)
 +                    z_src = qz.view(N_rows, k_dim_gdn + v_dim_gdn)
 +                    _gdn_conv4_silu_l2norm_prep_out(
 +                        (c, n_hv),
@@ -4224,7 +4301,7 @@ index 0000000..ba465af
 +                        qz.stride(1),
 +                        qkv_bnd.stride(1),
 +                        0,
-+                        gd["bnd_col_off"],
++                        boundary_offset,
 +                        IS_WY=False,
 +                        N_HV=n_hv,
 +                        N_HK=n_hk,
@@ -4255,14 +4332,8 @@ index 0000000..ba465af
 +                        num_warps=4,
 +                    )
 +                else:
-+                    use_wy_fp8 = do_fp8 and gd["w_qkvzab"].use_fp8
 +                    qkvzab_cols = gd["qkvzab_cols"]
-+                    qkvzab = linear_fp8_or_bf16(
-+                        hn_conv if not use_wy_fp8 else None,
-+                        gd["w_qkvzab"],
-+                        x_fp8=(xq_2048 if use_wy_fp8 else None),
-+                        x_scale=(xq_sc if use_wy_fp8 else None),
-+                    ).view(c, B, qkvzab_cols)
++                    qkvzab = current.view(c, B, qkvzab_cols)
 +                    _gdn_conv4_silu_l2norm_prep_out(
 +                        (c, n_hv),
 +                        qkvzab,
@@ -4281,7 +4352,7 @@ index 0000000..ba465af
 +                        qkvzab.stride(1),
 +                        qkv_bnd.stride(1),
 +                        k_dim_gdn,
-+                        gd["bnd_col_off"],
++                        boundary_offset,
 +                        IS_WY=True,
 +                        N_HV=n_hv,
 +                        N_HK=n_hk,
@@ -4323,7 +4394,7 @@ index 0000000..ba465af
 +                    ao_2d = ao.view(N_rows, H)
 +                    ao = _residual_addmm(
 +                        ao_2d,
-+                        F.silu(F.linear(ao_2d, lp["qsa_oadapt_down"])),
++                        F.silu(linear_fp8_or_bf16(ao_2d, lp["qsa_oadapt_down"])),
 +                        lp["qsa_oadapt_up_t"],
 +                    ).view(c, B, H)
 +                has_go = True
@@ -4419,7 +4490,7 @@ index 0000000..ba465af
 +
 +            # 2D. MLP-Conv + Dense-6144 SwiGLU (+ Final Norm + Pre-Normalized Tail `h_norm` on Layer 4!)
 +            res_mlp = h
-+            mk = F.linear(hn, lp["mlp_conv_proj"])
++            mk = linear_fp8_or_bf16(hn, lp["mlp_conv_proj"])
 +            mlp_gu_grp128 = bool(do_fp8 and lp["mlp_w_gu"].block_fp8)
 +            _dflash_conv2_prep_quant_fp8_out(
 +                (c, B),
@@ -4684,6 +4755,21 @@ index 0000000..ba465af
 +            do_fp8 and self.tail_pfx_o is not None and self.tail_pfx_o.block_fp8
 +        )
 +
++        split_tail = self.tail_gu_h is not None
++        if split_tail:
++            gu_width = 2 * cfg.tail_intermediate_size
++            hn_partial = hn_pre.new_empty((N_rows, gu_width), dtype=torch.float32)
++            gu_t = hn_pre.new_empty((c, gu_width))
++            tile_n, tile_k = 64, 64
++            hidden_rows = min(64, max(16, triton.next_power_of_2(N_rows)))
++
++        def project_hidden():
++            _tail_mxfp8_gate_up_out(
++                (gu_width // tile_n, triton.cdiv(N_rows, hidden_rows)), hn_pre, *self.tail_gu_h, ws.dummy_f32,
++                hn_partial, N_rows, gu_width, H, B, 0, ADD_HIDDEN=False,
++                BLOCK_M=hidden_rows, BLOCK_N=tile_n, BLOCK_K=tile_k,
++            )
++
 +        def project_tail(s, cur_tok):
 +            _tail_single_e_prep_fp8_out(
 +                (c,),
@@ -4702,20 +4788,29 @@ index 0000000..ba465af
 +                WRITE_FP8=do_fp8,
 +                D=H,
 +                GROUP128=tail_gu_grp128,
++                EMBED_ONLY=split_tail,
 +                num_warps=8,
 +            )
-+            gu_t = linear_fp8_or_bf16(
-+                cat_bf if not do_fp8 else None,
-+                self.tail_w_gu,
-+                x_fp8=(cat_fp8 if do_fp8 else None),
-+                x_scale=(cat_sc if do_fp8 else None),
-+            )
++            if split_tail:
++                _tail_mxfp8_gate_up_out(
++                    (gu_width // tile_n, triton.cdiv(c, 16)), cat_bf, *self.tail_gu_e, hn_partial,
++                    gu_t, c, gu_width, H, B, s, ADD_HIDDEN=True,
++                    BLOCK_M=16, BLOCK_N=tile_n, BLOCK_K=tile_k,
++                )
++                gu = gu_t
++            else:
++                gu = linear_fp8_or_bf16(
++                    cat_bf if not do_fp8 else None,
++                    self.tail_w_gu,
++                    x_fp8=(cat_fp8 if do_fp8 else None),
++                    x_scale=(cat_sc if do_fp8 else None),
++                )
 +            if strategy != "stock":
-+                pt.swiglu(self, gu_t, sw_fp8, sw_sc)
++                pt.swiglu(self, gu, sw_fp8, sw_sc)
 +            else:
 +                _swiglu_bf16_or_fp8_out(
 +                    (c,),
-+                    gu_t,
++                    gu,
 +                    sw_bf,
 +                    sw_fp8,
 +                    sw_sc,
@@ -4744,9 +4839,13 @@ index 0000000..ba465af
 +            main = torch.cuda.current_stream(self.device)
 +            stream.wait_stream(main)
 +            with torch.cuda.stream(stream):
++                if split_tail:
++                    project_hidden()
 +                first_delta = project_tail(0, cur_tok)
 +        else:
 +            stream = None
++            if split_tail:
++                project_hidden()
 +
 +        if readout is not None:
 +            p1_logits = readout.pass1(h_raw.view(N_rows, H))
@@ -5256,10 +5355,10 @@ index 0000000..c9cfa88
 +)
 diff --git a/hyperflare_recipes/components/dspine2/tail_and_commit.py b/hyperflare_recipes/components/dspine2/tail_and_commit.py
 new file mode 100644
-index 0000000..3affdd3
+index 0000000..fe61927
 --- /dev/null
 +++ b/hyperflare_recipes/components/dspine2/tail_and_commit.py
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,817 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Tencent. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +# Adapted for Hyperflare from Tencent/DSpine bf22f17.
@@ -5558,6 +5657,7 @@ index 0000000..3affdd3
 +    WRITE_FP8: tl.constexpr,
 +    D: tl.constexpr,
 +    GROUP128: tl.constexpr = False,
++    EMBED_ONLY: tl.constexpr = False,
 +):
 +    pid = tl.program_id(0)
 +    d = tl.arange(0, D)
@@ -5568,6 +5668,10 @@ index 0000000..3affdd3
 +    e = tl.load(emb_ptr + tid * D + d).to(tl.float32)
 +    ew = tl.load(en_w_ptr + d).to(tl.float32)
 +    en = (e * tl.rsqrt(tl.sum(e * e, axis=0) / D + eps) * ew).to(tl.bfloat16)
++
++    if not WRITE_FP8 and EMBED_ONLY:
++        tl.store(cat_bf16_ptr + pid * D + d, en)
++        return
 +
 +    hn_row = pid * B_MAX + STEP_S
 +    hn = tl.load(hn_pre_ptr + hn_row * D + d)
@@ -5614,6 +5718,38 @@ index 0000000..3affdd3
 +            base_q + D + d,
 +            tl.minimum(tl.maximum(enf / sc, -448.0), 448.0).to(tl.float8e4nv),
 +        )
++
++
++@triton.jit
++def _tail_mxfp8_gate_up_kernel(
++    x_ptr, w_ptr, scale_ptr, hidden_ptr, out_ptr,
++    M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
++    STEPS: tl.constexpr, STEP: tl.constexpr, ADD_HIDDEN: tl.constexpr,
++    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
++):
++    m = tl.arange(0, BLOCK_M)
++    if M > BLOCK_M:
++        m += tl.program_id(1) * BLOCK_M
++    n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
++    k = tl.arange(0, BLOCK_K)
++    acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
++    for start in range(0, K, BLOCK_K):
++        col = start + k
++        x = tl.load(x_ptr + m[:, None] * K + col[None, :], m[:, None] < M, 0)
++        w = tl.load(w_ptr + n[:, None] * K + col[None, :])
++        scale = tl.load(scale_ptr + n[:, None] * (K // 32) + col[None, :] // 32)
++        # The unsplit A16 GEMV also dequantizes E4M3 weights to BF16 and does not quantize activations.
++        bits = tl.where(scale == 0, 0x00400000,
++                        tl.where(scale == 255, 0x7FC00000, scale.to(tl.int32) << 23))
++        factor = bits.to(tl.float32, bitcast=True)
++        w_bf16 = (w.to(tl.float32) * factor).to(tl.bfloat16)
++        acc = tl.dot(x, tl.trans(w_bf16), acc)
++    mask = m[:, None] < M
++    if ADD_HIDDEN:
++        hidden = tl.load(hidden_ptr + (m[:, None] * STEPS + STEP) * N + n[None, :], mask, 0)
++        acc += hidden
++    # Hidden products stay FP32. Only the combined product rounds to BF16, as before.
++    tl.store(out_ptr + m[:, None] * N + n[None, :], acc, mask)
 +
 +
 +@triton.jit
@@ -6002,6 +6138,7 @@ index 0000000..3affdd3
 +        (('WRITE_FP8',), ('cat_fp8_ptr', 'cat_sc_ptr')),
 +    ),
 +)
++_tail_mxfp8_gate_up_out = kernel_out(_tail_mxfp8_gate_up_kernel, writes=('out_ptr',), bools=('ADD_HIDDEN',))
 +_add_and_rmsnorm_fp8_out = kernel_out(
 +    _add_and_rmsnorm_fp8_kernel,
 +    writes=('sum_out_ptr',),
@@ -6065,7 +6202,7 @@ index 0adbe51..e3f3519 100644
 +        output = self._project_output_runtime(attended, projected_qkv, metadata)
 +        return (output, selected) if capture_selection else output
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-index e96e80f..5c3524d 100644
+index e96e80f..ac99410 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
 @@ -204,6 +204,12 @@ class PreparationConfig(BasePreparationConfig):
@@ -6199,7 +6336,20 @@ index e96e80f..5c3524d 100644
      target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
      mtp_weights = None
      draft_config = draft_weights = draft_head = draft_embedding = None
-@@ -933,7 +979,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -926,6 +972,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+                 lm_head=target_head,
+                 allocated_bytes=max(0, weights.allocated_bytes + delta_bytes),
+             )
++        if has_dspine2:
++            from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
++
++            draft_head = nvfp4_draft_projection(weights.target_lm_head)
++            extra = draft_head.values.nbytes + draft_head.scale_mma.nbytes + draft_head.global_scale.nbytes
++            weights = replace(weights, allocated_bytes=weights.allocated_bytes + extra)
+     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+     has_steering = getattr(weights, "steering", None) is not None
+     steering_hex = weights.steering.sha256.hex() if has_steering else None
+@@ -933,7 +985,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
          from ignition.preparation.host_memory import release_page_cache
  
          release_page_cache(manifest.shard_paths)
@@ -6209,7 +6359,8 @@ index e96e80f..5c3524d 100644
 +    if has_dspine2:
 +        with phase(progress, "Load DSpine2 draft checkpoint"):
 +            draft_model = load_dspine2_weights(config.draft_snapshot, weights, device=device,
-+                                               capacity=config.request_capacity, core_storage=core_storage)
++                                               capacity=config.request_capacity, core_storage=core_storage,
++                                               pass1_head=draft_head)
 +            draft_weights = dspine2_weight_views(draft_model)
 +            dspine2_scratch_bytes = dspine2_workspace_bytes(draft_model, config.request_capacity)
 +            weights = replace(weights, allocated_bytes=weights.allocated_bytes + sum(t.nbytes for t in draft_weights.values()))
@@ -6217,7 +6368,7 @@ index e96e80f..5c3524d 100644
          from hyperflare_recipes.components.tether_geometry import TetherConfig
          from hyperflare_recipes.components.tether_weights import TetherWeights
  
-@@ -981,11 +1036,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -981,11 +1043,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
      active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
      from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
  
@@ -6231,7 +6382,7 @@ index e96e80f..5c3524d 100644
              else max((p for _, _, p in config.speculative_round_shapes), default=config.request_capacity)
          )
      else:
-@@ -1018,6 +1073,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1018,6 +1080,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
      collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
      # Both tuning and compiled forwards depend on the projection layout and checkpoint.
      tether_identity = _tether_identity(config, draft_config) if has_tether else None
@@ -6244,7 +6395,7 @@ index e96e80f..5c3524d 100644
      session = preparation_session(
          compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
          native_dense_activations=config.native_dense_activations, force_dense_a16=config.force_dense_a16,
-@@ -1032,6 +1093,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1032,6 +1100,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     **({"force_dense_a16": True} if config.force_dense_a16 else {}),
                     "speculative_method": config.speculative_method,
                     **({"tether": tether_identity} if has_tether else {}),
@@ -6252,7 +6403,7 @@ index e96e80f..5c3524d 100644
                     **({"dflash2_revision": spec.revision} if has_parallel_draft and not has_tether and spec.hashes else {}),
                     "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                     **({"language_model_only": True} if config.image_concurrency == 0 else {}),
-@@ -1043,7 +1105,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1043,7 +1112,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                     **({} if config.target_head_quantization is None else {
                         "target_head_quantization": config.target_head_quantization})},
@@ -6261,7 +6412,7 @@ index e96e80f..5c3524d 100644
          headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
      session.__enter__()
      graphs = {}
-@@ -1053,7 +1115,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1053,7 +1122,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
              speculative_tokens = 7 if config.mtp else 0
              layout = HybridStateLayout.build(
                  speculative_tokens=speculative_tokens, world_size=shard.world_size,
@@ -6270,7 +6421,7 @@ index e96e80f..5c3524d 100644
              )
              snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
              slots = config.request_capacity
-@@ -1064,7 +1126,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1064,7 +1133,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                  speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                  backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                  maximum_rows=state_maximum,
@@ -6279,7 +6430,7 @@ index e96e80f..5c3524d 100644
              register_benchmark_state(
                  session, next(iter(state.gdn.values())).recurrent,
                  storage=state.backing, restore=state.reset_for_preparation,
-@@ -1144,7 +1206,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1144,7 +1213,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
              tiered.register_buffers(buffers)
              functions, signatures, decoders, owners = {}, {}, [], []
              speculation = None
@@ -6300,7 +6451,7 @@ index e96e80f..5c3524d 100644
                  if has_parallel_draft:
                      if has_tether:
                          from .tether import TetherSpeculativePreparation as SpeculativePreparation
-@@ -1275,7 +1349,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1275,7 +1356,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                  # Retain speculative prefill absorption on non-terminal chunks so
                  # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
                  # at any dynamically selected prefix checkpoint cut.
@@ -6309,7 +6460,7 @@ index e96e80f..5c3524d 100644
                      forward = speculation.prefill(decoder, name)
                      if has_mtp:
                          forward.functional(session=session)
-@@ -1289,19 +1363,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1289,19 +1370,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                  decoders.append(decoder)
  
              if speculation is not None:
@@ -6334,7 +6485,7 @@ index e96e80f..5c3524d 100644
                  decoders.extend(speculation.decoders)
                  owners.append(speculation)
  
-@@ -1446,7 +1514,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1446,7 +1521,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
              "cached_token_capacity": page_capacity * 64, "headroom_bytes": config.headroom_bytes, "page_tokens": 64,
              "free_device_bytes": free, "total_device_bytes": total,
              "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
@@ -6345,7 +6496,7 @@ index e96e80f..5c3524d 100644
              "prefill_chunk_size": config.prefill_chunk_size, "prefill_capacities": config.prefill_capacities,
              "mixed_shapes": config.mixed_shapes,
              "mixed_prefill": config.mixed_prefill,
-@@ -1480,12 +1550,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1480,12 +1557,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
          video_spec = QWEN_VIDEO_SPEC if has_vision else None
          server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
              "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex,
@@ -6884,7 +7035,7 @@ index 0000000..7a378f6
 +        raise NotImplementedError
 diff --git a/hyperflare_recipes/recipes/qwen38/dspine2_head.py b/hyperflare_recipes/recipes/qwen38/dspine2_head.py
 new file mode 100644
-index 0000000..368a34a
+index 0000000..64028a7
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/dspine2_head.py
 @@ -0,0 +1,136 @@
@@ -6936,8 +7087,8 @@ index 0000000..368a34a
 +
 +
 +class _SharedReadout:
-+    def __init__(self, weight):
-+        self.weight = weight
++    def __init__(self, pass1_weight):
++        self.pass1_weight = pass1_weight
 +        self._pass1_projections: dict[int, PreparedVocabularyProjection] = {}
 +
 +    def prepare_pass1(self, rows, *, session, workspace):
@@ -6946,7 +7097,7 @@ index 0000000..368a34a
 +        source = self.values.new_empty((rows, self.values.shape[1]), dtype=torch.bfloat16)
 +        logits = source.new_empty((rows, self.values.shape[0]))
 +        projection = PreparedVocabularyProjection(
-+            source, self.weight, logits, logits, runtime=None, session=session, coordinator=None,
++            source, self.pass1_weight, logits, logits, runtime=None, session=session, coordinator=None,
 +            name=f'dspine2.pass1.{rows}', activation_mode='a16', workspace=workspace, gather=False,
 +        )
 +        self._pass1_projections[rows] = projection.functional(session=session)
@@ -6974,8 +7125,8 @@ index 0000000..368a34a
 +
 +
 +class _Mxfp8Readout(_SharedReadout):
-+    def __init__(self, weight):
-+        super().__init__(weight)
++    def __init__(self, weight, pass1_weight):
++        super().__init__(pass1_weight)
 +        self.values = weight.weight.values
 +        rows, hidden = self.values.shape
 +        if (self.values.dtype != torch.float8_e4m3fn or hidden % 32 or self.values.stride(1) != 1
@@ -7018,9 +7169,9 @@ index 0000000..368a34a
 +        return scores
 +
 +
-+def make_dspine2_readout(target_head) -> DSpine2Readout:
++def make_dspine2_readout(target_head, pass1_head=None) -> DSpine2Readout:
 +    if isinstance(target_head, MXFP8LinearWeight):
-+        return _Mxfp8Readout(target_head)
++        return _Mxfp8Readout(target_head, target_head if pass1_head is None else pass1_head)
 +    if isinstance(target_head, torch.Tensor) and target_head.ndim == 2 and target_head.dtype == torch.bfloat16:
 +        return _Bf16Readout(target_head)
 +    raise ValueError('DSpine2 requires the BF16 or canonical MXFP8 target vocabulary weight')
@@ -7295,10 +7446,10 @@ index 0000000..a0871ec
 +    return SparseDraftSupport(drafts, valid, support_ids, support_q)
 diff --git a/hyperflare_recipes/recipes/qwen38/dspine2_round.py b/hyperflare_recipes/recipes/qwen38/dspine2_round.py
 new file mode 100644
-index 0000000..edd9546
+index 0000000..f59a648
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/dspine2_round.py
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,183 @@
 +# SPDX-License-Identifier: Apache-2.0
 +
 +"""Qwen DSpine2 proposals on the stock sparse parallel draft verifier."""
@@ -7463,6 +7614,7 @@ index 0000000..edd9546
 +        readout = self.draft_model.readout
 +        if width == VERIFY_WIDTH and readout is not None:
 +            readout.prepare_pass1(batch * DRAFT_DEPTH, session=self.session, workspace=self.workspace)
++            self.draft_model.prepare_linears(batch, session=self.session, workspace=self.workspace)
 +        operation = PreparedDSpine2Round(self, batch, width, name, target_token_capacity=target_token_capacity)
 +        operation.prepare()
 +        self.owners.append(operation)
@@ -7712,10 +7864,10 @@ index 0000000..c2ad784
 +    return PreparedDecoderForward(decoder, endpoint_writer=writer.functional())
 diff --git a/hyperflare_recipes/recipes/qwen38/dspine2_weights.py b/hyperflare_recipes/recipes/qwen38/dspine2_weights.py
 new file mode 100644
-index 0000000..87cd38f
+index 0000000..7b23363
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/dspine2_weights.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,195 @@
 +# SPDX-License-Identifier: Apache-2.0
 +
 +"""Pinned DSpine2 assets, export weight views, and target KV bindings."""
@@ -7736,8 +7888,9 @@ index 0000000..87cd38f
 +    "config.json": "a14008d3d3c814c53f125e384449ea89c6912ad2a9fe8ec0c444734769bac7ad",
 +    "model.safetensors": "a2fce3be9c800aac4d8e429abcf5898e362614666bbd4d1337a045e5ee6b1af2",
 +})
-+DRAFT_FORMAT = "safetensors-v1/rowwise-e4m3fn-fp32"
++DRAFT_FORMAT = "safetensors-v1/bf16"
 +HEAD_FORMAT = "shared-target-mxfp8-block32"
++PASS1_FORMAT = "nvfp4-block16"
 +DRAFT_CHECKPOINT_BYTES = 1_122_069_200
 +_TARGET_REVISION = "2925ce097da1f7840a408eb57cc64f5460ef07f2"
 +_TARGET_METADATA = {
@@ -7792,14 +7945,14 @@ index 0000000..87cd38f
 +    vendor = Path(__file__).parents[2] / "components" / "dspine2"
 +    return {
 +        "repository": DRAFT_REPOSITORY, "revision": DRAFT_REVISION,
-+        "sha256": dict(DRAFT_SHA256), "format": DRAFT_FORMAT,
-+        "target_revision": _TARGET_REVISION, "target_head": HEAD_FORMAT,
++        "sha256": dict(DRAFT_SHA256), "format": DRAFT_FORMAT, "weight_format": "mxfp8-block32",
++        "target_revision": _TARGET_REVISION, "target_head": HEAD_FORMAT, "pass1_head": PASS1_FORMAT,
 +        "sources": {str(path.relative_to(vendor)): sha256(path.read_bytes()).hexdigest()
 +                    for path in sorted(vendor.rglob("*.py"))},
 +    }
 +
 +
-+def load_dspine2_weights(directory, weights, *, device, capacity, core_storage):
++def load_dspine2_weights(directory, weights, *, device, capacity, core_storage, pass1_head):
 +    from b12x.gemm.blockscaled import MXFP8LinearWeight
 +    from hyperflare_recipes.components.dspine2 import load_dspine2_model
 +    from .dspine2_head import make_dspine2_readout
@@ -7811,28 +7964,28 @@ index 0000000..87cd38f
 +    # The vendor allocates immutable packs and one shared workspace together. Retain
 +    # both in export-owned storage, and declare only the immutable weights below.
 +    with nullcontext() if core_storage is None else core_storage.retained_storage():
-+        readout = make_dspine2_readout(target_head)
-+        model = load_dspine2_model(directory, embed, lm_head_weight=readout,
-+                                   device=device, use_fp8=True, max_bs=capacity)
-+    if not model.use_fp8:
-+        raise ValueError("DSpine2 requires the SM12x rowwise FP8 GEMM path")
-+    return model
++        readout = make_dspine2_readout(target_head, pass1_head)
++        return load_dspine2_model(directory, embed, lm_head_weight=readout,
++                                  device=device, pack_mxfp8=True, max_bs=capacity)
 +
 +
 +# The vendor's packed model isn't a Module or a dataclass. Only include these
-+# learned/derived constants, never the shared target weights or mutable scratch.
++# learned/derived constants, never shared target weights or mutable scratch.
++# _gdn_boundary_linears uses prefixes of buffers already counted in layers_pack.
 +_WEIGHT_FIELDS = (
 +    "core_ids", "lm_core_pack", "emb_core_bf", "aux_norm_w5", "aux_down", "aux_up_w_t",
 +    "mtp_ew", "mtp_hw", "mtp_eh", "si_ew", "si_hw", "si_down", "si_up", "si_embed",
 +    "ctx_proj", "ctx_norm_w", "probs_5x6_t", "w_ctx_inject_5_t", "rope_inv_freq",
 +    "layers_pack", "gdn_bnd_packs", "final_norm_w", "qsp_alibi", "qsp_hops",
-+    "tail_hn_w", "tail_en_w", "tail_w_gu", "tail_down", "tail_pfx_norm_w", "tail_w_qkv", "tail_pfx_o", "tail_alibi",
++    "tail_hn_w", "tail_en_w", "tail_w_gu", "tail_gu_h", "tail_gu_e", "tail_down",
++    "tail_pfx_norm_w", "tail_w_qkv", "tail_pfx_o", "tail_alibi",
 +)
 +
 +
 +def dspine2_weight_views(model) -> dict:
 +    import torch
 +    from hyperflare_recipes.components.dspine2.kernels import FP8LinearWeight
++    from hyperflare_recipes.components.dspine2.linear import PackedDraftLinear
 +
 +    seen = set()
 +    tensors = {}
@@ -7843,6 +7996,9 @@ index 0000000..87cd38f
 +            if key not in seen:
 +                tensors[path] = value
 +                seen.add(key)
++        elif isinstance(value, PackedDraftLinear):
++            for name, tensor in value.tensors().items():
++                walk(f"{path}.{name}", tensor)
 +        elif isinstance(value, FP8LinearWeight):
 +            if value.use_fp8:
 +                walk(f"{path}.weight", value.w_fp8_row)
@@ -7908,7 +8064,7 @@ index 0000000..87cd38f
 +        desc.stride_ks, desc.stride_kp, desc.stride_kh = k.stride()[:3]
 +        desc.stride_vs, desc.stride_vp, desc.stride_vh = v.stride()[:3]
 diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
-index d21b3ce..b7cb23e 100644
+index d21b3ce..d4e75c0 100644
 --- a/hyperflare_recipes/recipes/qwen38/recipe.py
 +++ b/hyperflare_recipes/recipes/qwen38/recipe.py
 @@ -47,6 +47,7 @@ from hyperflare_recipes.parameters import (
@@ -8026,7 +8182,7 @@ index d21b3ce..b7cb23e 100644
          entries = super().manifest_parameters(context)
 +        if self.speculation is not None and self.speculation.method == "dspine2":
 +            identity = dspine2_provenance()
-+            for key in ("repository", "revision", "format"):
++            for key in ("repository", "revision", "format", "weight_format", "pass1_head"):
 +                entries.append((f"dspine2.{key}", ParameterScope.DRAFT_WEIGHT, identity[key]))
 +            for name, digest in (*identity["sha256"].items(), *identity["sources"].items()):
 +                entries.append((f"dspine2.sha256.{name}", ParameterScope.DRAFT_WEIGHT, digest))
@@ -8207,10 +8363,10 @@ index 2495488..393f5b9 100644
          self._qsa_args = (
 diff --git a/tests/recipes/test_qwen4_dspine2_bootstrap.py b/tests/recipes/test_qwen4_dspine2_bootstrap.py
 new file mode 100644
-index 0000000..3e8d43e
+index 0000000..6186dc1
 --- /dev/null
 +++ b/tests/recipes/test_qwen4_dspine2_bootstrap.py
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,598 @@
 +# SPDX-License-Identifier: Apache-2.0
 +
 +import ast
@@ -8477,6 +8633,8 @@ index 0000000..3e8d43e
 +        for name, digest in DRAFT_DIGESTS.items():
 +            self.assertEqual(entries[f"dspine2.sha256.{name}", ParameterScope.DRAFT_WEIGHT], digest)
 +        self.assertEqual(entries["dspine2.target_head", ParameterScope.TARGET_WEIGHT], "shared-target-mxfp8-block32")
++        self.assertEqual(entries["dspine2.weight_format", ParameterScope.DRAFT_WEIGHT], "mxfp8-block32")
++        self.assertEqual(entries["dspine2.pass1_head", ParameterScope.DRAFT_WEIGHT], "nvfp4-block16")
 +        vendor = Path(inspect.getfile(Qwen4DSpine2DraftModel))
 +        self.assertEqual(entries[f"dspine2.sha256.{vendor.name}", ParameterScope.DRAFT_WEIGHT],
 +                         sha256(vendor.read_bytes()).hexdigest())
@@ -8631,7 +8789,7 @@ index 0000000..3e8d43e
 +        from b12x.quantization.mxfp8 import MXFP8Rows
 +        from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 +
-+        from hyperflare_recipes.components.dspine2 import kernels, model
++        from hyperflare_recipes.components.dspine2 import model
 +        from hyperflare_recipes.components.dspine2.config import Qwen4DSpine2Config, _dspine2_shapes
 +        from hyperflare_recipes.recipes.qwen38.dspine2_contract import (
 +            DRAFT_DEPTH, EndpointCapture, QSA_TARGET_SELECTION_WIDTH,
@@ -8640,7 +8798,7 @@ index 0000000..3e8d43e
 +        from hyperflare_recipes.recipes.qwen38.dspine2_io import PAGE_TOKENS, DSpine2DraftStaging
 +        from hyperflare_recipes.recipes.qwen38.dspine2_round import PreparedDSpine2Round
 +        from hyperflare_recipes.recipes.qwen38.dspine2_state import PreparedDSpine2EndpointWriter, bind_dspine2_endpoint
-+        from hyperflare_recipes.recipes.qwen38.dspine2_weights import bind_dspine2_qsa_descriptors
++        from hyperflare_recipes.recipes.qwen38.dspine2_weights import bind_dspine2_qsa_descriptors, dspine2_weight_views
 +        from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
 +        from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
 +
@@ -8666,15 +8824,31 @@ index 0000000..3e8d43e
 +            draft = model.Qwen4DSpine2DraftModel(cfg)
 +            draft.load_weights((name, empty(shape, torch.int64 if name == "bridge.core_ids" else torch.bfloat16))
 +                               for name, shape in _dspine2_shapes(cfg).items())
-+            properties = SimpleNamespace(multi_processor_count=48, shared_memory_per_multiprocessor=101_376)
-+            # Supply metadata for the startup probe and values for load-time scalar folds only.
-+            with (patch.object(model, "_supports_fp8_mm", return_value=True),
-+                  patch.object(kernels, "_supports_fp8_mm", return_value=True),
-+                  patch.object(torch.cuda, "get_device_properties", return_value=properties),
++            properties = SimpleNamespace(major=12, minor=1, multi_processor_count=48,
++                                         shared_memory_per_multiprocessor=101_376)
++            # Supply load-time scalar metadata; the TTIR check doesn't execute b12x kernels.
++            with (patch.object(torch.cuda, "get_device_properties", return_value=properties),
 +                  patch.object(Qwen4DSpine2Config, "validate_weights"),
 +                  patch.object(FakeTensor, "item", return_value=.5)):
-+                draft.bind_target_vocab_and_pack(embedding, readout, device=device, max_bs=capacity)
++                draft.bind_target_vocab_and_pack(embedding, readout, device=device, max_bs=capacity, pack_mxfp8=True)
++            for linear in (*draft._blockscaled_linears, *draft._gdn_boundary_linears.values()):
++                def fake_projection(source, values=linear.weight.weight.values):
++                    return torch.nn.functional.linear(source, values.to(torch.bfloat16))
++                linear.projections.update(dict.fromkeys((batch * linear.rows_per_request for batch in batches),
++                                                         fake_projection))
 +            self.assertEqual(draft.embed_w.untyped_storage()._cdata, embedding.untyped_storage()._cdata)
++            weight_views = dspine2_weight_views(draft)
++            self.assertEqual(set(draft._gdn_boundary_linears), {2, 3, 4})
++            self.assertFalse(draft.gdn_bnd_packs)
++            for layer, boundary in draft._gdn_boundary_linears.items():
++                projection = "w_qz" if layer == 2 else "w_qkvzab"
++                for name, tensor in boundary.tensors().items():
++                    retained = weight_views[f"layers_pack.{layer}.gdn.{projection}.{name}"]
++                    self.assertEqual(tensor.untyped_storage()._cdata, retained.untyped_storage()._cdata)
++                    self.assertEqual(tensor.storage_offset(), retained.storage_offset())
++            for name, half in (("tail_gu_h", draft.tail_gu_h), ("tail_gu_e", draft.tail_gu_e)):
++                self.assertIs(weight_views[f"{name}.0"], half[0])
++                self.assertIs(weight_views[f"{name}.1"], half[1])
 +
 +            pages = {layer: SimpleNamespace(
 +                main_k_cache=empty((4096, 64, 2, 256), torch.float8_e4m3fn),
@@ -8737,12 +8911,13 @@ index 0000000..3e8d43e
 +            "_aux5_rmsnorm_kernel", "_cand_topk_topp_sample_kernel", "_commit_features", "_commit_selection",
 +            "_compact_support", "_dflash_conv2_finish_add_rmsnorm_kernel", "_dflash_conv2_prep_quant_fp8_kernel",
 +            "_draft_uniforms", "_entry_dual_eh_norm_fp8_kernel", "_gdn_conv4_silu_l2norm_prep_kernel",
-+            "_gdn_state_wy7_gated_norm_kernel", "_per_token_quant_fp8_triton_kernel", "_publish_endpoint",
++            "_gdn_state_wy7_gated_norm_kernel", "_publish_endpoint",
 +            "_qsa_combine_blk7_sink_gate_kernel", "_qsa_qkv_exact_prep_kernel", "_qsa_splitk_indirect_flash_kernel",
 +            "_qsp_core8k_tile_top16_kernel", "_qsp_rms_writeback_ctx_rmsnorm_kernel", "_qsp_spine7_minimal_fp8_kernel",
 +            "_qsp_top16_gather_emb_and_norm_fp8_kernel", "_rescore_mxfp8", "_rmsnorm_bf16_and_fp8_kernel",
 +            "_slot_init_assemble_with_ctx0_kernel", "_stage_endpoint_features", "_stage_qsa_slots",
-+            "_swiglu_bf16_or_fp8_kernel", "_tail_single_e_prep_fp8_kernel", "_vocab_tile_top16_kernel",
++            "_swiglu_bf16_or_fp8_kernel", "_tail_mxfp8_gate_up_kernel", "_tail_single_e_prep_fp8_kernel",
++            "_vocab_tile_top16_kernel",
 +        }
 +        for batch, launches in native.items():
 +            with self.subTest(batch=batch):
@@ -8753,6 +8928,12 @@ index 0000000..3e8d43e
 +                for writer in ("_commit_features", "_commit_selection"):
 +                    writer_modes = {dict(c)["PREFILL"] for name, _, c, _ in launches if name == writer}
 +                    self.assertEqual(writer_modes, {False, True})
++                split_modes = {(dict(c)["ADD_HIDDEN"], dict(c)["M"]) for name, _, c, _ in launches
++                               if name == "_tail_mxfp8_gate_up_kernel"}
++                self.assertEqual(split_modes, {(False, batch * DRAFT_DEPTH), (True, batch)})
++                gdn_modes = {dict(c)["IS_WY"] for name, _, c, _ in launches
++                             if name == "_gdn_conv4_silu_l2norm_prep_kernel"}
++                self.assertEqual(gdn_modes, {False, True})
 +                qsa_modes = {(dict(c)["HAS_KV_GLOBAL_SCALE"], dict(o)["num_stages"])
 +                             for name, _, c, o in launches if name == "_qsa_splitk_indirect_flash_kernel"}
 +                self.assertEqual(qsa_modes, {(False, 1), (True, 1)})

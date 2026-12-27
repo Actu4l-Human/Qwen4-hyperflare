@@ -240,8 +240,6 @@ if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:
     kernels += '-adaptive-draft'
-if os.environ['DFLASH_DRAFTER'] == 'dspine2':
-    kernels += '-dspine2'
 if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':
     kernels += '-deterministic'
 for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / kernels)]:
