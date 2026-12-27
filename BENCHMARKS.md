@@ -1184,6 +1184,24 @@ The final comparison ran three fresh servers per arm, alternating. The DSpine2 a
 
 The optimizations moved DSpine2 from clearly slower to roughly even on single stream and the cold mix, but it still does not beat Dari there. Keep Dari as the default, and use DSpine2 for concurrent agent work. Further gains need fewer draft weight bytes, which costs acceptance in the formats tried. The profile, every attempt and the micro-benchmark commands are in the ignored `work/dspine2-port/PERF.md`. The final receipts are in `work/dspine2-port/final/`, and `work/dspine2-port/compare_ab.py work/dspine2-port/final` reprints the table. The core exported from the committed patch was not run through this A/B. It was checked only through the launcher: 35.3 ms per single-stream round, and 16 concurrent cold-mix requests without errors.
 
+### Two leads that failed their offline gates (December 27)
+
+Neither lead reached an export or a served A/B. Each failed a gate that was set before measuring.
+
+**Mixed NVFP4 weights for the DSpine2 draft.** A public NVFP4 conversion of this drafter for another engine reports acceptance within about 1% of unquantized weights. Its recipe puts the large projections in NVFP4, with least-squares scales and 16-bit activations, and keeps the small ones at 8 bits. We implemented that recipe on b12x's NVFP4 GEMV with BF16 activations and measured it on the real checkpoint. The quality gate was same-prefix top-1 agreement with the BF16 reference of at least 39/56 overall and at least 20/23 on positions where BF16 gives p > .5. The speed gate was a draft step of at most 4.0 ms in the standalone CUDA-graph benchmark at one lane. Each timing row below is five interleaved trials of 50 replays, with the fitted-global-scale run shown.
+
+| Draft body | Weight reads per step | Draft step, 1 lane | Draft step, 8 lanes | Same-prefix top-1 | Top-16 overlap |
+|---|---:|---:|---:|---:|---:|
+| MXFP8 (current) | 612 MB | 4.92 ms | 7.09 ms | 40/56, 20/23 | 71.9% |
+| NVFP4 MLP only | 524 MB | 4.50 ms | 6.66 ms | 38/56, 17/23 | not recorded |
+| NVFP4 for all large projections | 367 MB | 3.83 ms | 5.59 ms | 26/56, 14/23 | 52.1% |
+
+The all-large split met the speed gate, winning 5/5 pairs, but lost a third of same-prefix agreement. The MLP-only split failed both gates. The public card's acceptance claim did not hold on these weights. The MXFP8 body stays.
+
+**Recipes PR #403 (normalizing probability rows in L2-sized strips).** The PR changes the four-pass full-vocabulary normalization, `_maxima`, `_filter`, `_totals` and `_apply`. Neither served path calls it. The Qwen recipe samples with top-k 20, and Dari and DSpine2 verify through a 32-slot top-k distribution instead. Our saved eight-lane traces had no launches of the four changed kernels. The sampling kernels that do run took about 0.08 ms per round. The port matched the PR byte for byte and passed the PR's tests and 156 existing CPU tests, but it has nothing to speed up here. Not applied.
+
+The receipts are in the ignored `work/dspine2-port/PERF.md` (section "Mixed NVFP4 weights") and `work/l2strip/NOTES.md`.
+
 ## New experiments on the eight-lane control
 
 All comparisons here use one DGX Spark (GB10), verified signed cores, 4,096-row prefill, two image slots, eight lanes and a 262,144-token FP8 KV pool unless stated otherwise. Unbound + Dari, `dflash2-mxfp8` and packed prefill remain the baseline. We disabled saved scheduler timings. **Server startup is separate from request latency.** Fresh-process comparisons are not cold-machine benchmarks.
