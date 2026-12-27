@@ -482,6 +482,16 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertIn('Hyperflare ready', out)
         self.assertIn('--verify-weights', json.loads(self.record.read_text())['command'])
 
+    def test_dspine2_requires_its_managed_core_marker(self):
+        options = dict(DFLASH_DRAFTER='dspine2', FLARE_PROFILE='dflash2-mxfp8', FLARE_BIN='')
+        self.invoke('--dry-run', **options, ok=False, errors=('FLARE_CORE', '--core'))
+        self.invoke('--dry-run', '--core', str(self.core), **options, FLARE_CORE='',
+                    ok=False, errors=('FLARE_CORE', '--core'))
+        result = self.invoke('--dry-run', **options, FLARE_CORE='')
+        self.assertIn('core-dflash2-mxfp8-dspine2-0.7.11.path', result)
+        self.assertIn('--tensor-parallel 1', result)
+        self.assertFalse(self.state.exists())
+
     def test_example_and_cli_lanes_select_the_same_core_for_export_and_launch(self):
         shutil.copy2(ROOT / '.env.example', self.root / '.env')
         del self.env['PARALLEL']
@@ -618,6 +628,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
             ('multi-vision', {}, 'dflash2-mxfp8-dari-multi-vision8-0.7.11-batch-packed-images2'),
             ('multi-vision-drafters', dict(DFLASH_DRAFTER='prexon'),
              'dflash2-mxfp8-prexon-multi-vision8-0.7.11-batch-packed-images2'),
+            ('dspine2', dict(DFLASH_DRAFTER='dspine2'),
+             'dflash2-mxfp8-dspine2-multi-vision8-0.7.11-batch-packed-images2'),
             ('bf12', dict(TARGET_HEAD_QUANTIZATION='bf12'), 'dflash2-mxfp8-dari-multi-vision8-0.7.11-bf12-batch-packed-images2'),
             ('native', dict(QWEN4_TARGET='qwen'), 'qwen-bf16-dflash2-mxfp8-dari-0.7.11-batch-packed-images2'),
             ('native', dict(QWEN4_TARGET='swift', PLE_DTYPE='fp8'), 'swift-fp8-dflash2-mxfp8-dari-0.7.11-batch-packed-images2'),

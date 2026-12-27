@@ -167,11 +167,24 @@ export PARALLEL=${PARALLEL:-1}
 export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
 export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
 case $DFLASH_DRAFTER in
-  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai) extra_drafter=0 ;;
+  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai|dspine2) extra_drafter=0 ;;
   # Pinned by one more recipe patch, in their own exporter.
   prexon|psionic) extra_drafter=1 ;;
   *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
 esac
+if [[ $DFLASH_DRAFTER == dspine2 ]]; then
+  [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 ]] ||
+    die 'DFLASH_DRAFTER=dspine2 requires Unbound v1 with FLARE_PROFILE=dflash2-mxfp8'
+  [[ $KV_CACHE_FORMAT == fp8 ]] || die 'DFLASH_DRAFTER=dspine2 requires FP8 KV_CACHE_FORMAT'
+  [[ -z $TARGET_HEAD_QUANTIZATION && -z ${DRAFT_HEAD_QUANTIZATION:-} ]] ||
+    die 'DFLASH_DRAFTER=dspine2 does not support TARGET_HEAD_QUANTIZATION or DRAFT_HEAD_QUANTIZATION overrides'
+  [[ -z ${ONLINE_MXFP8:-}${ONLINE_MXFP8_SCOPE:-} ]] ||
+    die 'DFLASH_DRAFTER=dspine2 fixes online MXFP8 packing; unset ONLINE_MXFP8 and ONLINE_MXFP8_SCOPE'
+  [[ ${MIXED_PREFILL:-0} == 0 ]] || die 'DFLASH_DRAFTER=dspine2 does not support MIXED_PREFILL'
+  [[ ${TENSOR_PARALLEL:-1} == 1 ]] || die 'DFLASH_DRAFTER=dspine2 requires TENSOR_PARALLEL=1'
+  [[ ${MTP_DRAFT_TOKENS:-7} == 7 ]] || die 'DFLASH_DRAFTER=dspine2 requires MTP_DRAFT_TOKENS=7'
+  [[ -z ${IGNITION_BIN:-} ]] || die 'DFLASH_DRAFTER=dspine2 requires its managed exporter; unset IGNITION_BIN'
+fi
 case $PREFILL_CHUNK_SIZE in
   4096|8192) ;;
   512)
@@ -198,6 +211,7 @@ select_variant() {
   recipe_variant=$1
   variant_suffix=${2:-}
 }
+if [[ $DFLASH_DRAFTER == dspine2 ]]; then select_variant dspine2; fi
 if [[ $KV_CACHE_FORMAT != fp8 ]]; then select_variant nvfp4-kv; fi
 export QWEN4_EXPERIMENT=${QWEN4_EXPERIMENT:-stock}
 case $QWEN4_EXPERIMENT in
@@ -265,8 +279,8 @@ fi
 # and --core later, so keep the singleton marker intact.
 export QWEN4_AUTO_VISION=0
 if [[ ! -v VISION_EMBEDDING_CACHE_ENTRIES && ! -v VISION_MULTI_IMAGE &&
-      -z $recipe_variant && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
-      ( $DFLASH_DRAFTER == dari || $extra_drafter == 1 ) && $KV_CACHE_FORMAT == fp8 &&
+      ( -z $recipe_variant || $recipe_variant == dspine2 ) && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
+      ( $DFLASH_DRAFTER == dari || $DFLASH_DRAFTER == dspine2 || $extra_drafter == 1 ) && $KV_CACHE_FORMAT == fp8 &&
       $PREFILL_CHUNK_SIZE == 4096 && $batch_packed == 1 &&
       $B12X_DYNAMIC_DETERMINISTIC_OUTPUT == 0 && ( ${1:-} == start || $PARALLEL != 1 ) &&
       -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
@@ -291,7 +305,11 @@ elif [[ -v FLARE_VISION_PACK_PAIRS ]]; then
 fi
 if [[ $VISION_MULTI_IMAGE == 1 ]]; then
   [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]] || die 'VISION_MULTI_IMAGE requires a positive VISION_EMBEDDING_CACHE_ENTRIES'
-  select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+  if [[ $recipe_variant == dspine2 ]]; then
+    variant_suffix="-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+  else
+    select_variant multi-vision "-multi-vision$VISION_EMBEDDING_CACHE_ENTRIES"
+  fi
 elif [[ $VISION_EMBEDDING_CACHE_ENTRIES != 0 ]]; then
   die 'VISION_EMBEDDING_CACHE_ENTRIES requires VISION_MULTI_IMAGE=1; the single-image cache was replaced by the attachment cache'
 fi
@@ -304,7 +322,7 @@ if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
     [[ $FLARE_PROFILE == dflash2-mxfp8 && $DFLASH_DRAFTER == dari ]] ||
       die 'multi-vision with TARGET_HEAD_QUANTIZATION=bf12 requires dflash2-mxfp8 and Dari'
   fi
-elif [[ -n $variant_suffix ]]; then
+elif [[ -n $variant_suffix && $recipe_variant != dspine2 ]]; then
   [[ $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 &&
      ( $DFLASH_DRAFTER == dari || ( $recipe_variant == multi-vision && $extra_drafter == 1 ) ) ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"

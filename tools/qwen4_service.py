@@ -89,6 +89,8 @@ def options():
     args.version = env['QWEN4_RELEASE']
     # Kernel-only patches have no upstream reproduction flag. A manual path
     # cannot establish which implementation produced it; use its own marker.
+    if args.core and env.get('DFLASH_DRAFTER') == 'dspine2':
+        raise LaunchError('DSpine2 requires a managed export; unset FLARE_CORE and omit --core')
     if args.core and env.get('QWEN4_EXPERIMENT', 'stock') != 'stock':
         raise LaunchError('kernel experiments require a separate managed export; unset FLARE_CORE and omit --core')
     args.marker = Path(env['BATCH_CORE_MARKER'] if args.parallel_draft and args.parallel > 1 else env['CORE_MARKER'])

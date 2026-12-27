@@ -103,12 +103,15 @@ Both clients accept `--cache-session FILE`. In Python, use `Session().conversati
 
 Keep Unbound + Dari and two image slots as the baseline for concurrent images. `DFLASH_DRAFTER=prexon` or `psionic` selects a separate exporter and core for Unbound `dflash2-mxfp8`, with or without the attachment cache. Neither combines with BF12 or another exporter variant. The [Prexon comparison](BENCHMARKS.md#drafters-hugepages-and-three-upstream-changes) ran on the patched 0.7.10 runtime, not the current release.
 
+`DFLASH_DRAFTER=dspine2` selects [Tencent DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7) through its own exporter and core. It requires Unbound v1 with `dflash2-mxfp8` and FP8 KV. It reads the target's attention and recurrent state and shares its embedding and head. On GB10 it accepted 13–15% more tokens per step than Dari on a cold mix and 37% more on agent turns. That gave +11% throughput for eight concurrent agent sessions, but cost 2–4% on the cold mix and 7–8% for a single stream. See [the comparison](BENCHMARKS.md#dspine2-drafter-on-hyperflare-december-27). Dari stays the default.
+
 Keep the existing `STATE_DIR` for rollback. Stop serving and remove explicit core, model-name, and executable overrides. Preview one change at a time. Omit `--dry-run` to prepare and serve. Changing only the scheduler policy reuses the signed core. A different target, embedding precision, drafter, or exporter experiment gets a separate record.
 
 ```bash
 FLARE_SCHEDULER_POLICY=interactive ./start.sh --dry-run
 DFLASH_DRAFTER=agent-v3 ./start.sh --dry-run
 DFLASH_DRAFTER=prexon ./start.sh --dry-run
+DFLASH_DRAFTER=dspine2 ./start.sh --dry-run
 QWEN4_TARGET=chiseled ./start.sh --dry-run
 QWEN4_TARGET=swift PLE_DTYPE=fp8 ./start.sh --dry-run
 QWEN4_TARGET=mako-pro PLE_DTYPE=fp8 ./start.sh --dry-run
@@ -654,7 +657,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
 | `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |
 | `FLARE_PROFILE` | `dflash2-mxfp8` (default, all eligible target projections), `mtp` (lower memory), `dflash2` (original target precision), `dflash2-head` (MXFP8 target head only), or `tether-mxfp8` (experimental Tether). |
-| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy`, and `incoai`. `prexon` and `psionic` require Unbound `dflash2-mxfp8` and their own exporter variant. They support the attachment cache but not BF12. Changing drafters requires a separate export. |
+| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy`, and `incoai`. `prexon` and `psionic` require Unbound `dflash2-mxfp8` and their own exporter variant. They support the attachment cache but not BF12. `dspine2` requires Unbound v1 `dflash2-mxfp8` with FP8 KV and its own exporter. Changing drafters requires a separate export. |
 | `DFLASH_HYBRID`, `DFLASH_CUTOFF_MODEL` | `off`, `copy`, `learned` or `both`. The last two require calibrated numeric coefficients. Each fit and mode selects its own signed export. |
 | `FLARE_QWEN4_DRAFT_TRACE` | Unset by default. Use a unique 1–64 character run ID (letters, digits, `.`, `-`, `_`) on a private calibration process. Requires the [hybrid runtime](#experimental-native-builds) and a dedicated trace export. |
 | `FLARE_QWEN4_GDN_REPLAY` | `0` by default. `1` selects the [experimental deferred-update graph](BENCHMARKS.md#recurrent-state-isolated-gpu-comparison). |

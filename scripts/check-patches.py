@@ -76,8 +76,12 @@ def main() -> int:
     args = parser.parse_args()
     failures = []
     for name, digest in setup.INPUTS.items():
-        if hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != digest:
-            failures.append(f"{name}: SHA-256 differs from tools/qwen4_setup.py")
+        try:
+            setup.verify_input(name, digest)
+        except (OSError, RuntimeError) as exc:
+            failures.append(str(exc))
+    if failures:
+        raise SystemExit('\n'.join(failures))
     for name, digest in setup.VISION_PATCHES.items():
         if hashlib.sha256((ROOT / "patches" / name).read_bytes()).hexdigest() != digest:
             failures.append(f"patches/{name}: SHA-256 differs from tools/qwen4_runtime.py")

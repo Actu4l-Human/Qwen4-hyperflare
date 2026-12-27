@@ -1093,6 +1093,53 @@ export CUDA_VISIBLE_DEVICES=0
 
 For the second teacher omit `--probe-output` and add `--no-target-mxfp8`. For the retrieval matrix repeat with `--tokens 4096` and/or `--task copy`. The 1M selector check used 15 iterations per block. No external method's reported throughput is used as the denominator.
 
+## Coherent memory mode on GB10 (December 27)
+
+[NVIDIA forum thread 389131](https://forums.developer.nvidia.com/t/dgx-spark-gb10-cdmm-driver-mode-stalls-weight-loading-at-22-mb-s-nvreg-coherentgpumemorymode-numa-fixes-it/389131) reports that in the default coherent memory mode (`NVreg_CoherentGPUMemoryMode=driver`, called CDMM), copying memory-mapped weights into GPU tensors that are already allocated can stall indefinitely. The same thread reports that `numa` mode fixes the stall. This Spark was tested on driver 620.73.04 and kernel 7.3.0-1003-nvidia-64k, with `CmaTotal: 0 kB`. The mode was switched by reloading the NVIDIA modules with the option on the `modprobe` command line. Nothing was written to `/etc`, and the host is back in `driver` mode.
+
+- **The host is affected.** The forum's reproducer copied 17,725 tensors (19.71 GiB) from five Unbound shards, with the server stopped. In `driver` mode no 100-tensor batch finished: one core ran at 98% inside libcuda, the GPU sat at 0% use, and we killed the run after 300 s. In `numa` mode all tensors finished in 13.0 s.
+- **The managed server is not affected.** Flare loaded 23.6 GiB of weights in 4.0 s after the page cache was dropped, and it was ready in 21.6–21.7 s in both modes.
+- **The new DSpine2 exporter was affected, and a code change fixed it.** Its first export stalled for more than 8 minutes while copying the 1.1 GB draft checkpoint to the GPU (`v.to(device)` from a memory-mapped `safetensors` load). Copying each tensor through page-locked host memory first, as the thread recommends, brought the load down to 0.9 s in `driver` mode. Ignition's own weight loader stages through a reused CPU buffer and finished in 16–18 s.
+- **`numa` mode did not fix the SGLang stall.** SGLang 1.0.0 was used for the DSpine2 acceptance gate. Even in `numa` mode it stalled for more than 7 minutes in `VocabParallelEmbedding.weight_loader`, again with one core in libcuda and the GPU idle.
+
+Serving speed did not measurably change. The table shows `tools/bench.py` with one fresh seed per run and the same core and settings in both modes. Decode is in tokens/s (median of 5), and prefill is in tokens/s at about 50K tokens.
+
+| Seed | driver code | numa code | driver chat | numa chat | driver prefill | numa prefill |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 | 127.8 | 122.1 | 79.3 | 75.2 | 6727 | 6893 |
+| 9 | 122.1 | 121.9 | 81.3 | 75.8 | 6726 | 6881 |
+| 10 | 123.4 | 123.9 | 79.0 | 83.7 | 6871 | 6942 |
+| 11 | 116.8 | 123.4 | 78.0 | 79.1 | 6845 | 6929 |
+| 12 | 112.6 | 123.5 | 71.1 | 76.5 | 6849 | 6838 |
+| 13 | 118.5 | 116.8 | 81.3 | 74.3 | 6865 | 6887 |
+| Mean | 120.2 | 121.9 | 78.3 | 77.4 | 6814 | 6895 |
+
+The differences are +1.4% for code, −1.1% for chat and +1.2% for prefill. Code decode alone varied from 112.6 to 127.8 within one mode, so all three differences are inside the run-to-run spread. Keep the default `driver` mode. New loaders should copy through pinned memory rather than depend on a host setting.
+
+## DSpine2 drafter on Hyperflare (December 27)
+
+[Tencent DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7) now runs inside a signed Hyperflare 0.7.11 core as the opt-in `DFLASH_DRAFTER=dspine2`. Its draft step is vendored from [Tencent/DSpine](https://github.com/Tencent/DSpine/tree/bf22f17d1d86766fe5c5d696a2ce0aa94d68d7d5) and reads the target's committed state: the five taps, final hidden, QSA selections over the FP8 KV pages, and the layer 34/38 recurrent state and boundary inputs. It shares the target's embedding and MXFP8 head. Verification is the stock sparse verifier, which receives the draft's sampled distribution. The patch is `patches/hyperflare-qwen4-dspine2.patch` on top of the default exporter stack. The first export took 3,498 s, including 1,212 s of fresh kernel tuning in a separate DSpine2 kernel cache. At eight lanes the draft holds 713 MB of weights and a 12 MB workspace (allocation sizes, not a measured peak).
+
+The comparison used the same Unbound v1.4 target, launcher settings and graph catalog. Each server was fresh, in the order Dari, DSpine2, Dari, DSpine2, and the numbers below combine both visits per arm. The panels are the prompts from the earlier SGLang acceptance gate, at eight concurrent requests: 90 cold-mix prompts from `tools/bench_draft_mix.py` and 168 AA agent turns from `tools/bench_agentperf.py`, with thinking off. Tokens per step is completion tokens divided by (completion − accepted drafts).
+
+| Panel | Dari tok/step | DSpine2 tok/step | Change | Dari tok/s | DSpine2 tok/s | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold mix, greedy | 3.512 | 4.027 | +14.7% | 318.2 | 306.7 | −3.6% |
+| Cold mix, sampled | 3.519 | 3.987 | +13.3% | 301.1 | 294.1 | −2.3% |
+| Agent turns, sampled | 4.156 | 5.684 | +36.8% | 133.7 | 148.9 | +11.4% |
+
+The tok/s columns are completion tokens divided by panel wall time. In the earlier gate, DSpine2 ran on SGLang 1.0.0 with BF16 non-expert weights, and Dari ran on Hyperflare because SGLang could not load it. DSpine2's acceptance ratios over Dari there were 1.13, 1.14 and 1.42. The port reproduces them within a few points, so the gain carries over to Unbound and to Hyperflare's numerics.
+
+A verification step costs more with DSpine2. On the greedy mix, steps took 11.0 ms with Dari and 13.1 ms with DSpine2 (+19%). The acceptance gain only pays back where acceptance is high:
+
+- **Agent turns at eight lanes:** +11.4% throughput.
+- **Cold mix at eight lanes:** −2% to −4%.
+- **Single stream** (`tools/bench.py`, four seeds per arm): code decode 117.4 vs 108.9 tok/s (−7.2%), chat 77.2 vs 70.7 (−8.4%), and 50K prefill 6,883 vs 6,744 tok/s (−2.0%). Prefill is slower because the draft's endpoint state is captured on every chunk.
+
+Quality used the 36 pinned public probes (GSM8K, MATH-500 and IFEval) with one greedy pass and four sampled seeds per server. Dari scored 31 and 31 greedy and 120 and 122 of 144 sampled. DSpine2 scored 29 and 29 greedy and 122 and 128 sampled, for 304 vs 308 of 360 overall. Greedy replies are not reproducible at eight lanes even on the same core: the two Dari visits gave identical replies on 36 of 90 prompts, and Dari vs DSpine2 agreed on 34–42 of 90. The two greedy misses are within that variation. A target-only control was not possible because these cores contain no non-speculative decode graphs.
+
+Keep Dari as the default. DSpine2 pays off only for concurrent agent work. The likely next lever is the draft's per-step cost, especially the full-vocabulary pass over the 248,320-row head that runs on every round. Receipts are in the ignored `work/dspine2-port/ab/` directory, and `work/dspine2-port/compare_ab.py` reprints the table.
+
 ## New experiments on the eight-lane control
 
 All comparisons here use one DGX Spark (GB10), verified signed cores, 4,096-row prefill, two image slots, eight lanes and a 262,144-token FP8 KV pool unless stated otherwise. Unbound + Dari, `dflash2-mxfp8` and packed prefill remain the baseline. We disabled saved scheduler timings. **Server startup is separate from request latency.** Fresh-process comparisons are not cold-machine benchmarks.

@@ -13,6 +13,8 @@ import test_qwen4_view
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "nokeepai/Qwen4-35B-A3B-Unbound-NVFP4"
 REV = "2925ce097da1f7840a408eb57cc64f5460ef07f2"
+DSPINE2 = "tencent/Qwen4-35B-A3B-DSpine2-b8"
+DSPINE2_REV = "8b1d19b17fe6ca9231eee11a6302c3782d5c97b7"
 
 
 class PrepareTest(unittest.TestCase):
@@ -294,6 +296,114 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                         self.assertRegex(refused.stderr, 'DFLASH_DRAFTER|Dari')
                         self.assertNotIn('Would run', refused.stdout)
         self.assertFalse(self.state.exists())
+
+    def test_dspine2_previews_its_pinned_export_and_never_shares_a_dari_marker(self):
+        opts = dict(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', IGNITION_BIN='')
+        for geometry, suffix in (
+            (dict(PARALLEL='1'), '-0.7.11.path'),
+            (dict(PARALLEL='2', PACKED_PREFILL='0', DFLASH_IMAGE_SLOTS='1', VISION_MULTI_IMAGE='0'),
+             '-0.7.11-batch.path'),
+            (dict(PARALLEL='8', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8'),
+             '-multi-vision8-0.7.11-batch-packed-images2.path'),
+        ):
+            with self.subTest(geometry=geometry):
+                draft = self.prepare(**opts, **geometry, DFLASH_DRAFTER='dspine2', HF_HUB_OFFLINE='1')
+                dari = self.prepare(**opts, **geometry, DFLASH_DRAFTER='dari')
+                self.assertEqual(draft.returncode, 0, draft.stderr)
+                self.assertEqual(dari.returncode, 0, dari.stderr)
+                for arg in ('/exporter-0.7.11-dspine2/venv/bin/ignition', f'{DSPINE2}@{DSPINE2_REV}',
+                            'HF_HUB_OFFLINE=1', f'/snapshots/{DSPINE2_REV}', '--speculative-method dspine2',
+                            '--draft-checkpoint', '--mtp-draft-tokens 7', '--online-mxfp8 --online-mxfp8-scope all',
+                            '--no-mtp-adaptive-verification', '--no-gpu-kv-codec',
+                            f'core-dflash2-mxfp8-dspine2{suffix}'):
+                    self.assertIn(arg, draft.stdout)
+                self.assertIn(f'core-dflash2-mxfp8-dari{suffix}', dari.stdout)
+                self.assertNotIn(f'core-dflash2-mxfp8-dari{suffix}', draft.stdout)
+                self.assertNotIn('--dflash2-drafter', draft.stdout)
+                self.assertNotIn('--draft-head-quantization', draft.stdout)
+                self.assertNotIn('--tether-ple', draft.stdout)
+                if geometry.get('VISION_MULTI_IMAGE') == '1':
+                    self.assertIn('--vision-attachment-cache-entries 8', draft.stdout)
+                    self.assertIn('--image-concurrency 2', draft.stdout)
+                    self.assertIn('--packed-prefill', draft.stdout)
+                else:
+                    self.assertNotIn('--vision-attachment-cache-entries', draft.stdout)
+                    self.assertNotIn('--packed-prefill', draft.stdout)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.activity.exists())
+
+    def test_dspine2_refuses_conflicting_export_settings_in_dry_run(self):
+        defaults = dict(DRY_RUN='1', DFLASH_DRAFTER='dspine2', FLARE_PROFILE='dflash2-mxfp8', IGNITION_BIN='')
+        for conflict, diagnostic in (
+            (dict(QWEN4_TARGET='unbound-v2'), 'Unbound'),
+            (dict(QWEN4_TARGET='qwen'), 'Unbound'),
+            (dict(FLARE_PROFILE='mtp'), 'dflash2-mxfp8'),
+            (dict(FLARE_PROFILE='tether-mxfp8'), 'dflash2-mxfp8'),
+            (dict(FLARE_PROFILE='dflash2-head'), 'dflash2-mxfp8'),
+            (dict(FLARE_PROFILE='dflash2'), 'dflash2-mxfp8'),
+            (dict(KV_CACHE_FORMAT='nvfp4_4o6kv'), 'KV'),
+            (dict(TARGET_HEAD_QUANTIZATION='bf12'), 'TARGET_HEAD_QUANTIZATION'),
+            (dict(DRAFT_HEAD_QUANTIZATION='nvfp4'), 'DRAFT_HEAD_QUANTIZATION'),
+            (dict(ONLINE_MXFP8_SCOPE='draft'), 'ONLINE_MXFP8'),
+            (dict(MIXED_PREFILL='1'), 'MIXED_PREFILL'),
+            (dict(TENSOR_PARALLEL='2'), 'TENSOR_PARALLEL'),
+            (dict(MTP_DRAFT_TOKENS='6'), 'MTP_DRAFT_TOKENS'),
+            (dict(FLARE_QWEN4_GDN_REPLAY='1'), 'replay'),
+            (dict(QWEN4_EXPERIMENT='compact-verify'), 'compact-verify'),
+            (dict(DFLASH_HYBRID='copy'), 'hybrid-draft'),
+            (dict(DFLASH_HYBRID='learned', DFLASH_CUTOFF_MODEL='v1:1,1,1,1,1'), 'hybrid-draft'),
+            (dict(DFLASH_DRAFT_SCALE='1.05'), 'adaptive-draft'),
+            (dict(FLARE_QWEN4_DRAFT_TRACE='test-run'), 'hybrid-draft'),
+            (dict(IGNITION_BIN='/custom/ignition'), 'IGNITION_BIN'),
+        ):
+            with self.subTest(conflict=conflict):
+                result = self.prepare(**(defaults | conflict))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn('Would run:', result.stdout)
+        self.assertFalse(self.state.exists())
+
+    def test_dspine2_verifies_its_two_pinned_files_before_export(self):
+        opts = dict(DFLASH_DRAFTER='dspine2', FLARE_PROFILE='dflash2-mxfp8', IGNITION_BIN='')
+        draft = (self.cache / 'hub' / f'models--{DSPINE2.replace("/", "--")}' / 'snapshots' / DSPINE2_REV)
+        # Substitute the network/tool installer and GPU exporter boundaries only.
+        tools = self.checkout / 'tools'
+        tools.mkdir()
+        (tools / 'qwen4_setup.py').write_text(
+            "import sys\nif sys.argv[1:] != ['exporter-0.7.11-dspine2']: sys.exit('wrong exporter')\n"
+        )
+        managed = self.checkout / 'work/spark-0.7.5/exporter-0.7.11-dspine2/venv/bin'
+        managed.mkdir(parents=True)
+        (managed / 'ignition').symlink_to(self.ignition)
+        self.command('hf', f'''
+set -eu
+printf 'download\\n' >> "$ACTIVITY"
+[ "$#" = 8 ] && [ "$1" = download ] && [ "$2" = '{DSPINE2}' ] || exit 70
+[ "$3" = --revision ] && [ "$4" = '{DSPINE2_REV}' ] || exit 71
+[ "$5" = --cache-dir ] && [ "$6" = "$HF_CACHE/hub" ] || exit 72
+[ "$7" = config.json ] && [ "$8" = model.safetensors ] || exit 73
+mkdir -p -- '{draft}'
+printf 'wrong' > '{draft}/config.json'
+''')
+        missing = self.prepare(**opts, HF_HUB_OFFLINE='1')
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('HF_HUB_OFFLINE', missing.stderr)
+        self.assertFalse(self.activity.exists())
+        invalid = self.prepare(**opts)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('DSpine2 config.json SHA-256 mismatch', invalid.stderr)
+        self.assertEqual(self.activity.read_text(), 'download\n')
+        invalid = self.prepare(**opts)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('DSpine2 config.json SHA-256 mismatch', invalid.stderr)
+        self.assertEqual(self.activity.read_text(), 'download\n')
+        (draft / 'config.json').unlink()
+        (draft / 'model.safetensors').write_bytes(b'wrong')
+        invalid = self.prepare(**opts)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('DSpine2 model.safetensors SHA-256 mismatch', invalid.stderr)
+        self.assertEqual(self.activity.read_text(), 'download\n')
+        self.assertFalse(list(self.state.glob('core-*.path')))
 
     def test_single_lane_and_batched_mxfp8_use_separate_markers(self):
         result = self.prepare(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='1')

@@ -13,6 +13,8 @@ import qwen4_setup as setup
 
 DEFAULT_EXPORTER = 'exporter-0.7.11-multi-vision'
 DRAFTER_EXPORTER = 'exporter-0.7.11-multi-vision-drafters'
+DSPINE2_EXPORTER = 'exporter-0.7.11-dspine2'
+DSPINE2_PATCH = 'patches/hyperflare-qwen4-dspine2.patch'
 RUNTIME = 'runtime-0.7.11-vision'
 RUNTIME_DIR = setup.RUNTIMES[RUNTIME][0]
 
@@ -29,10 +31,26 @@ class SetupTest(unittest.TestCase):
 
     def test_offline_missing_tools_never_prompt_or_download(self):
         for component in setup.COMPONENTS:
+            if component == DSPINE2_EXPORTER and not setup.INPUTS.get(DSPINE2_PATCH):
+                continue
             with self.subTest(component=component), self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
                 setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_not_called()
         self.rust.assert_not_called()
+        self.build.assert_not_called()
+
+    def test_dspine2_requires_a_matching_patch_even_when_the_exporter_exists(self):
+        self.provide_exporter(self.root / DSPINE2_EXPORTER, None, None)
+        project = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        recipe = project / DSPINE2_PATCH
+        recipe.parent.mkdir()
+        recipe.write_bytes(b'modified recipe patch')
+        with patch.object(setup, 'PROJECT', project):
+            for digest, message in (('', 'not pinned'), ('0' * 64, 'SHA-256 mismatch')):
+                with self.subTest(digest=digest), patch.dict(setup.INPUTS, {DSPINE2_PATCH: digest}):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        setup.ensure(self.root, DSPINE2_EXPORTER, offline=True)
+        self.prereqs.assert_not_called()
         self.build.assert_not_called()
 
     @staticmethod
@@ -341,6 +359,8 @@ class ReleaseSetupTest(unittest.TestCase):
 
     def test_all_pinned_exporter_inputs_exist_and_match_their_digests(self):
         for name, digest in setup.INPUTS.items():
+            if name == DSPINE2_PATCH and not digest:
+                continue
             with self.subTest(name=name):
                 path = setup.PROJECT / name
                 self.assertTrue(path.is_file(), path)
@@ -358,6 +378,8 @@ class ReleaseSetupTest(unittest.TestCase):
 
         for release, (runtime_rev, recipes_rev) in setup.RELEASES.items():
             for variant, recipe_patches in setup.VARIANTS.items():
+                if variant == 'dspine2' and not setup.INPUTS[DSPINE2_PATCH]:
+                    continue
                 with self.subTest(release=release, variant=variant):
                     component = f'exporter-{release}-{variant}'
                     with patch.object(setup.subprocess, 'run', side_effect=build_command) as run:

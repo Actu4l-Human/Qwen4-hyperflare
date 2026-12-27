@@ -32,11 +32,14 @@ RUNTIMES = {f'runtime-{release}-vision': (runtime_dir(release), release) for rel
 # independently qualified stack; an installed exporter is never rebuilt when its row changes,
 # so a changed stack needs a new variant name.
 _BASE = ('patches/hyperflare-qwen4-079-base.patch', 'patches/hyperflare-qwen4-079-multi-vision.patch')
+DSPINE2_PATCH = 'patches/hyperflare-qwen4-dspine2.patch'
+DSPINE2_PATCH_SHA256 = '149d0819e02789cd283bd9c86bf186e80fefce03ed3f3691fbaacb82dc767d08'
 VARIANTS = {
     # Every profile, pinned drafter and FP8- or NVFP4-table target, with or without the attachment cache.
     'multi-vision': _BASE,
     # The same recipe with two more pinned drafters. Dari installations keep their exporter.
     'multi-vision-drafters': (*_BASE, 'patches/hyperflare-qwen4-079-drafters.patch'),
+    'dspine2': (*_BASE, DSPINE2_PATCH),
     'bf12': ('patches/hyperflare-recipes-bf12-csr.patch', *_BASE, 'patches/hyperflare-qwen4-079-bf12-head.patch'),
     # BF16 layout: fused BF16 routed experts of the BF16 sources and merged adapters, and BF16 n-gram tables.
     'native': (*_BASE, 'patches/hyperflare-qwen4-native.patch'),
@@ -64,6 +67,7 @@ INPUTS = {
     'patches/hyperflare-qwen4-079-base.patch': '76b924a8ef0589e074a76f9b50902d0cccfd65a14aec9a905fb2c55b71154db9',
     'patches/hyperflare-qwen4-079-multi-vision.patch': 'cf317eca110bece151252c3d573ddc132ecd799cc9077ece88086d8eb51d0fbf',
     'patches/hyperflare-qwen4-079-drafters.patch': 'f82831a4e5d6411b1044360da2a73953be256cb37b01808e24ea5467d8da19dd',
+    DSPINE2_PATCH: DSPINE2_PATCH_SHA256,
     'patches/hyperflare-recipes-bf12-csr.patch': 'db8b564ec478d7e41df78afce69168fdb61fc331a84a6ec015a35a50f78b965e',
     'patches/hyperflare-qwen4-079-bf12-head.patch': '3d33e92bc9a533151ec741ff990542bd80f8230e7288eea540c8ad60f7ba6cc8',
     'patches/hyperflare-qwen4-native.patch': '265ea6291ef58135e5a830967ef8600690235356659da403cb2a2631f14890f7',
@@ -244,10 +248,17 @@ def _install_vision_runtime(root, lock, target, release):
     shutil.rmtree(stage)
 
 
+def verify_input(name, digest):
+    if not digest:
+        raise RuntimeError(f'{name}: SHA-256 not pinned in tools/qwen4_setup.py')
+    if hashlib.sha256((PROJECT / name).read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f'{name}: SHA-256 mismatch; restore the pinned checkout before preparing')
+
+
 def _install_exporter(root, lock, component):
     for name, digest in INPUTS.items():
-        if hashlib.sha256((PROJECT / name).read_bytes()).hexdigest() != digest:
-            raise RuntimeError(f'{name}: SHA-256 mismatch; restore the pinned checkout before preparing')
+        if name != DSPINE2_PATCH:
+            verify_input(name, digest)
     ensure_prerequisites()
     _reclaim_interrupted(root, lock.fileno())
     # Venv scripts and editable builds record absolute paths. Publish a link, never
@@ -270,6 +281,8 @@ def _install_exporter(root, lock, component):
 def ensure(root, component, *, offline):
     if component not in COMPONENTS:
         raise ValueError('unknown setup component')
+    if component in EXPORTERS and DSPINE2_PATCH in EXPORTERS[component][1]:
+        verify_input(DSPINE2_PATCH, INPUTS[DSPINE2_PATCH])
     root.parent.mkdir(mode=0o700, exist_ok=True)
     work = root.parent.lstat()
     if not stat.S_ISDIR(work.st_mode) or work.st_uid != os.getuid():

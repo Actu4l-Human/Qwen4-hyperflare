@@ -33,6 +33,7 @@ fi
 managed_bin="$QWEN4_TOOLS/$exporter/venv/bin"
 ignition=${IGNITION_BIN:-"$managed_bin/ignition"}
 export_cmd=("$ignition" export "$view" --gpus 0 --max-concurrency "$PARALLEL")
+draft_pins=()
 if [[ $FLARE_PROFILE != mtp ]]; then
   if (( PARALLEL > 1 )); then
     (( DFLASH_IMAGE_SLOTS <= PARALLEL )) || die 'DFLASH_IMAGE_SLOTS cannot exceed PARALLEL for a batch export'
@@ -45,20 +46,37 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   if [[ $FLARE_PROFILE == *-mxfp8 ]]; then scope=all; fi
   if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
     method=tether
-    tether_repo=Avifenesh/Qwen4-35B-A3B-Tether
-    tether_rev=c394ae253056d411d9d504c40720f21747ad2074
-    tether_dir="$hub/models--${tether_repo//\//--}/snapshots/$tether_rev"
-    export_cmd+=(--draft-checkpoint "$tether_dir" --tether-ple)
+    draft_label=Tether
+    draft_repo=Avifenesh/Qwen4-35B-A3B-Tether
+    draft_rev=c394ae253056d411d9d504c40720f21747ad2074
+    draft_pins=(config.json=b7b418a7e3312b82abdd7658ea2e3990def4bbe8fe97de51f4347ac2530919f3
+                model.safetensors=608e93b278412cdcc1c1660a747bbf073453b16c20d1f4119c6360f7115fdc3e)
+  elif [[ $DFLASH_DRAFTER == dspine2 ]]; then
+    method=dspine2
+    draft_label=DSpine2
+    draft_repo=tencent/Qwen4-35B-A3B-DSpine2-b8
+    draft_rev=8b1d19b17fe6ca9231eee11a6302c3782d5c97b7
+    draft_pins=(config.json=a14008d3d3c814c53f125e384449ea89c6912ad2a9fe8ec0c444734769bac7ad
+                model.safetensors=a2fce3be9c800aac4d8e429abcf5898e362614666bbd4d1337a045e5ee6b1af2)
   fi
-  export_cmd+=(--speculative-method "$method" --mtp-draft-tokens 7 --online-mxfp8
-               --online-mxfp8-scope "$scope" --draft-head-quantization nvfp4)
+  if (( ${#draft_pins[@]} )); then
+    draft_dir="$hub/models--${draft_repo//\//--}/snapshots/$draft_rev"
+    export_cmd+=(--draft-checkpoint "$draft_dir")
+    if [[ $method == tether ]]; then export_cmd+=(--tether-ple); fi
+  fi
+  export_cmd+=(--speculative-method "$method" --mtp-draft-tokens 7 --online-mxfp8 --online-mxfp8-scope "$scope")
+  if [[ $method == dspine2 ]]; then
+    export_cmd+=(--no-mtp-adaptive-verification)
+  else
+    export_cmd+=(--draft-head-quantization nvfp4)
+  fi
   if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
     export_cmd+=(--target-head-quantization bf12)
   elif [[ $FLARE_PROFILE == dflash2-head ]]; then
     export_cmd+=(--target-head-quantization mxfp8)
   fi
   export_cmd+=(--no-gpu-kv-codec)
-  if [[ $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
+  if [[ $method == dflash2 && $DFLASH_DRAFTER != radixark ]]; then export_cmd+=(--dflash2-drafter "$DFLASH_DRAFTER"); fi
   if [[ $DFLASH_DRAFTER == agent-merge ]]; then
     merge_repo=ARRANCORE/DFlash2-Qwen4-35B-A3B-Agent-Merge
     merge_rev=12bf66bee23b4d766aff8561c7956492831a5c85
@@ -70,7 +88,6 @@ if [[ $FLARE_PROFILE != mtp ]]; then
   case $recipe_variant in
     hybrid-experts) export_cmd+=(--force-moe-decode-a16) ;;
     replay) export_cmd+=(--gdn-replay) ;;
-    multi-vision) export_cmd+=(--vision-attachment-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES") ;;
     hybrid-draft|adaptive-draft)
       if [[ -n ${DFLASH_DRAFT_SCALE:-} ]]; then export_cmd+=(--dflash2-draft-scale "$DFLASH_DRAFT_SCALE"); fi
       if [[ -n ${FLARE_QWEN4_DRAFT_TRACE:-} ]]; then
@@ -80,6 +97,7 @@ if [[ $FLARE_PROFILE != mtp ]]; then
         if [[ -n ${DFLASH_CUTOFF_MODEL:-} ]]; then export_cmd+=(--dflash2-cutoff-model "$DFLASH_CUTOFF_MODEL"); fi
       fi ;;
   esac
+  if [[ $VISION_MULTI_IMAGE == 1 ]]; then export_cmd+=(--vision-attachment-cache-entries "$VISION_EMBEDDING_CACHE_ENTRIES"); fi
   if [[ $KV_CACHE_FORMAT != fp8 ]]; then export_cmd+=(--kv-cache-format "$KV_CACHE_FORMAT"); fi
 else
   export_cmd+=(--mtp-expert-quantization nvfp4 --no-gpu-kv-codec)
@@ -92,6 +110,9 @@ if [[ $DRY_RUN == 1 ]]; then
   log "Would verify $PINNED_MODEL@$PINNED_REVISION in $snapshot (HF_HUB_OFFLINE=$HF_HUB_OFFLINE)"
   if [[ -n ${ADAPTER_REPO:-} ]]; then log "Would verify and merge $ADAPTER_REPO@$ADAPTER_REVISION"; fi
   if [[ $DFLASH_DRAFTER == agent-merge ]]; then log "Would verify and convert $merge_repo@$merge_rev"; fi
+  if (( ${#draft_pins[@]} )); then
+    log "Would verify $draft_repo@$draft_rev in $draft_dir (HF_HUB_OFFLINE=$HF_HUB_OFFLINE)"
+  fi
   printf 'Would run:'; printf ' %q' "${export_cmd[@]}"; printf '\n'
   log "Would record the exported model.safetensors path in $CORE_MARKER"
   exit 0
@@ -171,33 +192,31 @@ if [[ $DFLASH_DRAFTER == agent-merge ]]; then
   export HF_HUB_CACHE="$hub"
 fi
 
-if [[ $FLARE_PROFILE == tether-mxfp8 ]]; then
-  # Tether requires a local directory. Reject metadata that would take
-  # precedence over the verified single-file weights in Ignition.
-  check_tether() {
-    local asset expected actual
-    [[ ! -e $tether_dir/manifest.json && ! -e $tether_dir/model.safetensors.index.json ]] ||
-      die 'unexpected Tether manifest or shard index'
+if (( ${#draft_pins[@]} )); then
+  check_draft() {
+    local pin asset actual
+    # Do not let metadata override the verified single-file weights.
+    for asset in manifest.json model.safetensors.index.json; do
+      [[ ! -e $draft_dir/$asset && ! -L $draft_dir/$asset ]] ||
+        die "unexpected $draft_label manifest or shard index"
+    done
     missing=()
-    for asset in config.json model.safetensors; do
-      if [[ ! -e $tether_dir/$asset && ! -L $tether_dir/$asset ]]; then
+    for pin in "${draft_pins[@]}"; do
+      asset=${pin%=*}
+      if [[ ! -e $draft_dir/$asset && ! -L $draft_dir/$asset ]]; then
         missing+=("$asset")
         continue
       fi
-      [[ -f $tether_dir/$asset ]] || die "invalid Tether asset: $asset"
-      case $asset in
-        config.json) expected=b7b418a7e3312b82abdd7658ea2e3990def4bbe8fe97de51f4347ac2530919f3 ;;
-        model.safetensors) expected=608e93b278412cdcc1c1660a747bbf073453b16c20d1f4119c6360f7115fdc3e ;;
-      esac
-      actual=$(sha256sum < "$tether_dir/$asset")
-      [[ ${actual%% *} == "$expected" ]] || die "Tether $asset SHA-256 mismatch"
+      [[ -f $draft_dir/$asset ]] || die "invalid $draft_label asset: $asset"
+      actual=$(sha256sum < "$draft_dir/$asset")
+      [[ ${actual%% *} == "${pin#*=}" ]] || die "$draft_label $asset SHA-256 mismatch"
     done
   }
-  check_tether
+  check_draft
   if (( ${#missing[@]} )); then
-    download "$tether_repo" "$tether_rev" "${missing[@]}"
-    check_tether
-    (( ${#missing[@]} == 0 )) || die 'Tether checkpoint incomplete after download'
+    download "$draft_repo" "$draft_rev" "${missing[@]}"
+    check_draft
+    (( ${#missing[@]} == 0 )) || die "$draft_label checkpoint incomplete after download"
   fi
 fi
 
@@ -221,6 +240,8 @@ if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:
     kernels += '-adaptive-draft'
+if os.environ['DFLASH_DRAFTER'] == 'dspine2':
+    kernels += '-dspine2'
 if os.environ['B12X_DYNAMIC_DETERMINISTIC_OUTPUT'] == '1':
     kernels += '-deterministic'
 for key, path in [('hub_cache', hub), ('core_cache', state / 'cores'), ('kernel_cache', state / kernels)]:
