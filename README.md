@@ -80,7 +80,9 @@ In Python, `client.model_sampling(client.model_id(), lookup=True)` returns the s
 
 A managed plan or start prints `Hyperflare 0.7.11: exporter and runtime`, followed by ` (FLARE_VERSION unset)` when defaulted. With `FLARE_CORE`, it prints `runtime (FLARE_CORE supplies the core)` instead of `exporter and runtime`. The line is omitted when `FLARE_BIN` or `IGNITION_BIN` is set.
 
-To add a release, pin its Hyperflare and recipe revisions in `RELEASES` in [tools/qwen4_setup.py](tools/qwen4_setup.py) and list the release in `pinned_releases` in [scripts/config.sh](scripts/config.sh). Update the latest pin in both files if the release becomes the default. CI runs `python3 -B scripts/check-patches.py` to check every shipped stack on every pinned release. The check also rejects mismatched pinned digests and shipped patches outside a checked stack. It fetches the pinned sources unless you pass `--hyperflare DIR --recipes DIR` for local repositories with those commits.
+[scripts/config.sh](scripts/config.sh) resolves `FLARE_VERSION` once against [model/stack.json](model/stack.json) and exports `STACK_RELEASE`. To add a release, pin its `engine` and `recipes` commits together under `releases` in that manifest. Re-export for the new release. Change `latest` only after [GPU qualification](#manual-gb10-gate-for-pin-changes).
+
+CI runs `python3 -B scripts/check-patches.py` to check every shipped stack on every pinned release. The check also rejects mismatched pinned digests and shipped patches outside a checked stack. It fetches the pinned sources unless you pass `--hyperflare DIR --recipes DIR` for local repositories with those commits.
 
 ### Opt-in agent runtime
 
@@ -155,9 +157,9 @@ The launcher selects one exporter variant per run. Do not combine independent re
 
 The pinned exporter uses MSE fitting for `--draft-head-quantization nvfp4`. The pinned runtime enables programmatic dependent launch on capable GPUs and supports disk restore. The managed build also carries [upstream PR #1270](https://github.com/NVIDIA/hyperflare-inference/pull/1270), which checkpoints where prompts diverge, and [upstream PR #1352](https://github.com/NVIDIA/hyperflare-inference/pull/1352), which can also checkpoint the last full prefill chunk of one long message, so an edit near its end reuses the text before it. It does so only when free snapshot rows exist and the remaining text is short; see the [chunk-end checkpoint trial](BENCHMARKS.md#chunk-end-checkpoints-pr-1352). None of these needs a separate setting or runtime variant.
 
-For a custom runtime, install Rust and the upstream build prerequisites. In a clean source directory, check out the Hyperflare revision for the selected release from `RELEASES` in [tools/qwen4_setup.py](tools/qwen4_setup.py). Apply the ten patches in `VISION_PATCHES` order from [tools/qwen4_runtime.py](tools/qwen4_runtime.py), then one lab stack:
+For a custom runtime, install Rust and the upstream build prerequisites. In a clean source directory, check out the selected release's `engine` commit from [model/stack.json](model/stack.json). Apply the ten `runtime.patches` in order, then one stack from `lab.runtime`:
 
-- [Hybrid draft](patches/hyperflare-hybrid-draft.patch). For scaled tracing, apply [adaptive draft](patches/hyperflare-adaptive-draft.patch) after it.
+- [Hybrid draft](model/patches/hyperflare-hybrid-draft.patch). For scaled tracing, apply [adaptive draft](model/patches/hyperflare-adaptive-draft.patch) after it.
 - [Prefix coalescing](patches/hyperflare-prefix-coalesce.patch).
 - [Speculative batch recheck (PR #1416)](patches/hyperflare-pr1416-speculative-batch-recheck.patch).
 
@@ -171,9 +173,12 @@ src="$PWD/work/flare-0711-prefix-coalesce"
   git -C "$src" checkout --detach bf94837e48acaba844eea1718be6f32c2115d4c2
   for patch in vision-embeddings multi-vision retention pr1266-shared-snapshot-pages \
       pr1288-speculative-occupancy-costs pr1320-vision-slot-release pr1270-divergence-checkpoints \
-      pr1377-host-page-size qwen-required-tool-entry pr1352-chunk-end-checkpoints prefix-coalesce; do
+      pr1377-host-page-size; do
     git -C "$src" apply "$PWD/patches/hyperflare-$patch.patch"
   done
+  git -C "$src" apply "$PWD/model/patches/hyperflare-qwen-required-tool-entry.patch"
+  git -C "$src" apply "$PWD/patches/hyperflare-pr1352-chunk-end-checkpoints.patch"
+  git -C "$src" apply "$PWD/patches/hyperflare-prefix-coalesce.patch"
   CARGO_TARGET_DIR="$src/target" cargo build --locked --release \
     --manifest-path "$src/flare-cli/Cargo.toml" --bin flare
 ) && export FLARE_BIN="$src/target/release/flare"
@@ -183,9 +188,9 @@ Leave `FLARE_VERSION` unset or set it to `0.7.11`. Set the option for your lab b
 
 CPU checks exercised recipe loading, state layout, draft and verification logic, and coalescing decisions. They did not verify GPU table delivery, expert conversion, or four-bit KV execution. They also did not verify CUDA graph capture, live copy acceptance or confidence traces, GPU checkpoint reuse, output parity, or serving performance for the experiments.
 
-To trace active lanes, set **both** `DFLASH_DRAFT_SCALE` and `FLARE_QWEN4_DRAFT_TRACE`, even for scale `1.00`. Keep the scale fixed through collection, fitting and evaluation. Add `--by-lanes` to the fit command below to derive thresholds for one, two to four, and five or more live rows. The fitted JSON reports the collection scale; use that same value with the returned `model`. The three cutoffs are chosen from calibration, not the final test or timing requests. Use `python3 tools/compare_draft_mix.py CONTROL.json CANDIDATE.json` on complete timing receipts. It refuses mismatched prompts, seeds, grade coverage, sampling or cache hits and reports both wall time and time per output token.
+To trace active lanes, set **both** `DFLASH_DRAFT_SCALE` and `FLARE_QWEN4_DRAFT_TRACE`, even for scale `1.00`. Keep the scale fixed through collection, fitting and evaluation. Add `--by-lanes` to the fit command below to derive thresholds for one, two to four, and five or more live rows. The fitted JSON reports the collection scale; use that same value with the returned `model`. The three cutoffs are chosen from calibration, not the final test or timing requests. Use `python3 model/tools/compare_draft_mix.py CONTROL.json CANDIDATE.json` on complete timing receipts. It refuses mismatched prompts, seeds, grade coverage, sampling or cache hits and reports both wall time and time per output token.
 
-For a cutoff fit, use only a **private test server with synthetic traffic**. Restart the trace core with a distinct run ID for each `tools/bench_draft_mix.py --split train|calibration|test --receipt FILE` run. Only the three calibration splits opt in using the `qwen4-draft-v1:` namespace prefix. Readiness probes and ordinary requests do not. Keep the corresponding `flare.log` files separate. Fit with `python3 tools/fit_draft.py --train train.log --calibration calibration.log --test test.log --output fit.json`. The fitter refuses overlapping run IDs, insufficient samples and cutoffs that fail the held-out cost test. Unset `FLARE_QWEN4_DRAFT_TRACE` before exporting and timing a policy. Reserve `--split benchmark` for timing. The fit's cost model is a screening rule, not a speedup measurement.
+For a cutoff fit, use only a **private test server with synthetic traffic**. Run `python3 model/tools/bench_draft_mix.py --split train --receipt train.json` and repeat with `calibration` and `test`, each with its own receipt. Restart the trace core with a distinct run ID before each run. Only the three calibration splits opt in using the `qwen4-draft-v1:` namespace prefix. Readiness probes and ordinary requests do not. Keep the corresponding `flare.log` files separate. Fit with `python3 model/tools/fit_draft.py --train train.log --calibration calibration.log --test test.log --output fit.json`. The fitter refuses overlapping run IDs, insufficient samples and cutoffs that fail the held-out cost test. Unset `FLARE_QWEN4_DRAFT_TRACE` before exporting and timing a policy. Reserve `--split benchmark` for timing. The fit's cost model is a screening rule, not a speedup measurement.
 
 For a lane-aware fit, add `--by-lanes` to the `fit_draft.py` command. The default compares the lost accepted proposals with a fixed cost of 0.15 per withdrawn slot. To estimate that cost from **calibration only**, also pass `--measure-slot-costs`. This uses one CUDA timing per fully opted-in launch, grouped by active rows, captured batch capacity and the first lane's context-length bin. It fails if the sample lacks width variation or a usable cost estimate. The resulting slopes include the proposal and target work. A shorter proposal may still run on exactly the same padded graph; check the uninstrumented wall time before adopting a cutoff.
 
@@ -204,16 +209,16 @@ To benchmark a specific workload:
 
 Use `scripts/prepare.sh` to export without serving or to re-export. Stop the server first and set the profile and concurrency in [.env](.env.example). The launcher prepares a missing core automatically unless `PREPARE=0`. `FLARE_CORE` bypasses preparation. For example, MTP records the absolute path of `model.safetensors` in `$STATE_DIR/core-0.7.11.path`.
 
-The [installer](tools/qwen4_setup.py) builds Ignition and the managed Flare runtime from [Hyperflare `bf94837`](https://github.com/NVIDIA/hyperflare-inference/commit/bf94837e48acaba844eea1718be6f32c2115d4c2). Every exporter variant uses [recipes `92d9f7f3`](https://github.com/local-inference-lab/hyperflare-recipes/commit/92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9). The installer verifies patch and lock digests and uses [verified ARM64 archives](tools/qwen4_assets.py) for uv and Rust. All exporters use [`requirements/uv.lock`](requirements/uv.lock). Upstream's Python lock did not change between 0.7.9 and 0.7.11. The locked environment includes `hf` and pins [FlashInfer `040a51d9`](https://github.com/local-inference-lab/flashinfer/commit/040a51d9bb548dd7915d08aea68c5d5463596f05). The installer leaves global Python packages, Rust toolchains, and shell profiles unchanged. The public checkpoint does not need `HF_TOKEN`. Use protected credential storage if you need an authenticated download.
+The [installer](tools/toolchain.py) builds Ignition and the managed Flare runtime from [Hyperflare `bf94837`](https://github.com/NVIDIA/hyperflare-inference/commit/bf94837e48acaba844eea1718be6f32c2115d4c2). Every exporter variant uses [recipes `92d9f7f3`](https://github.com/local-inference-lab/hyperflare-recipes/commit/92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9). The installer verifies patch and lock digests and uses [verified ARM64 archives](tools/assets.py) for uv and Rust. All exporters use [`requirements/uv.lock`](requirements/uv.lock). Upstream's Python lock did not change between 0.7.9 and 0.7.11. The locked environment includes `hf` and pins [FlashInfer `040a51d9`](https://github.com/local-inference-lab/flashinfer/commit/040a51d9bb548dd7915d08aea68c5d5463596f05). The installer leaves global Python packages, Rust toolchains, and shell profiles unchanged. The public checkpoint does not need `HF_TOKEN`. Use protected credential storage if you need an authenticated download.
 
 - [Preparation dependencies](patches/hyperflare-prepare-deps.patch): verify hashes for isolated ARM64 build dependencies, use Pillow 13 and remove the unused Accelerate dependency, including the Transformers `torch` extra.
 - [GPU KV codec switch](patches/hyperflare-no-gpu-kv-codec.patch): rebased onto 0.7.11. The 0.7.11 exporters pass `--no-gpu-kv-codec` to avoid reserving GPU resources for the codec. This export setting is separate from the runtime disk cache limit.
 - [Forward cache per interpreter](patches/hyperflare-forward-cache-python.patch): the 0.7.11 exporters key cached compiled forwards by the exact Python build. Without it, a kernel cache left by Ubuntu's Python 3.12 makes the next export on the managed CPython 3.12.16 stop with `Compile package was created with a different Python version`. The tuned kernels in the same cache stay reusable.
-- [Qwen4 base](patches/hyperflare-qwen4-079-base.patch) and [multi-vision](patches/hyperflare-qwen4-079-multi-vision.patch): add Qwen4 scale handling, packed short-text prefill, pinned drafter selection, and the per-attachment vision cache graph. The `multi-vision` exporter also builds uncached cores.
-- [BF12+CSR target head](patches/hyperflare-qwen4-079-bf12-head.patch) with [recipe PR #552](patches/hyperflare-recipes-bf12-csr.patch): enables `--target-head-quantization bf12` on `exporter-0.7.11-bf12`.
-- [Prexon and Psionic drafters](patches/hyperflare-qwen4-079-drafters.patch): pins both drafters for `exporter-0.7.11-multi-vision-drafters`. Dari uses `exporter-0.7.11-multi-vision`.
-- [BF16 layout](patches/hyperflare-qwen4-native.patch) (fused BF16 routed experts and BF16 n-gram tables), [Eidonix hybrid experts](patches/hyperflare-qwen4-hybrid-experts.patch), and [Agent-Merge](patches/hyperflare-qwen4-agent-merge.patch) select the `native`, `hybrid-experts`, and `agent-merge` exporters, respectively. The `agent-merge` stack includes the BF16 layout patch.
-- [Four-bit target KV](patches/hyperflare-qwen4-nvfp4-kv.patch), [GDN replay](patches/hyperflare-qwen4-replay.patch), [sorted head](patches/hyperflare-qwen4-sorted-head.patch), [compact verification](patches/hyperflare-qwen4-compact-verify.patch), and [hybrid](patches/hyperflare-qwen4-hybrid-draft.patch) or [adaptive draft](patches/hyperflare-qwen4-adaptive-draft.patch) each use a separate exporter stack. The adaptive stack includes the hybrid patch.
+- [Qwen4 base](model/patches/hyperflare-qwen4-079-base.patch) and [multi-vision](model/patches/hyperflare-qwen4-079-multi-vision.patch): add Qwen4 scale handling, packed short-text prefill, pinned drafter selection, and the per-attachment vision cache graph. The `multi-vision` exporter also builds uncached cores.
+- [BF12+CSR target head](model/patches/hyperflare-qwen4-079-bf12-head.patch) with [recipe PR #552](patches/hyperflare-recipes-bf12-csr.patch): enables `--target-head-quantization bf12` on `exporter-0.7.11-bf12`.
+- [Prexon and Psionic drafters](model/patches/hyperflare-qwen4-079-drafters.patch): pins both drafters for `exporter-0.7.11-multi-vision-drafters`. Dari uses `exporter-0.7.11-multi-vision`.
+- [BF16 layout](model/patches/hyperflare-qwen4-native.patch) (fused BF16 routed experts and BF16 n-gram tables), [Eidonix hybrid experts](model/patches/hyperflare-qwen4-hybrid-experts.patch), and [Agent-Merge](model/patches/hyperflare-qwen4-agent-merge.patch) select the `native`, `hybrid-experts`, and `agent-merge` exporters, respectively. The `agent-merge` stack includes the BF16 layout patch.
+- [Four-bit target KV](model/patches/hyperflare-qwen4-nvfp4-kv.patch), [GDN replay](model/patches/hyperflare-qwen4-replay.patch), [sorted head](model/patches/hyperflare-qwen4-sorted-head.patch), [compact verification](model/patches/hyperflare-qwen4-compact-verify.patch), and [hybrid](model/patches/hyperflare-qwen4-hybrid-draft.patch) or [adaptive draft](model/patches/hyperflare-qwen4-adaptive-draft.patch) each use a separate exporter stack. The adaptive stack includes the hybrid patch.
 
 Preparation checks the [pinned checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/2925ce097da1f7840a408eb57cc64f5460ef07f2) and creates a separate view of its ModelOpt shards and compatible tokenizer. It never runs model-repository Python or rewrites the original files. Ignition prepares vision and, for MTP, quantizes the BF16 draft experts to NVFP4. To work offline after setup, set `HF_HUB_OFFLINE=1`; missing tools or checkpoint files then require an online run.
 
@@ -223,9 +228,11 @@ Set `FLARE_CORE` in `.env` to the absolute primary `.safetensors` path of a sing
 
 ### Upgrade an existing installation
 
-Stop the old server with its original checkout and settings. Keep the same account and private `STATE_DIR`. Preserve the old tools, signed core, companions, and trust store for rollback. Remove obsolete settings (`FLARE_PRESET`, `B12X_PROFILE`, `PREFILL_KERNELS`, `DFLASH_ALPHA`, and `SHARED_PREFIX_CHECKPOINTS`) and any old `FLARE_VERSION` pin from `.env` and the shell. To return to managed tools and automatic cache selection, also clear manual executable, core, and vision overrides.
+**Run `./stop.sh` with the original checkout and settings before updating.** The shared launcher checks `STACK_LAUNCH_ID` instead of `QWEN4_LAUNCH_ID` and cannot identify a server started by the old launcher. Keep the same account and private `STATE_DIR`. Preserve the old tools, signed core, companions, and trust store for rollback. Remove obsolete settings (`FLARE_PRESET`, `B12X_PROFILE`, `PREFILL_KERNELS`, `DFLASH_ALPHA`, and `SHARED_PREFIX_CHECKPOINTS`) and any old `FLARE_VERSION` pin from `.env` and the shell. To return to managed tools and automatic cache selection, also clear manual executable, core, and vision overrides.
 
-The default eight-lane attachment-cache record is unchanged. If you already exported that core on 0.7.11, the launcher reuses it. Other profiles export once on first use after the upgrade because their records now carry the release. If `PREPARE=0`, run `scripts/prepare.sh` before starting. Subsequent launches reuse the new record.
+The shared launcher keeps the existing 0.7.11 runtime directory and release-specific core records, including the default eight-lane attachment-cache record. Check the paths with `./start.sh --dry-run`. Profiles with only an untagged or older release's record need one export before first use. If `PREPARE=0`, run `scripts/prepare.sh` before starting. Subsequent launches reuse the new record.
+
+The managed exporter now pins Transformers 5.25.1, Hugging Face Hub 2.4.0 and Tokenizers 0.23.3. If preparation reports `exporter dependency lock missing or changed`, stop the server and move only the named `exporter-…` symlink aside. Leave its build directory and lock intact. Retry `scripts/prepare.sh` with downloads enabled for each affected variant. Update a custom `IGNITION_BIN` separately. [Qualify new exports on the GPU](#manual-gb10-gate-for-pin-changes) before replacing a working deployment.
 
 This checkout cannot serve cores exported with Hyperflare 0.7.5 and does not read their untagged records. To keep serving those cores, use `b3be7d0`, the last commit that supports them, with its original tools and state. The launcher never deletes old tool directories. After verifying that you no longer need them for rollback, you can remove unused `flare`, `exporter`, `exporter-packed`, `exporter-drafters`, `exporter-next*`, `exporter-0.7.9-*`, and `flare-0.7.10-*` directories under `work/spark-0.7.5/`. The parent directory keeps its historical name so current installs stay in place.
 
@@ -733,9 +740,34 @@ For a running server, `python3 tools/bench.py` reads Hyperflare's final streamin
 
 For matched sampling, use `python3 tools/bench.py --seed 8321` or `python3 tools/bench_streams.py http://127.0.0.1:8888 --seed 8321`. Both disable thinking and report the requested settings separately from the server's advertised sampling limits. A successful response does not prove the server used the requested temperature. TTFT starts at the request and ends at the first streamed content or reasoning text. Prefill throughput is based on uncached tokens; the streams tool reports the median of individual rates, not the ratio of two medians.
 
-`scripts/check-offline.sh` runs Bash syntax checks and the Python tests, including the standalone benchmark-statistics check. The launcher tests exercise local HTTP processes, not CUDA inference.
+### Maintain the launcher and Qwen4 files
 
-The `recipe-cpu` CI job applies the base and multi-vision patches to a disposable checkout of the pinned recipes. [scripts/check-recipe.py](scripts/check-recipe.py) runs the embedded numerical regressions with CPU PyTorch without importing GPU-only recipe modules. A separate CI job runs [the patch stack check](#hyperflare-release-selection). Neither job tests checkpoint loading, CUDA graph capture, or serving.
+This repository owns [model/](model/), `README.md`, `BENCHMARKS.md`, `AGENTS.md` and `.env.example`. [template.json](template.json) lists the shared files from `Actu4l-Human/hyperflare-template`. Change those files in the template, then sync them here. Do not edit the shared files or [template.lock](template.lock) by hand.
+
+- [scripts/config.sh](scripts/config.sh) reads `.env` as literal data and accepts extra keys from [model/env-keys.txt](model/env-keys.txt). [model/config.sh](model/config.sh) selects the target, drafter, profile, exporter variant and core records.
+- [scripts/prepare.sh](scripts/prepare.sh) runs the export. [model/prepare.sh](model/prepare.sh) supplies Qwen4 checkpoint checks, export options and kernel cache selection.
+- `start.sh` and `stop.sh` call [tools/service.py](tools/service.py). [model/launch.py](model/launch.py) supplies Qwen4 runtime flags and compatibility checks.
+
+To sync from a sibling template checkout, start with clean, committed shared files and `template.lock`:
+
+```bash
+python3 tools/template_sync.py verify
+python3 tools/template_sync.py update --from ../hyperflare-template --ref main
+git status --short
+git diff
+```
+
+Review new files as well as the diff. Sync leaves `model/` and the four root documents alone. Update `inputs` in [model/stack.json](model/stack.json) for any reviewed patch or dependency lock changes. Put Qwen4 patches in `model/patches/`. If a published exporter patch stack changes, give it a new name in `exporter.variants` and select it in `model/config.sh`. The installer reuses existing variants with a matching dependency lock. Run the checks below and commit the shared changes and `template.lock` together.
+
+### CPU checks
+
+The [offline workflow](.github/workflows/offline.yml) runs three jobs:
+
+- `verify` runs `scripts/check-offline.sh` for Bash syntax, Python tests in `tools/` and `model/tests/`, the standalone benchmark-statistics check, manifest digests and the template lock. It also installs the optional media dependencies and tests the isolated workers. The launcher tests exercise local HTTP processes, not CUDA inference.
+- `patches` runs [the patch stack check](#hyperflare-release-selection) on every pinned release.
+- `model` runs [model/ci.sh](model/ci.sh) to apply the base and multi-vision patches to a disposable checkout of the pinned recipes. [model/scripts/check-recipe.py](model/scripts/check-recipe.py) runs the embedded numerical regressions with CPU PyTorch without importing GPU-only recipe modules.
+
+These jobs do not test checkpoint loading, CUDA graph capture, or GPU serving.
 
 ### Manual GB10 gate for pin changes
 
