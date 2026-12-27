@@ -1170,7 +1170,7 @@ Per-round costs, now that the draft weights are read at close to memory bandwidt
 
 About 612 MB of draft weights are read per step, so about 2.5 ms of the draft phase is the memory floor for these formats. DSpine2 also verifies all 8 tokens per row, while Dari's adaptive verification packs fewer, which costs about 1.3 ms more target time per round at one lane.
 
-The final comparison ran three fresh servers per arm, alternating, with the optimized core. Single stream means the same 90 cold-mix requests sent one at a time. The other rows use eight concurrent requests.
+The final comparison ran three fresh servers per arm, alternating. The DSpine2 arm used the export just before the committed patch: it includes every optimization above, but was built with adaptive verification enabled, so it was served with Flare's `--no-mtp-adaptive-verification` to verify all 8 tokens per row as the committed patch does. Single stream means the same 90 cold-mix requests sent one at a time. The other rows use eight concurrent requests.
 
 | Panel | Dari tok/step | DSpine2 tok/step | Dari tok/s | DSpine2 tok/s | Change |
 |---|---:|---:|---:|---:|---:|
@@ -1182,7 +1182,7 @@ The final comparison ran three fresh servers per arm, alternating, with the opti
 
 `tools/bench.py` (six seeds per arm) gave code decode 116.8 vs 111.6 tok/s (−4.5%, previously −7.2%), chat 75.9 vs 75.6 (previously −8.4%), and 50K prefill 6,872 vs 6,745 tok/s (−1.8%).
 
-The optimizations moved DSpine2 from clearly slower to roughly even on single stream and the cold mix, but it still does not beat Dari there. Keep Dari as the default, and use DSpine2 for concurrent agent work. Further gains need fewer draft weight bytes, which costs acceptance in the formats tried. The profile, every attempt and the micro-benchmark commands are in the ignored `work/dspine2-port/PERF.md`. The final receipts are in `work/dspine2-port/final/`, and `work/dspine2-port/compare_ab.py work/dspine2-port/final` reprints the table. These measurements used the optimized core served with Flare's `--no-mtp-adaptive-verification`, which matches the fixed-width export in the patch.
+The optimizations moved DSpine2 from clearly slower to roughly even on single stream and the cold mix, but it still does not beat Dari there. Keep Dari as the default, and use DSpine2 for concurrent agent work. Further gains need fewer draft weight bytes, which costs acceptance in the formats tried. The profile, every attempt and the micro-benchmark commands are in the ignored `work/dspine2-port/PERF.md`. The final receipts are in `work/dspine2-port/final/`, and `work/dspine2-port/compare_ab.py work/dspine2-port/final` reprints the table. The core exported from the committed patch was not run through this A/B. It was checked only through the launcher: 35.3 ms per single-stream round, and 16 concurrent cold-mix requests without errors.
 
 ## New experiments on the eight-lane control
 
