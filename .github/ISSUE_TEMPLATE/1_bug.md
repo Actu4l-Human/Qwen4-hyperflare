@@ -13,7 +13,8 @@ Describe what you expected and what happened instead. Include the smallest steps
 
 ## Configuration
 
-- Recipe commit (`git rev-parse --short HEAD`):
+- Repository commit (`git rev-parse --short HEAD`):
+- Checkpoint for the served model:
 - Hardware and available memory before launch (`free -g`):
 - Flare version (`flare --version`), Ignition and recipe revisions:
 - Local export or supplied core, prepared concurrency, requested `PARALLEL` and `CONTEXT`:

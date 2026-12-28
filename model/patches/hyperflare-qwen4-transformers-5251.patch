@@ -1,0 +1,12 @@
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+@@ -9,7 +9,7 @@ import importlib.metadata
+ MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+ REVISION = "b9ce18a6887e18c089fdea8509a33e63429a3300"
+ ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+-TRANSFORMERS_VERSION = "5.23.0"
++TRANSFORMERS_VERSION = "5.25.1"
+ CONFIG_SHA256 = "b50dbc52a0c83b0cd2a44a372c1fb6b5e0e6827d22f2611c97d4d030f92f6b28"
+ INDEX_SHA256 = "5fa166bbb1cf25adda455117563efa72a2072272001f459eedece131ffc913e1"
+ HEADERS_SHA256 = "b4884a790482d83fc86cf97eb01054780817d39e866c29013ca63cae881441aa"

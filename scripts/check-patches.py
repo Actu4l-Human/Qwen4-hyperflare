@@ -1,6 +1,6 @@
 """Check that every shipped patch applies to the pinned sources of every release.
 
-FLARE_VERSION selects a release from tools/qwen4_setup.py. The launcher builds its
+FLARE_VERSION selects a release from model/stack.json. The launcher builds its
 exporter and runtime from that release plus these patches, so a patch that no
 longer applies is the one way a release stops being usable. CPU only.
 
@@ -11,7 +11,6 @@ Pass existing Git repositories that contain the pinned commits to avoid fetching
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -19,24 +18,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import qwen4_setup as setup  # noqa: E402
-
-IGNITION = ("patches/hyperflare-prepare-deps.patch", "patches/hyperflare-no-gpu-kv-codec.patch",
-            "patches/hyperflare-forward-cache-python.patch")
-# Documented manual builds: each stack goes on top of the managed runtime patches.
-RUNTIME_LAB = {
-    "hybrid-draft": ("hyperflare-hybrid-draft.patch",),
-    "adaptive-draft": ("hyperflare-hybrid-draft.patch", "hyperflare-adaptive-draft.patch"),
-    "pr1416": ("hyperflare-pr1416-speculative-batch-recheck.patch",),
-    "prefix-coalesce": ("hyperflare-prefix-coalesce.patch",),
-}
-# Measured recipe candidates that are not part of a managed exporter; each goes on the default stack.
-RECIPE_LAB = {
-    "pr713": ("patches/hyperflare-recipes-pr713-overlap-schedules.patch",),
-    "gb10-l2": ("patches/hyperflare-recipes-gb10-l2.patch",),
-}
-SOURCES = {"hyperflare": "https://github.com/NVIDIA/hyperflare-inference.git",
-           "recipes": "https://github.com/local-inference-lab/hyperflare-recipes.git"}
+import stack  # noqa: E402
+from toolchain import verify_input  # noqa: E402
 
 
 def git(tree: Path, *args: str) -> subprocess.CompletedProcess:
@@ -53,19 +36,20 @@ def checkout(origin: Path, revision: str, source: str | None, name: str) -> None
         alternates = origin / "objects/info/alternates"
         alternates.write_text(str((Path(source) / objects).resolve()) + "\n")
     else:
-        subprocess.run(["git", "-C", str(origin), "fetch", "-q", "--no-tags", "--depth=1", SOURCES[name], revision],
+        url = f"https://github.com/{stack.get()['sources'][name]}.git"
+        subprocess.run(["git", "-C", str(origin), "fetch", "-q", "--no-tags", "--depth=1", url, revision],
                        check=True)
     if git(origin, "cat-file", "-e", f"{revision}^{{commit}}").returncode:
         raise SystemExit(f"{name}: pinned commit {revision} is not available")
 
 
-def apply_stack(origin: Path, revision: str, tree: Path, patches: tuple[Path, ...]) -> str | None:
+def apply_stack(origin: Path, revision: str, tree: Path, patches: list[str]) -> str | None:
     """Apply patches in order to a fresh checkout. Return the first failure, or None."""
     subprocess.run(["git", "-C", str(origin), "worktree", "add", "-q", "--detach", str(tree), revision], check=True)
     for patch in patches:
-        result = git(tree, "apply", str(patch))
+        result = git(tree, "apply", str(ROOT / patch))
         if result.returncode:
-            return f"{patch.name}: {(result.stderr.strip().splitlines() or ['git apply failed'])[0]}"
+            return f"{patch}: {(result.stderr.strip().splitlines() or ['git apply failed'])[0]}"
     return None
 
 
@@ -75,45 +59,45 @@ def main() -> int:
     parser.add_argument("--recipes", help="local Git repository that contains the pinned recipe commits")
     args = parser.parse_args()
     failures = []
-    for name, digest in setup.INPUTS.items():
+    for name, digest in stack.inputs().items():
         try:
-            setup.verify_input(name, digest)
+            verify_input(name, digest)
         except (OSError, RuntimeError) as exc:
             failures.append(str(exc))
     if failures:
         raise SystemExit('\n'.join(failures))
-    for name, digest in setup.VISION_PATCHES.items():
-        if hashlib.sha256((ROOT / "patches" / name).read_bytes()).hexdigest() != digest:
-            failures.append(f"patches/{name}: SHA-256 differs from tools/qwen4_runtime.py")
+    manifest = stack.get()
+    exporter = manifest["exporter"]
+    runtime = manifest["runtime"]["patches"]
+    lab = manifest.get("lab", {})
     stacks = 0
     applied = set()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for release, (hyperflare, recipes) in setup.RELEASES.items():
+        for release, (hyperflare, recipes) in stack.releases().items():
             hf_origin, rec_origin = root / f"hyperflare-{release}.git", root / f"recipes-{release}.git"
-            checkout(hf_origin, hyperflare, args.hyperflare, "hyperflare")
+            checkout(hf_origin, hyperflare, args.hyperflare, "engine")
             checkout(rec_origin, recipes, args.recipes, "recipes")
-            runtime = tuple(ROOT / "patches" / name for name in setup.VISION_PATCHES)
-            cases = [("ignition", hf_origin, hyperflare, tuple(ROOT / p for p in IGNITION)),
+            cases = [("ignition", hf_origin, hyperflare, exporter["engine_patches"]),
                      ("runtime", hf_origin, hyperflare, runtime)]
-            cases += [(f"runtime + {name}", hf_origin, hyperflare, runtime + tuple(ROOT / "patches" / p for p in lab))
-                      for name, lab in RUNTIME_LAB.items()]
-            cases += [(f"exporter {variant}", rec_origin, recipes, tuple(ROOT / p for p in patches))
-                      for variant, patches in setup.VARIANTS.items()]
-            cases += [(f"exporter multi-vision + {name}", rec_origin, recipes,
-                       tuple(ROOT / p for p in (*setup.VARIANTS["multi-vision"], *lab)))
-                      for name, lab in RECIPE_LAB.items()]
+            cases += [(f"runtime + {name}", hf_origin, hyperflare, runtime + patches)
+                      for name, patches in lab.get("runtime", {}).items()]
+            cases += [(f"exporter {variant}", rec_origin, recipes, patches)
+                      for variant, patches in exporter["variants"].items()]
+            cases += [(f"recipe lab {name}", rec_origin, recipes, patches)
+                      for name, patches in lab.get("recipes", {}).items()]
             for index, (label, origin, revision, patches) in enumerate(cases):
                 error = apply_stack(origin, revision, root / f"tree-{release}-{index}", patches)
                 stacks += 1
-                applied.update(patch.name for patch in patches)
+                applied.update(patches)
                 print(f"{'ok  ' if error is None else 'FAIL'} Hyperflare {release}: {label} ({len(patches)} patches)"
                       + (f": {error}" if error else ""))
                 if error:
                     failures.append(f"Hyperflare {release}: {label}: {error}")
-    shipped = {p.name for p in (ROOT / "patches").glob("*.patch")}
+    shipped = {p.relative_to(ROOT).as_posix() for directory in ("patches", "model/patches")
+               for p in (ROOT / directory).rglob("*.patch")}
     for name in sorted(shipped - applied):
-        failures.append(f"patches/{name}: shipped but not part of any checked stack")
+        failures.append(f"{name}: shipped but not part of any checked stack")
     print(f"{stacks} stacks, {len(shipped)} shipped patches, {len(failures)} failures")
     for failure in failures:
         print(f"  {failure}", file=sys.stderr)

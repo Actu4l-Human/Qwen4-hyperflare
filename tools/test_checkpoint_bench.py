@@ -20,14 +20,24 @@ class TrialIdentity(unittest.TestCase):
         self.ident = '4' * 64
         self.model = 'A3B'
         self.args = ['/opt/tensorfold/native/bin/tensorfold-native', 'serve',
-                     '/models/tensorfold-qwen4/owner-A3B-' + self.rev + '-v2',
+                     '/models/tensorfold-model/owner-A3B-' + self.rev + '-v2',
                      '--name', self.model, '--host', '127.0.0.1', '--port', '18894', '--no-drafts']
 
     def observe(self, *, args=None, state='true', url='http://127.0.0.1:18894', mode='0', revision=None, build=None):
         record = [self.ident, state, self.image, build or self.build, 'owner/A3B@' + (revision or self.rev), mode]
         data = ' '.join(record) + ' ' + json.dumps(self.args if args is None else args)
-        with patch.object(client, 'API_URL', url), patch('subprocess.check_output', return_value=data):
-            return receipts.local_trial(self.model, self.build)
+        control = {'container': 'model-qualification', 'view_root': '/models/tensorfold-model'}
+        with (patch('stack.get', return_value={'tensorfold_control': control}), patch.object(client, 'API_URL', url),
+              patch('subprocess.check_output', return_value=data) as inspect):
+            result = receipts.local_trial(self.model, self.build)
+            self.assertEqual(inspect.call_args.args[0][-1], 'model-qualification')
+            return result
+
+    def test_missing_control_refuses_trial_before_docker_inspection(self):
+        with patch('stack.get', return_value={}), patch('subprocess.check_output') as inspect:
+            with self.assertRaisesRegex(client.ApiError, 'no TensorFold control is configured'):
+                receipts.local_trial(self.model, self.build)
+            inspect.assert_not_called()
 
     def test_match_requires_actual_qualified_model_view_build_and_listener(self):
         self.assertEqual(self.observe(), {'checkpoint': 'owner/A3B', 'revision': self.rev, 'draft_mode': '0',

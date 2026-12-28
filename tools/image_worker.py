@@ -1,4 +1,4 @@
-"""Local still-image conversion inside media_worker. Pixel ceilings match Qwen4 vision graphs."""
+"""Local still-image conversion inside media_worker with pixel ceilings for vision graphs."""
 import base64
 from decimal import Decimal
 import io

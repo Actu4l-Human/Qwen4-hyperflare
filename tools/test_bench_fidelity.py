@@ -14,8 +14,8 @@ import bench_fidelity as fidelity
 import client
 
 
-CHECKPOINT = 'example/Qwen4@' + 'a' * 40
-MODEL = 'qwen4-local'
+CHECKPOINT = 'example/Model@' + 'a' * 40
+MODEL = 'model-local'
 URL = 'http://127.0.0.1:18888'
 
 
@@ -181,7 +181,7 @@ class FidelityCliTests(unittest.TestCase):
 
     def test_compare_cross_checkpoint_requires_opt_in_and_labels_it_a_distribution_shift(self):
         ref = self.capture()
-        other = self.capture(name='other', checkpoint='example/Qwen4@' + 'b' * 40)
+        other = self.capture(name='other', checkpoint='example/Model@' + 'b' * 40)
         with self.assertRaisesRegex(client.ApiError, 'checkpoint'):
             self.compare(ref, other)
         comparison = self.compare(ref, other, allow_different=True)['comparisons'][0]

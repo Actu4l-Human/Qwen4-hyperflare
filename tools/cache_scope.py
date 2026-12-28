@@ -9,9 +9,10 @@ import stat
 import tempfile
 
 import client
+import stack
 
 
-_HEADER = b'qwen4-prefix-namespace-v1\0'
+_HEADER = stack.get()['name'].encode() + b'-prefix-namespace-v1\0'
 
 
 def namespace(path, *, create=True):

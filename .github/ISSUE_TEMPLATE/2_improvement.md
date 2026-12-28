@@ -1,6 +1,6 @@
 ---
 name: Improvement
-about: Propose a change to an existing Qwen4 feature or measurement.
+about: Propose a change to an existing feature or measurement for the served model.
 title: ""
 labels: enhancement
 ---

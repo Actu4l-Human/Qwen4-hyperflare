@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 import client
+import stack
 
 
 def local_trial(model, build):
@@ -15,17 +16,20 @@ def local_trial(model, build):
     Inspect only non-secret metadata. Qualification is always on numeric loopback, on a dedicated
     port, and launches the native binary directly with the verified revision-specific model view.
     """
+    control = stack.get().get('tensorfold_control')
+    if control is None:
+        raise client.ApiError('no TensorFold control is configured in model/stack.json')
     fmt = ('{{.Id}} {{.State.Running}} {{.Image}} {{index .Config.Labels "tf.build"}} '
            '{{index .Config.Labels "tf.checkpoint"}} {{index .Config.Labels "tf.drafts"}} {{json .Args}}')
     try:
-        raw = subprocess.check_output(['docker', 'container', 'inspect', '-f', fmt, 'qwen4-qualification'],
+        raw = subprocess.check_output(['docker', 'container', 'inspect', '-f', fmt, control['container']],
                                       stderr=subprocess.DEVNULL, text=True, timeout=10)
         ident, running, image, actual, checkpoint, mode, command = raw.split(' ', 6)
         repo, revision = checkpoint.split('@')
         args = json.loads(command)
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
             raise ValueError
-        view = f'/models/tensorfold-qwen4/{repo.replace("/", "-")}-{revision}-v2'
+        view = f'{control["view_root"]}/{repo.replace("/", "-")}-{revision}-v2'
         port = args[args.index('--port') + 1]
         decoder = '0' if '--no-drafts' in args else 'dflash2' if '--drafter' in args else '1'
         if (running != 'true' or not re.fullmatch('[a-f0-9]{64}', ident)

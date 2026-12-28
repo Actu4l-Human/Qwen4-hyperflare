@@ -1,4 +1,4 @@
-"""Fit images within a pixel ceiling and its corresponding Qwen4 vision graph."""
+"""Fit images within a pixel ceiling and its corresponding vision graph."""
 from math import sqrt
 
 

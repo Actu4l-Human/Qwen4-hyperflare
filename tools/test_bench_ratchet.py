@@ -27,7 +27,7 @@ GIB = 1 << 20
 
 
 def local_evidence(launch):
-    return dict(checkpoint='owner/qwen', revision='a' * 40, draft_mode='0', image_id=IMAGE, container_id=launch * 2,
+    return dict(checkpoint='owner/model', revision='a' * 40, draft_mode='0', image_id=IMAGE, container_id=launch * 2,
                 memory={'trial_id': launch, 'samples': 10, 'min_available_kib': 80 * GIB})
 
 
@@ -35,7 +35,7 @@ def trial(path, profile, tps, launch=None, **changes):
     """One plain trial in `path`: four fixtures, two repetitions and one trial_id, a fresh one unless `launch` is given."""
     launch = launch or uuid.uuid4().hex
     rows = [dict(trial_id=launch, fixture=str(i), repetition=rep, profile=profile, suite='tune', build=BUILD,
-                 model='qwen', engine_version='1', request_sha256=f'r{i}', max_tokens=64, prompt_tokens=24,
+                 model='model', engine_version='1', request_sha256=f'r{i}', max_tokens=64, prompt_tokens=24,
                  completion_tokens=64, cached_tokens=0, finish_reason='length', answer_sha256=HASH,
                  token_sha=HASH[:12], decode_tps=tps, decode_s=1.8, ttft_s=.1, prefill_s=.09, prefill_tps=300,
                  wall_s=2, drafts_enabled=False, drafted=0, accepted=0, rounds=63, **GREEDY)
@@ -49,9 +49,9 @@ class LocalTrialTest(unittest.TestCase):
     @staticmethod
     def qualification(container='4' * 64):
         command = ['/opt/tensorfold/native/bin/tensorfold-native', 'serve',
-                   '/models/tensorfold-qwen4/owner-qwen-' + 'a' * 40 + '-v2',
-                   '--name', 'qwen', '--host', '127.0.0.1', '--port', '18894', '--no-drafts']
-        return f'{container} true {IMAGE} {BUILD} owner/qwen@{"a" * 40} 0 {json.dumps(command)}\n'
+                   '/models/tensorfold-model/owner-model-' + 'a' * 40 + '-v2',
+                   '--name', 'model', '--host', '127.0.0.1', '--port', '18894', '--no-drafts']
+        return f'{container} true {IMAGE} {BUILD} owner/model@{"a" * 40} 0 {json.dumps(command)}\n'
 
     @staticmethod
     def reply(messages, **settings):
@@ -63,7 +63,9 @@ class LocalTrialTest(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(setattr, bench.client, 'API_URL', bench.client.API_URL)
-        for name, value in (('server_version', '1.4.2'), ('window', 262144), ('model_id', 'qwen'),
+        control = {'container': 'model-qualification', 'view_root': '/models/tensorfold-model'}
+        self.enterContext(patch('stack.get', return_value={'tensorfold_control': control}))
+        for name, value in (('server_version', '1.4.2'), ('window', 262144), ('model_id', 'model'),
                             ('load_status', {'lanes': 1, 'running': 0, 'waiting': 0})):
             self.enterContext(patch.object(bench.client, name, return_value=value))
         self.inspect = self.enterContext(patch.object(bench.receipts.subprocess, 'check_output',
@@ -326,7 +328,7 @@ class RatchetTest(unittest.TestCase):
                 hashes = {'answer_sha256': bench.digest(output), 'token_sha': hashlib.sha256(output.encode()).hexdigest()[:12]}
                 launch = uuid.uuid4().hex  # one per written receipt: a launch fills one run
                 rows = [dict(trial_id=launch, fixture=str(i), repetition=rep, profile=profile, suite='tune', build=build,
-                             model='qwen', engine_version='1.3.10', request_sha256=f'{request}{i}',
+                             model='model', engine_version='1.3.10', request_sha256=f'{request}{i}',
                              max_tokens=64, prompt_tokens=24, completion_tokens=64, cached_tokens=0,
                              finish_reason='length', **hashes, decode_tps=tps,
                              decode_s=1.8, ttft_s=.1, prefill_s=.09, prefill_tps=prefill, wall_s=2, drafts_enabled=False,
@@ -437,7 +439,7 @@ class RatchetTest(unittest.TestCase):
                 """One trial. `answers`, fixture index -> the answer each repetition returned (default: one answer)."""
                 launch = uuid.uuid4().hex
                 rows = [dict(trial_id=launch, fixture=str(i), repetition=rep, profile=profile, suite='tune', build=BUILD,
-                             model='qwen', engine_version='1.3.10', request_sha256=f'r{i}', max_tokens=64,
+                             model='model', engine_version='1.3.10', request_sha256=f'r{i}', max_tokens=64,
                              prompt_tokens=24, completion_tokens=64, cached_tokens=0, finish_reason='length',
                              answer_sha256=bench.digest(said), token_sha=hashlib.sha256(said.encode()).hexdigest()[:12],
                              decode_tps=tps, decode_s=1.8, ttft_s=.1, prefill_s=.09, prefill_tps=300, wall_s=2,
@@ -510,7 +512,7 @@ class RatchetTest(unittest.TestCase):
             paths = [root / str(i) for i in range(4)]
             for path in paths:
                 path.mkdir()
-            row = dict(profile='plain', suite='tune', build=BUILD, model='qwen', engine_version='1', max_tokens=64,
+            row = dict(profile='plain', suite='tune', build=BUILD, model='model', engine_version='1', max_tokens=64,
                        request_sha256='r', prompt_tokens=24, completion_tokens=64, cached_tokens=0, finish_reason='length',
                        answer_sha256=HASH,
                        token_sha=HASH[:12], decode_tps=30, decode_s=1.8, ttft_s=.1, prefill_s=.09, wall_s=2,
@@ -770,7 +772,7 @@ class RatchetTest(unittest.TestCase):
             def sample(path, profile, tps, gpu=None):
                 launch = uuid.uuid4().hex
                 rows = [dict(trial_id=launch, fixture=str(i), repetition=rep, profile=profile, suite='tune',
-                             build=BUILD, model='qwen', engine_version='1', request_sha256=f'r{i}', max_tokens=64,
+                             build=BUILD, model='model', engine_version='1', request_sha256=f'r{i}', max_tokens=64,
                              prompt_tokens=24,
                              completion_tokens=64, cached_tokens=0, finish_reason='length', answer_sha256=HASH,
                              token_sha=HASH[:12], decode_tps=tps, decode_s=1.8, ttft_s=.1, prefill_s=.09, wall_s=2,

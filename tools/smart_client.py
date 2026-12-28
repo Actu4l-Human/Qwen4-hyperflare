@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in Qwen4 request policies; ordinary text chat stays immediate by default.
+"""Opt-in request policies; ordinary text chat stays immediate by default.
 
   tools/smart_client.py --profile auto --drafts auto 'Explain a cache miss.'
   tools/smart_client.py --effort high --thinking-budget 1500 --answer-tokens 400 --stream 'Prove it.'

@@ -1,4 +1,4 @@
-"""Fixed-work, single-stream Qwen4 trials for bench_streams.py and ratchet_score.py.
+"""Fixed-work, single-stream trials for bench_streams.py and ratchet_score.py.
 
 Trials are greedy unless --sampled, which sends the sampling settings the launcher serves by default (SERVED) with
 the same fixed seed, so a repeated request draws the same tokens and two arms of a comparison do the same work.

@@ -5,7 +5,7 @@ PROFILES = {'instant': (None, 0), 'light': ('low', 128), 'standard': ('low', 256
             'extended': ('high', 1024), 'reasoning': ('high', 2048), 'deep': ('high', 8192), 'maximum': ('xhigh', 16384)}
 ROUTERS = ('auto', 'auto-v2', 'adaptive')
 
-# The pinned Qwen4 template accepts exactly these efforts. Keep the existing off template setting.
+# The pinned chat template accepts exactly these efforts.
 EFFORTS = ('off', 'low', 'high', 'xhigh')
 MAX_WIRE_BUDGET = 2 ** 32 - 1
 MAX_OUTPUT_TOKENS = 2 ** 31 - 1

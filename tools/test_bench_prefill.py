@@ -89,21 +89,21 @@ class ProbeTests(unittest.TestCase):
 
     def test_model_advertising_too_few_lanes_cannot_pass_preflight(self):
         replies = {"/health": {"status": "ok"}, "/v1/models": {
-            "data": [{"id": "qwen-demo", "flare": {"max_concurrency": 2}}],
+            "data": [{"id": "model-demo", "flare": {"max_concurrency": 2}}],
         }, "/metrics?format=json": {"active": 0, "pending": 0}}
-        with patch.dict("os.environ", {"MODEL": "qwen-demo"}), patch.object(
+        with patch.dict("os.environ", {"MODEL": "model-demo"}), patch.object(
             client, "get_json", side_effect=lambda path, *_: replies[path]
         ), self.assertRaisesRegex(client.ApiError, "2 lanes"):
             bench.preflight(4)
 
     def test_explicit_oversubscription_preserves_the_real_lane_count(self):
         replies = {"/health": {"status": "ok"}, "/v1/models": {
-            "data": [{"id": "qwen-demo", "flare": {"max_concurrency": 8}}],
+            "data": [{"id": "model-demo", "flare": {"max_concurrency": 8}}],
         }, "/metrics?format=json": {"active": 0, "pending": 0}}
-        with patch.dict("os.environ", {"MODEL": "qwen-demo"}), patch.object(
+        with patch.dict("os.environ", {"MODEL": "model-demo"}), patch.object(
             client, "get_json", side_effect=lambda path, *_: replies[path]
         ), patch.object(client, "response_bytes", return_value=b'flare_graph_launches_total{kind="prefill"} 2'):
-            self.assertEqual(bench.preflight(12, allow_queue=True), ("qwen-demo", 8))
+            self.assertEqual(bench.preflight(12, allow_queue=True), ("model-demo", 8))
 
     def test_calibration_refuses_prompt_reuse(self):
         result = client.Reply()
@@ -120,7 +120,7 @@ class ProbeTests(unittest.TestCase):
         message = {"role": "user", "content": "What is the code?"}
         arm = bench.Case("short_simultaneous", (bench.Job([message], "201456789", 1),))
         with patch.object(client, "post_json", return_value={"count": 129}), self.assertRaises(client.ApiError):
-            bench.size_jobs("short", [arm], "qwen-demo")
+            bench.size_jobs("short", [arm], "model-demo")
 
 
 class CacheDiagnosticsTests(unittest.TestCase):
@@ -275,7 +275,7 @@ class StreamTests(unittest.TestCase):
             return nullcontext(stream(first if body["seed"] == first.seed else second))
 
         with patch.object(client, "_open", side_effect=open_chat), ThreadPoolExecutor(2) as pool:
-            burst = bench.measure(pool, staged, sizes, 1, "test", "qwen-demo")
+            burst = bench.measure(pool, staged, sizes, 1, "test", "model-demo")
         self.assertEqual(trace, ["lead content", "follower opened", "lead finish"])
         a, b = burst["requests"]
         self.assertTrue(all(item["choices"][0]["correct"] for item in (a, b)))
@@ -312,7 +312,7 @@ class StreamTests(unittest.TestCase):
 
         with patch.object(client, "_open", side_effect=fail), ThreadPoolExecutor(2) as pool:
             with self.assertRaisesRegex(client.ApiError, "lead unavailable"):
-                bench.measure(pool, staged, {}, 1, "test", "qwen-demo")
+                bench.measure(pool, staged, {}, 1, "test", "model-demo")
         self.assertEqual(requests, [staged.jobs[0].seed])
 
     def test_progress_usage_is_not_a_final_count(self):

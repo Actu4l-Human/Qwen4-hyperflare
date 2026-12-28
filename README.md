@@ -28,7 +28,7 @@ Run `./start.sh --dry-run` to preview the plan without installing, downloading, 
 
 **What to expect on first use:**
 
-1. The launcher builds `exporter-0.7.11-multi-vision` and `runtime-0.7.11-vision` from the same [Hyperflare 0.7.11 revision, `bf94837`](https://github.com/NVIDIA/hyperflare-inference/tree/bf94837e48acaba844eea1718be6f32c2115d4c2). It applies the [ten runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/spark-0.7.5/flare-0.7.11-vision-<patch set>/flare`. The directory name ends in a digest of the patch set, so a changed set builds a new runtime instead of reusing an older one; you can delete an older `flare-0.7.11-vision*` directory once the new server runs. A stock 0.7.11 binary is not a substitute. The host page size patch lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+1. The launcher builds `exporter-0.7.11-multi-vision` and `runtime-0.7.11-vision` from the same [Hyperflare 0.7.11 revision, `bf94837`](https://github.com/NVIDIA/hyperflare-inference/tree/bf94837e48acaba844eea1718be6f32c2115d4c2). It applies the [ten runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/tools/flare-0.7.11-vision-<patch set>/flare`. The directory name ends in a digest of the patch set, so a changed set builds a new runtime instead of reusing an older one; you can delete an older `flare-0.7.11-vision*` directory once the new server runs. A stock 0.7.11 binary is not a substitute. The host page size patch lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
 2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
@@ -230,11 +230,9 @@ Set `FLARE_CORE` in `.env` to the absolute primary `.safetensors` path of a sing
 
 **Run `./stop.sh` with the original checkout and settings before updating.** The shared launcher checks `STACK_LAUNCH_ID` instead of `QWEN4_LAUNCH_ID` and cannot identify a server started by the old launcher. Keep the same account and private `STATE_DIR`. Preserve the old tools, signed core, companions, and trust store for rollback. Remove obsolete settings (`FLARE_PRESET`, `B12X_PROFILE`, `PREFILL_KERNELS`, `DFLASH_ALPHA`, and `SHARED_PREFIX_CHECKPOINTS`) and any old `FLARE_VERSION` pin from `.env` and the shell. To return to managed tools and automatic cache selection, also clear manual executable, core, and vision overrides.
 
-The shared launcher keeps the existing 0.7.11 runtime directory and release-specific core records, including the default eight-lane attachment-cache record. Check the paths with `./start.sh --dry-run`. Profiles with only an untagged or older release's record need one export before first use. If `PREPARE=0`, run `scripts/prepare.sh` before starting. Subsequent launches reuse the new record.
+Managed tools live in `work/tools/`. Component names include the release. The launcher keeps 0.7.11 core records in `work/state/` and ignores older or untagged records. Check the selected paths with `./start.sh --dry-run`. Let setup install any missing tools rather than moving a virtual environment, which records absolute paths. Remove obsolete tool directories only after verifying the new installation.
 
-The managed exporter now pins Transformers 5.25.1, Hugging Face Hub 2.4.0 and Tokenizers 0.23.3. If preparation reports `exporter dependency lock missing or changed`, stop the server and move only the named `exporter-…` symlink aside. Leave its build directory and lock intact. Retry `scripts/prepare.sh` with downloads enabled for each affected variant. Update a custom `IGNITION_BIN` separately. [Qualify new exports on the GPU](#manual-gb10-gate-for-pin-changes) before replacing a working deployment.
-
-This checkout cannot serve cores exported with Hyperflare 0.7.5 and does not read their untagged records. To keep serving those cores, use `b3be7d0`, the last commit that supports them, with its original tools and state. The launcher never deletes old tool directories. After verifying that you no longer need them for rollback, you can remove unused `flare`, `exporter`, `exporter-packed`, `exporter-drafters`, `exporter-next*`, `exporter-0.7.9-*`, and `flare-0.7.10-*` directories under `work/spark-0.7.5/`. The parent directory keeps its historical name so current installs stay in place.
+`requirements/uv.lock` pins patched Transformers, Hugging Face Hub and Tokenizers releases. Preparation compares the Transformers version of the Python interpreter beside Ignition, including a custom `IGNITION_BIN`, with that lock. It stops on any mismatch, such as the vulnerable 5.23.0, before downloading or converting model files. If the dependency lock or installed version is stale, stop the server, move the affected `exporter-…` symlink aside and retry `scripts/prepare.sh` with downloads enabled. [Qualify new exports on the GPU](#manual-gb10-gate-for-pin-changes) before replacing a working deployment.
 
 ## Images, video and PDFs
 
@@ -245,7 +243,7 @@ On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU 
 With Flare running:
 
 ```bash
-uv=work/spark-0.7.5/exporter-0.7.11-multi-vision/uv/uv
+uv=work/tools/exporter-0.7.11-multi-vision/uv/uv
 "$uv" venv --python 3.12 work/media
 "$uv" pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
 py=work/media/bin/python
@@ -330,7 +328,7 @@ For raw API calls, send an explicit nonempty `cache_salt` within one trusted sco
 The pinned source build may report `0.0.0`; verify the attachment flag in `run --help`, not the version string. On a dedicated idle loopback server, check the ordinary vision path, then check attachment hit/miss counts, partial history, eviction and isolation. Use fresh receipt paths:
 
 ```bash
-work/spark-0.7.5/flare-0.7.11-vision-*/flare run --help | grep -F -- --vision-attachment-cache-entries
+work/tools/flare-0.7.11-vision-*/flare run --help | grep -F -- --vision-attachment-cache-entries
 python3 tools/visioncheck.py
 work/media/bin/python tools/bench_image_replay.py --mode cache --reps 1 --receipt work/image-cache.json
 work/media/bin/python tools/bench_image_replay.py --mode cache --history --reps 1 --receipt work/image-cache-history.json
@@ -774,7 +772,7 @@ These jobs do not test checkpoint loading, CUDA graph capture, or GPU serving.
 On the patched recipe checkout with the prepared environment and `pytest` available, run device tests on an idle GB10. For example, run the draft head and GDN recovery tests with the default exporter:
 
 ```bash
-tools=work/spark-0.7.5/exporter-0.7.11-multi-vision
+tools=work/tools/exporter-0.7.11-multi-vision
 CUDA_VISIBLE_DEVICES=0 FLARE_RUN_CUDA_TESTS=1 "$tools/venv/bin/python" -m pytest -q \
   "$tools/recipes/tests/components/test_draft_head_cuda.py" \
   "$tools/recipes/tests/recipes/test_qwen38_gdn_recovery_cuda.py"

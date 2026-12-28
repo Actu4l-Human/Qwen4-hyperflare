@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark independent Qwen4 completions on a dedicated, idle Hyperflare server.
+"""Benchmark independent completions on a dedicated, idle Hyperflare server.
 
 Run one mode per receipt; use the same clients, reps, and seed across builds.
 The seed fixes the workload and case order, not the per-invocation cache salts.
@@ -25,6 +25,7 @@ import time
 from urllib.parse import urlsplit
 
 import client
+import stack
 from receipts import write_receipt
 
 
@@ -32,8 +33,10 @@ CHAT = "/v1/chat/completions"
 MAX_TOKENS = 32
 TIMEOUT_S = 120
 STAGGER_S = 0.2
-# Sentence count and expected raw system-token interval on Qwen4.
-STAGED_PREFIXES = {"2k": (128, 1550, 2350), "8k": (535, 7200, 9000), "27k": (1800, 25000, 29000)}
+# Sentence count and expected raw system-token interval for the model.
+STAGED_PREFIXES = {
+    key: tuple(values) for key, values in stack.get().get("bench", {}).get("staged_prefixes", {}).items()
+} or {"2k": (128, 1550, 2350), "8k": (535, 7200, 9000), "27k": (1800, 25000, 29000)}
 ANSWER = "The requested code is {}. Reference check complete."
 CODE = re.compile(r"(?<![0-9])[0-9]{9}(?![0-9])")
 FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
@@ -227,7 +230,7 @@ def _token_ids(reply):
 
 
 def _system_position(prompt, system):
-    # In these Qwen fixtures the leading system's raw IDs are unchanged by the template.
+    # These fixtures expect the template to preserve the leading system message's raw IDs.
     # Cache use counts from the start of the rendered prompt, not from the first system token.
     if prompt is not None and system is not None:
         for i in range(len(prompt) - len(system) + 1):

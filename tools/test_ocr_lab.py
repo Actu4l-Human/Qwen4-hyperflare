@@ -204,7 +204,7 @@ class Receipt(unittest.TestCase):
     def run_tool(self, argv, override=None, tesseract=None, url='http://127.0.0.1:8888'):
         """Exit code of main(argv); `override` maps a request's ordinal within this run to other reply content."""
         out, self.posts = io.StringIO(), []
-        with (patch.object(client, 'API_URL', url), patch.object(client, 'model_id', return_value='qwen4'),
+        with (patch.object(client, 'API_URL', url), patch.object(client, 'model_id', return_value='model'),
               patch.object(client, 'server_version', return_value='1.4.2'),
               patch.object(client, 'chat', side_effect=self.chat(override)),
               patch.object(ocr_lab, 'tesseract', side_effect=tesseract), contextlib.redirect_stdout(out)):
@@ -220,7 +220,7 @@ class Receipt(unittest.TestCase):
         self.assertEqual(len(self.posts), 8)                              # one request per picture
         doc = self.doc()
         self.assertEqual((doc['schema'], doc['verdict'], doc['model'], doc['engine_version']),
-                         (ocr_lab.SCHEMA, 'PASS', 'qwen4', '1.4.2'))
+                         (ocr_lab.SCHEMA, 'PASS', 'model', '1.4.2'))
         self.assertEqual((doc['settings'], doc['limits']['pixels'], doc['limits']['tiles']),
                          (ocr_lab.SETTINGS, ocr_lab.MAX_PIXELS, ocr_lab.MAX_TILES))
         self.assertEqual(self.receipt.stat().st_mode & 0o777, 0o600)
@@ -272,7 +272,7 @@ class Receipt(unittest.TestCase):
         self.assertEqual((summary['parse_failures'], summary['exact'], summary['mean_cer']), (1, 1, 0.0))
 
     def test_request_error_is_cannot_run_without_the_server_text(self):
-        with patch.object(client, 'model_id', return_value='qwen4'), \
+        with patch.object(client, 'model_id', return_value='model'), \
                 patch.object(client, 'server_version', return_value='1.4.2'), \
                 patch.object(client, 'chat', side_effect=client.ApiError('/v1/chat/completions answered HTTP 400: secret')), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -342,7 +342,7 @@ class Receipt(unittest.TestCase):
         shot.write_bytes(ocr_lab.build()[0][3][1])
         text.write_text('one line\n')
         argv = ['--receipt', str(self.receipt), '--image', str(shot), '--transcript', str(text)]
-        with patch.object(client, 'model_id', return_value='qwen4'), patch.object(client, 'server_version') as version, \
+        with patch.object(client, 'model_id', return_value='model'), patch.object(client, 'server_version') as version, \
                 patch.object(client, 'chat') as chat:
             with patch.object(ocr_lab, 'MAX_IMAGE_BYTES', 16 << 10), self.assertRaisesRegex(client.ApiError, 'exceeds'):
                 ocr_lab.main(argv)

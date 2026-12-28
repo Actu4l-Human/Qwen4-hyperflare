@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   verify:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -32,7 +33,8 @@ jobs:
           python -B -m unittest test_media_input test_video_worker test_pdf_worker \
             test_document_input test_media_gateway test_media_cases test_bench_media test_pdfcheck
 
-  recipe-cpu:
+  model:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -42,22 +44,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Install CPU test dependencies
-        run: |
-          python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu 'torch==2.14.1+cpu'
-          python -m pip install --only-binary=:all: --index-url https://pypi.org/simple 'pytest==9.2.0'
-      - name: Apply the pinned recipe stack and run the numeric regressions
-        run: |
-          recipe_rev=$(PYTHONPATH=tools python -B -c 'from qwen4_setup import LATEST, RELEASES; print(RELEASES[LATEST][1])')
-          recipe_dir=$(mktemp -d "$RUNNER_TEMP/qwen4-recipes.XXXXXXXX")
-          git -C "$recipe_dir" init -q
-          git -C "$recipe_dir" fetch --no-tags --depth 1 https://github.com/local-inference-lab/hyperflare-recipes.git "$recipe_rev"
-          git -C "$recipe_dir" checkout --detach FETCH_HEAD
-          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-079-base.patch"
-          git -C "$recipe_dir" apply "$PWD/patches/hyperflare-qwen4-079-multi-vision.patch"
-          python -B scripts/check-recipe.py "$recipe_dir"
+      - name: Run model checks
+        run: if [ -f model/ci.sh ]; then bash model/ci.sh; fi
 
   patches:
+    if: github.repository != 'Actu4l-Human/hyperflare-template'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

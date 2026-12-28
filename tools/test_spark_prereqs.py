@@ -83,7 +83,7 @@ class SparkPrerequisiteTests(unittest.TestCase):
 
     def test_noninteractive_yes_cannot_authorize_missing_package(self):
         stdin = self.consent('yes\n', tty=False)
-        self.env.update({'QWEN4_APT_ASSUME_YES': '1', 'SUDO_ASKPASS': '/untrusted'})
+        self.env.update({'STACK_APT_ASSUME_YES': '1', 'SUDO_ASKPASS': '/untrusted'})
         del self.status['liburing-dev']
         with self.assertRaisesRegex(RuntimeError, 'liburing-dev'):
             spark_prereqs.ensure_prerequisites()

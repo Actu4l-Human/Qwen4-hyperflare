@@ -24,7 +24,7 @@ class ShortRun(unittest.TestCase):
         self.fixtures = {'text': ('opening', ('next?', 'third?', 'title?')),
                          'image': ([{'type': 'text', 'text': 'picture'}], ('left?', 'right?', 'both?'))}
 
-    def run_tool(self, record=False, changes=None, budget=None, model='qwen4', version='1.4.2', lanes=1,
+    def run_tool(self, record=False, changes=None, budget=None, model='model', version='1.4.2', lanes=1,
                  window=262144, busy=0):
         self.posts = []
         if budget is None:

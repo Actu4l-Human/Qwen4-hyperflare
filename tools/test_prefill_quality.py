@@ -242,11 +242,11 @@ def make_receipt(profile='exact', build='b1', answers=None, tokens=None, **ident
         r.usage['prompt_tokens'] = 1000
         return r
 
-    server = {'model': 'qwen4', 'engine_version': '1.4.2', 'lanes': 1, 'window': 262144} | identity
+    server = {'model': 'model', 'engine_version': '1.4.2', 'lanes': 1, 'window': 262144} | identity
     args = type('Args', (), {'profile': profile, 'build': build})
     with patch.object(pq.client, 'chat', side_effect=lambda messages, **kw: answer(next(
             c for c in CASES if c.messages == messages))), \
-            patch.object(pq.client, 'model_id', return_value='qwen4'), \
+            patch.object(pq.client, 'model_id', return_value='model'), \
             contextlib.redirect_stdout(io.StringIO()):
         rows = pq.run_cases(CASES)
     return pq.build_receipt(args, server, CASES, rows)
@@ -365,7 +365,7 @@ class RunTest(unittest.TestCase):
     def run_main(self, argv, chat, folder, version='1.4.2', lanes=1, window=262144):
         with patch.object(pq.sys, 'argv', ['prefill_quality.py', *argv]), \
                 patch.object(pq.client, 'chat', side_effect=chat), \
-                patch.object(pq.client, 'model_id', return_value='qwen4'), \
+                patch.object(pq.client, 'model_id', return_value='model'), \
                 patch.object(pq.client, 'server_version', return_value=version), \
                 patch.object(pq.client, 'load_status', return_value={'lanes': lanes}), \
                 patch.object(pq.client, 'load_counts', return_value=(0, 0)), \

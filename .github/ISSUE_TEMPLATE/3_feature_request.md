@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest a new capability for serving Qwen4 on one DGX Spark.
+about: Suggest a new capability for the served model on one DGX Spark.
 title: ""
 labels: enhancement
 ---

@@ -1,7 +1,7 @@
 """Verdicts of toolcheck.py, lengthcheck.py and thinkcheck.py at the HTTP client boundary.
 
 Each test swaps the client's requests for a server behaviour and asserts the tool's exit code: what a healthy
-TensorFold 1.4.2 Qwen4 server answered on one DGX Spark passes, and each failure the check exists for fails.
+TensorFold 1.4.2 server answered on one DGX Spark passes, and each failure the check exists for fails.
 """
 import contextlib
 import io

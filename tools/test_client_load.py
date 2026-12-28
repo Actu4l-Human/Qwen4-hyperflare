@@ -1,6 +1,6 @@
 """client.load_status, load_counts and server_version against a server that answers as TensorFold 1.4.2 does with
 API keys: /health carries its status alone, and the routes that name the lanes, the request counts and the release
-answer only to a key (the shapes tools/test_qwen4_lifecycle.py records from one DGX Spark)."""
+answer only to a key. The response shapes were recorded on one DGX Spark."""
 import http.server
 import json
 import os
