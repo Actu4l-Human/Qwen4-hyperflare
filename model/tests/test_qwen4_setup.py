@@ -12,12 +12,12 @@ from unittest.mock import patch
 import stack
 import toolchain as setup
 
-DEFAULT_EXPORTER = 'exporter-0.7.11-multi-vision'
-DRAFTER_EXPORTER = 'exporter-0.7.11-multi-vision-drafters'
-DSPINE2_EXPORTER = 'exporter-0.7.11-dspine2'
+DEFAULT_EXPORTER = 'exporter-0.8.0-multi-vision'
+DRAFTER_EXPORTER = 'exporter-0.8.0-multi-vision-drafters'
+DSPINE2_EXPORTER = 'exporter-0.8.0-dspine2'
 DSPINE2_PATCH = 'model/patches/hyperflare-qwen4-dspine2.patch'
-RUNTIME = 'runtime-0.7.11-vision'
-RUNTIME_DIR = stack.runtime_dir('0.7.11')
+RUNTIME = 'runtime-0.8.0-vision'
+RUNTIME_DIR = stack.runtime_dir('0.8.0')
 
 
 class SetupTest(unittest.TestCase):
@@ -178,7 +178,7 @@ esac
             (stage / 'scratch').touch()
             return self.provide_vision_runtime(stage / 'flare', version=release)
 
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.0-vision'
         with patch.object(setup, 'build_runtime', side_effect=build):
             setup.ensure(self.root, component, offline=False)
         target = self.root / RUNTIME_DIR
@@ -195,6 +195,7 @@ esac
         target = self.root / RUNTIME_DIR / 'flare'
         cases = (
             {'version': '0.7.5'},
+            {'version': '0.7.11'},
             {'vision': '--vision-attachment-cache-entries-extra'},
             {'scheduler': '--mtp-adaptive-verification-alpha'},
             {'cost': False},
@@ -207,7 +208,7 @@ esac
                     target.write_bytes(b'truncated executable')
                 before = target.read_bytes()
                 with self.assertRaisesRegex(RuntimeError, f'move .*{RUNTIME_DIR} aside'):
-                    setup.ensure(self.root, 'runtime-0.7.11-vision', offline=True)
+                    setup.ensure(self.root, 'runtime-0.8.0-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
         self.rust.assert_not_called()
@@ -217,7 +218,7 @@ esac
         previous = self.provide_vision_runtime(self.root / 'flare/flare', version='0.7.5')
         unmanaged = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
         before = (previous.read_bytes(), unmanaged.read_bytes())
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.0-vision'
         target = self.root / RUNTIME_DIR
 
         def build(stage, lock_fd, release):
@@ -272,9 +273,9 @@ esac
                                          GITHUB_TOKEN='not-forwarded', HTTPS_PROXY='not-forwarded',
                                          RUSTFLAGS='not-forwarded')),
               patch.object(setup.subprocess, 'run', side_effect=command) as commands):
-            setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
+            setup.ensure(self.root, 'runtime-0.8.0-vision', offline=False)
         git = [args[0] for args, _ in commands.call_args_list if args[0][0] == 'git']
-        revision = 'bf94837e48acaba844eea1718be6f32c2115d4c2'
+        revision = '73a95ac8c240535f869a648079dcdf17b6620189'
         fetch, = (args for args in git if 'fetch' in args)
         self.assertEqual(fetch[-2:], ('https://github.com/NVIDIA/hyperflare-inference.git', revision))
         checkout, = (args for args in git if 'checkout' in args)
@@ -300,11 +301,11 @@ esac
                     (project / path).write_bytes(payload)
                 with patch.object(setup, 'PROJECT', project):
                     with self.assertRaisesRegex(RuntimeError, f'{name}: SHA-256 mismatch'):
-                        setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
+                        setup.ensure(self.root, 'runtime-0.8.0-vision', offline=False)
         self.prereqs.assert_not_called()
 
     def test_vision_runtime_retry_reclaims_an_interrupted_build(self):
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.0-vision'
 
         def interrupt(stage, lock_fd, release):
             (stage / 'partial').touch()
@@ -381,6 +382,7 @@ class ReleaseSetupTest(unittest.TestCase):
              'bash', str(config)], cwd=self.checkout, env={'HOME': str(self.checkout), 'PATH': os.defpath}, text=True,
         ).splitlines()
         latest, *pinned = releases
+        self.assertEqual(pinned, ['0.8.0'])
         self.assertEqual(latest, stack.get()['latest'])
         self.assertCountEqual(pinned, stack.releases())
 
@@ -402,6 +404,7 @@ class ReleaseSetupTest(unittest.TestCase):
                 SetupTest.provide_exporter(cwd, None, None)
 
         for release, (runtime_rev, recipes_rev) in stack.releases().items():
+            self.assertEqual(recipes_rev, '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9')
             for variant, recipe_patches in stack.get()['exporter']['variants'].items():
                 with self.subTest(release=release, variant=variant):
                     component = f'exporter-{release}-{variant}'
