@@ -99,7 +99,7 @@ export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
 case $DFLASH_DRAFTER in
   radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai|dspine2) extra_drafter=0 ;;
   # Pinned by one more recipe patch, in their own exporter.
-  prexon|psionic) extra_drafter=1 ;;
+  kyoko|prexon|prexon-v10|psionic) extra_drafter=1 ;;
   *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
 esac
 if [[ $DFLASH_DRAFTER == dspine2 ]]; then
