@@ -171,7 +171,7 @@ def endpoint_metadata(url, model):
     version = None
     if isinstance(reported, str):
         # Render only a known numeric release, not opaque server-controlled strings.
-        match = re.fullmatch(r'v?(0\.7\.[57])(?:[+-][a-zA-Z0-9._-]+)?', reported)
+        match = re.fullmatch(r'v?(0\.7\.(?:[57]|11)|0\.8\.[01])(?:[+-][a-zA-Z0-9._-]+)?', reported)
         if match:
             version = match[1]
     metadata = card.get('flare') if sum(c['id'] == card['id'] for c in valid_cards) == 1 else None

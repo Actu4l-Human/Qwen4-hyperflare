@@ -107,12 +107,11 @@ def token_count(value):
     return value if type(value) is int and 0 <= value < (1 << 64) else None
 
 
-def attempt(name, case, *, model, seed, reasoning, max_tokens, timeout):
+def attempt(name, case, *, model, seed, reasoning, max_tokens, timeout, system=SYSTEM, cache_salt=None):
     evidence = materials(name, case)
-    history = [{'role': 'system', 'content': SYSTEM},
+    history = [{'role': 'system', 'content': system},
                {'role': 'user', 'content': f'Work order: {name}. Repair the assigned function.'}]
-    salt = secrets.token_hex(16)
-    options = dict(model=model, seed=seed, cache_salt=salt, max_tokens=max_tokens,
+    options = dict(model=model, seed=seed, cache_salt=cache_salt or secrets.token_hex(16), max_tokens=max_tokens,
                    tools=TOOLS, tool_choice='auto', timeout=timeout, **reasoning, **bench_tasks.SAMPLING)
     wall, calls, served = 0.0, 0, 0
     completion_observed, total_observed = 0, 0
@@ -128,7 +127,7 @@ def attempt(name, case, *, model, seed, reasoning, max_tokens, timeout):
             wall += time.monotonic() - start
         completion = token_count(reply.completion_tokens)
         total = token_count(reply.usage.get('total_tokens')) if isinstance(reply.usage, dict) else None
-        if completion is not None:
+        if completion is not None and completion <= max_tokens:
             completion_turns += 1
             completion_observed += completion
         if total is not None and (completion is None or total >= completion):

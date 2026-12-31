@@ -45,7 +45,7 @@ class PrepareTest(unittest.TestCase):
         self.snapshot = self.cache / "hub" / "models--nokeepai--Qwen4-35B-A3B-Unbound-NVFP4" / "snapshots" / REV
         self.entry = root / "core cache" / "leased entry"
         self.core = self.entry / "model.safetensors"
-        self.marker = self.state / "core-0.8.0.path"
+        self.marker = self.state / "core-0.8.1.path"
         self.activity = root / "activity"
         self.bin = root / "bin"
         self.bin.mkdir()
@@ -188,7 +188,7 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.marker.read_text(), "/old/model.safetensors\n")
                 self.assertEqual(sorted(path.name for path in self.state.iterdir()),
-                                 ["core-0.8.0.path", "prepare.lock", "qwen4-view"])
+                                 ["core-0.8.1.path", "prepare.lock", "qwen4-view"])
 
     def test_existing_modified_view_fails_without_downloading_or_replacing_it(self):
         result = self.prepare()
@@ -230,7 +230,7 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         self.assertIn('--online-mxfp8-scope draft', result.stdout)
         self.assertIn('--draft-head-quantization nvfp4', result.stdout)
         self.assertNotIn('--mtp-expert-quantization', result.stdout)
-        self.assertIn('core-dflash2-0.8.0.path', result.stdout)
+        self.assertIn('core-dflash2-0.8.1.path', result.stdout)
         self.assertNotIn('--image-concurrency', result.stdout)
         for lanes in ('2', '4', '8'):
             with self.subTest(lanes=lanes):
@@ -239,7 +239,7 @@ printf 'Hugging Face target: nvidia/test-core\\n'
                 self.assertIn('--max-concurrency ' + lanes, dry.stdout)
                 self.assertIn('--image-concurrency 1', dry.stdout)
                 self.assertIn('--online-mxfp8-scope draft', dry.stdout)
-                self.assertIn('core-dflash2-0.8.0-batch.path', dry.stdout)
+                self.assertIn('core-dflash2-0.8.1-batch.path', dry.stdout)
         self.assertNotEqual(self.prepare(FLARE_PROFILE='dflash2', PARALLEL='9').returncode, 0)
         self.assertFalse(self.activity.exists())
 
@@ -247,13 +247,13 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         del self.env['FLARE_PROFILE']
         default = self.prepare(DRY_RUN='1', IGNITION_BIN='')
         self.assertEqual(default.returncode, 0, default.stderr)
-        for arg in ('/exporter-0.8.0-multi-vision/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
+        for arg in ('/exporter-0.8.1-multi-vision/venv/bin/ignition', '--max-concurrency 8', '--image-concurrency 2',
                     '--packed-prefill', '--dflash2-drafter dari', '--online-mxfp8-scope all', '--no-gpu-kv-codec',
-                    '--vision-attachment-cache-entries 8', 'core-dflash2-mxfp8-dari-multi-vision8-0.8.0-batch-packed-images2.path'):
+                    '--vision-attachment-cache-entries 8', 'core-dflash2-mxfp8-dari-multi-vision8-0.8.1-batch-packed-images2.path'):
             self.assertIn(arg, default.stdout)
         bf12 = self.prepare(DRY_RUN='1', IGNITION_BIN='', TARGET_HEAD_QUANTIZATION='bf12')
         self.assertEqual(bf12.returncode, 0, bf12.stderr)
-        for arg in ('/exporter-0.8.0-bf12/venv/bin/ignition', '--target-head-quantization bf12',
+        for arg in ('/exporter-0.8.1-bf12/venv/bin/ignition', '--target-head-quantization bf12',
                     '--no-gpu-kv-codec', 'bf12-batch-packed-images2.path'):
             self.assertIn(arg, bf12.stdout)
         self.assertNotIn('--language-model-only', default.stdout)
@@ -263,15 +263,15 @@ printf 'Hugging Face target: nvidia/test-core\\n'
             with self.subTest(settings=settings):
                 uncached = self.prepare(DRY_RUN='1', IGNITION_BIN='', **settings)
                 self.assertEqual(uncached.returncode, 0, uncached.stderr)
-                self.assertIn('/exporter-0.8.0-multi-vision/venv/bin/ignition', uncached.stdout)
-                self.assertIn('core-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', uncached.stdout)
+                self.assertIn('/exporter-0.8.1-multi-vision/venv/bin/ignition', uncached.stdout)
+                self.assertIn('core-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', uncached.stdout)
                 self.assertIn('--no-gpu-kv-codec', uncached.stdout)
                 self.assertNotIn('--vision-attachment-cache-entries', uncached.stdout)
         (self.checkout / '.env').write_text('FLARE_VISION_PACK_PAIRS=1\n')
         single = self.prepare(DRY_RUN='1', IGNITION_BIN='', PARALLEL='1')
         self.assertEqual(single.returncode, 0, single.stderr)
-        for arg in ('/exporter-0.8.0-multi-vision/venv/bin/ignition', '--max-concurrency 1', '--no-gpu-kv-codec',
-                    'core-dflash2-mxfp8-dari-0.8.0.path'):
+        for arg in ('/exporter-0.8.1-multi-vision/venv/bin/ignition', '--max-concurrency 1', '--no-gpu-kv-codec',
+                    'core-dflash2-mxfp8-dari-0.8.1.path'):
             self.assertIn(arg, single.stdout)
         for arg in ('--vision-attachment-cache-entries', '--packed-prefill', '--image-concurrency'):
             self.assertNotIn(arg, single.stdout)
@@ -283,29 +283,29 @@ printf 'Hugging Face target: nvidia/test-core\\n'
     def test_newest_release_drafters_get_their_own_exporter_and_core_or_are_refused(self):
         del self.env['FLARE_PROFILE']
         options = dict(DRY_RUN='1', IGNITION_BIN='')
-        for draft in ('prexon', 'psionic'):
+        for draft in ('prexon', 'prexon-v10', 'kyoko', 'psionic'):
             with self.subTest(draft=draft):
                 result = self.prepare(**options, DFLASH_DRAFTER=draft)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for arg in ('/exporter-0.8.0-multi-vision-drafters/venv/bin/ignition', f'--dflash2-drafter {draft}',
+                for arg in ('/exporter-0.8.1-multi-vision-drafters/venv/bin/ignition', f'--dflash2-drafter {draft}',
                             '--packed-prefill', '--no-gpu-kv-codec', '--vision-attachment-cache-entries 8',
-                            f'core-dflash2-mxfp8-{draft}-multi-vision8-0.8.0-batch-packed-images2.path'):
+                            f'core-dflash2-mxfp8-{draft}-multi-vision8-0.8.1-batch-packed-images2.path'):
                     self.assertIn(arg, result.stdout)
                 explicit = self.prepare(**options, DFLASH_DRAFTER=draft, VISION_MULTI_IMAGE='1',
                                         VISION_EMBEDDING_CACHE_ENTRIES='16')
                 self.assertEqual(explicit.returncode, 0, explicit.stderr)
-                self.assertIn('/exporter-0.8.0-multi-vision-drafters/venv/bin/ignition', explicit.stdout)
-                self.assertIn(f'core-dflash2-mxfp8-{draft}-multi-vision16-0.8.0-batch-packed-images2.path', explicit.stdout)
+                self.assertIn('/exporter-0.8.1-multi-vision-drafters/venv/bin/ignition', explicit.stdout)
+                self.assertIn(f'core-dflash2-mxfp8-{draft}-multi-vision16-0.8.1-batch-packed-images2.path', explicit.stdout)
                 network = self.prepare(**options, DFLASH_DRAFTER=draft, HOST='0.0.0.0')
                 self.assertEqual((network.returncode, network.stdout), (0, result.stdout), network.stderr)
                 # The same exporter builds the uncached and single-lane cores of this release.
-                for settings, record in ((dict(PARALLEL='1'), f'core-dflash2-mxfp8-{draft}-0.8.0.path'),
+                for settings, record in ((dict(PARALLEL='1'), f'core-dflash2-mxfp8-{draft}-0.8.1.path'),
                                          (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'),
-                                          f'core-dflash2-mxfp8-{draft}-0.8.0-batch-packed-images2.path')):
+                                          f'core-dflash2-mxfp8-{draft}-0.8.1-batch-packed-images2.path')):
                     with self.subTest(settings=settings):
                         uncached = self.prepare(**options, DFLASH_DRAFTER=draft, **settings)
                         self.assertEqual(uncached.returncode, 0, uncached.stderr)
-                        self.assertIn('/exporter-0.8.0-multi-vision-drafters/venv/bin/ignition', uncached.stdout)
+                        self.assertIn('/exporter-0.8.1-multi-vision-drafters/venv/bin/ignition', uncached.stdout)
                         self.assertIn(f'--dflash2-drafter {draft}', uncached.stdout)
                         self.assertIn(record, uncached.stdout)
                         self.assertNotIn('--vision-attachment-cache-entries', uncached.stdout)
@@ -320,18 +320,18 @@ printf 'Hugging Face target: nvidia/test-core\\n'
     def test_dspine2_previews_its_pinned_export_and_never_shares_a_dari_marker(self):
         opts = dict(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', IGNITION_BIN='')
         for geometry, suffix in (
-            (dict(PARALLEL='1'), '-0.8.0.path'),
+            (dict(PARALLEL='1'), '-0.8.1.path'),
             (dict(PARALLEL='2', PACKED_PREFILL='0', DFLASH_IMAGE_SLOTS='1', VISION_MULTI_IMAGE='0'),
-             '-0.8.0-batch.path'),
+             '-0.8.1-batch.path'),
             (dict(PARALLEL='8', VISION_MULTI_IMAGE='1', VISION_EMBEDDING_CACHE_ENTRIES='8'),
-             '-multi-vision8-0.8.0-batch-packed-images2.path'),
+             '-multi-vision8-0.8.1-batch-packed-images2.path'),
         ):
             with self.subTest(geometry=geometry):
                 draft = self.prepare(**opts, **geometry, DFLASH_DRAFTER='dspine2', HF_HUB_OFFLINE='1')
                 dari = self.prepare(**opts, **geometry, DFLASH_DRAFTER='dari')
                 self.assertEqual(draft.returncode, 0, draft.stderr)
                 self.assertEqual(dari.returncode, 0, dari.stderr)
-                for arg in ('/exporter-0.8.0-dspine2/venv/bin/ignition', f'{DSPINE2}@{DSPINE2_REV}',
+                for arg in ('/exporter-0.8.1-dspine2/venv/bin/ignition', f'{DSPINE2}@{DSPINE2_REV}',
                             'HF_HUB_OFFLINE=1', f'/snapshots/{DSPINE2_REV}', '--speculative-method dspine2',
                             '--draft-checkpoint', '--mtp-draft-tokens 7', '--online-mxfp8 --online-mxfp8-scope all',
                             '--no-mtp-adaptive-verification', '--no-gpu-kv-codec',
@@ -389,9 +389,9 @@ printf 'Hugging Face target: nvidia/test-core\\n'
         # Substitute the network/tool installer and GPU exporter boundaries only.
         tools = self.checkout / 'tools'
         (tools / 'toolchain.py').write_text(
-            "import sys\nif sys.argv[1:] != ['exporter-0.8.0-dspine2']: sys.exit('wrong exporter')\n"
+            "import sys\nif sys.argv[1:] != ['exporter-0.8.1-dspine2']: sys.exit('wrong exporter')\n"
         )
-        managed = self.checkout / 'work/tools/exporter-0.8.0-dspine2/venv/bin'
+        managed = self.checkout / 'work/tools/exporter-0.8.1-dspine2/venv/bin'
         managed.mkdir(parents=True)
         (managed / 'ignition').symlink_to(self.ignition)
         (managed / 'python').symlink_to(self.bin / 'python')
@@ -430,7 +430,7 @@ printf 'wrong' > '{draft}/config.json'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--online-mxfp8-scope all', result.stdout)
         self.assertIn('--draft-head-quantization nvfp4', result.stdout)
-        self.assertIn('core-dflash2-mxfp8-dari-0.8.0.path', result.stdout)
+        self.assertIn('core-dflash2-mxfp8-dari-0.8.1.path', result.stdout)
         self.assertNotIn('--image-concurrency', result.stdout)
         self.assertNotIn('--packed-prefill', result.stdout)
         batch = self.prepare(DRY_RUN='1', FLARE_PROFILE='dflash2-mxfp8', PARALLEL='8',
@@ -438,7 +438,7 @@ printf 'wrong' > '{draft}/config.json'
         self.assertEqual(batch.returncode, 0, batch.stderr)
         self.assertIn('--online-mxfp8-scope all', batch.stdout)
         self.assertIn('--max-concurrency 8', batch.stdout)
-        self.assertIn('core-dflash2-mxfp8-0.8.0-batch.path', batch.stdout)
+        self.assertIn('core-dflash2-mxfp8-0.8.1-batch.path', batch.stdout)
         self.assertNotIn('--packed-prefill', batch.stdout)
         self.assertNotIn('--dflash2-drafter', batch.stdout)
         self.assertFalse(self.activity.exists())
@@ -450,12 +450,12 @@ printf 'wrong' > '{draft}/config.json'
                 result = self.prepare(**settings, PARALLEL='8', DFLASH_DRAFTER=draft, DFLASH_IMAGE_SLOTS='2',
                                       PREFILL_CHUNK_SIZE='8192', B12X_DYNAMIC_DETERMINISTIC_OUTPUT='1')
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('/exporter-0.8.0-multi-vision/venv/bin/ignition', result.stdout)
+                self.assertIn('/exporter-0.8.1-multi-vision/venv/bin/ignition', result.stdout)
                 for option in ('--dflash2-drafter ' + draft, '--target-head-quantization mxfp8',
                                '--online-mxfp8-scope draft', '--draft-head-quantization nvfp4',
                                '--prefill-chunk-size 8192', '--image-concurrency 2'):
                     self.assertIn(option, result.stdout)
-                self.assertIn(f'core-dflash2-head-{draft}-0.8.0-p8192-deterministic-batch-images2.path', result.stdout)
+                self.assertIn(f'core-dflash2-head-{draft}-0.8.1-p8192-deterministic-batch-images2.path', result.stdout)
         for key, value in (('DFLASH_DRAFTER', '../dari'), ('PREFILL_CHUNK_SIZE', '16384'),
                            ('B12X_DYNAMIC_DETERMINISTIC_OUTPUT', 'yes')):
             result = self.prepare(**settings, **{key: value})
@@ -469,7 +469,7 @@ printf 'wrong' > '{draft}/config.json'
                     B12X_DYNAMIC_DETERMINISTIC_OUTPUT='1', DRY_RUN='1')
         result = self.prepare(**args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('core-dflash2-dari-0.8.0-p512-deterministic.path', result.stdout)
+        self.assertIn('core-dflash2-dari-0.8.1-p512-deterministic.path', result.stdout)
         self.assertIn('--prefill-chunk-size 512', result.stdout)
         self.assertIn('--online-mxfp8-scope draft', result.stdout)
         self.assertNotIn('--packed-prefill', result.stdout)
@@ -481,17 +481,17 @@ printf 'wrong' > '{draft}/config.json'
         for draft in ('agent-v2', 'agent-v3'):
             trial = self.prepare(**opts, DFLASH_DRAFTER=draft)
             self.assertEqual(trial.returncode, 0, trial.stderr)
-            self.assertIn('/exporter-0.8.0-multi-vision/venv/bin/ignition', trial.stdout)
+            self.assertIn('/exporter-0.8.1-multi-vision/venv/bin/ignition', trial.stdout)
             self.assertIn('--dflash2-drafter ' + draft, trial.stdout)
-            self.assertIn(f'core-dflash2-mxfp8-{draft}-0.8.0-batch-packed-images2.path', trial.stdout)
+            self.assertIn(f'core-dflash2-mxfp8-{draft}-0.8.1-batch-packed-images2.path', trial.stdout)
         self.assertFalse(self.state.exists())
 
     def test_agent_merge_rejects_a_wrong_local_source_instead_of_exporting_or_downloading(self):
         opts = dict(FLARE_PROFILE='dflash2-mxfp8', DFLASH_DRAFTER='agent-merge')
         dry = self.prepare(**opts, DRY_RUN='1', IGNITION_BIN='')
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        self.assertIn('/exporter-0.8.0-agent-merge/venv/bin/ignition', dry.stdout)
-        self.assertIn('core-dflash2-mxfp8-agent-merge-0.8.0-batch-packed-images2.path', dry.stdout)
+        self.assertIn('/exporter-0.8.1-agent-merge/venv/bin/ignition', dry.stdout)
+        self.assertIn('core-dflash2-mxfp8-agent-merge-0.8.1-batch-packed-images2.path', dry.stdout)
         self.assertIn('--dflash2-drafter agent-merge', dry.stdout)
         repo = 'ARRANCORE--DFlash2-Qwen4-35B-A3B-Agent-Merge'
         revision = '12bf66bee23b4d766aff8561c7956492831a5c85'
@@ -512,9 +512,9 @@ printf 'wrong' > '{draft}/config.json'
             with self.subTest(target=target):
                 trial = self.prepare(**opts, QWEN4_TARGET=target)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
-                self.assertIn(f'core-{target}-fp8-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', trial.stdout)
+                self.assertIn(f'core-{target}-fp8-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', trial.stdout)
                 # These views keep fused BF16 experts, which only the BF16 layout recipe loads.
-                self.assertIn('/exporter-0.8.0-native/venv/bin/ignition', trial.stdout)
+                self.assertIn('/exporter-0.8.1-native/venv/bin/ignition', trial.stdout)
                 if target in ('qwen', 'omp', 'pi', 'kaio', 'super'):
                     self.assertIn('Qwen/Qwen4-35B-A3B@', trial.stdout)
                     invocation = trial.stdout.split('Would run:')[1].splitlines()[0]
@@ -533,7 +533,7 @@ printf 'wrong' > '{draft}/config.json'
         plan = self.prepare(**opts)
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertIn('nvidia/Qwen4-35B-A3B-NVFP4@', plan.stdout)
-        self.assertIn('core-nvidia-fp8-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', plan.stdout)
+        self.assertIn('core-nvidia-fp8-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', plan.stdout)
         self.assertNotIn('Would verify and merge', plan.stdout)
         self.assertNotEqual(self.prepare(**opts, PLE_DTYPE='bf16').returncode, 0)
         self.assertFalse(self.state.exists())
@@ -547,7 +547,7 @@ printf 'wrong' > '{draft}/config.json'
                 trial = self.prepare(**opts, DFLASH_DRAFT_SCALE=scale, **extra)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
                 self.assertIn('--dflash2-draft-scale ' + scale, trial.stdout)
-                self.assertIn('/exporter-0.8.0-adaptive-draft/', trial.stdout)
+                self.assertIn('/exporter-0.8.1-adaptive-draft/', trial.stdout)
                 self.assertEqual('--dflash2-cutoff-model' in trial.stdout, bool(extra.get('DFLASH_CUTOFF_MODEL')))
                 marker = trial.stdout.splitlines()[-1]
                 self.assertNotIn(marker, markers)
@@ -569,7 +569,7 @@ printf 'wrong' > '{draft}/config.json'
         paired = self.prepare(**opts, VISION_EMBEDDING_CACHE_ENTRIES='8', VISION_MULTI_IMAGE='1')
         for plan in (uncached, paired):
             self.assertEqual(plan.returncode, 0, plan.stderr)
-            self.assertIn('/exporter-0.8.0-multi-vision/', plan.stdout)
+            self.assertIn('/exporter-0.8.1-multi-vision/', plan.stdout)
         self.assertIn('--vision-attachment-cache-entries 8', paired.stdout)
         self.assertNotIn('--vision-embedding-cache-entries', paired.stdout)
         self.assertNotIn('--vision-attachment-cache-entries', uncached.stdout)
@@ -586,7 +586,7 @@ printf 'wrong' > '{draft}/config.json'
                 self.assertIn('--packed-prefill', trial.stdout)
                 self.assertIn('--image-concurrency 2', trial.stdout)
                 saved = trial.stdout.splitlines()[-1]
-                self.assertIn(f'-{variant}-0.8.0-batch-packed-images2.path', saved)
+                self.assertIn(f'-{variant}-0.8.1-batch-packed-images2.path', saved)
                 self.assertNotIn(saved, markers)
                 markers.add(saved)
                 self.assertNotEqual(self.prepare(**opts, IGNITION_BIN='stock').returncode, 0)
@@ -596,9 +596,9 @@ printf 'wrong' > '{draft}/config.json'
         opts = dict(DRY_RUN='1', IGNITION_BIN='', FLARE_PROFILE='dflash2-mxfp8', QWEN4_TARGET='eidonix')
         trial = self.prepare(**opts)
         self.assertEqual(trial.returncode, 0, trial.stderr)
-        self.assertIn('/exporter-0.8.0-hybrid-experts/venv/bin/ignition', trial.stdout)
+        self.assertIn('/exporter-0.8.1-hybrid-experts/venv/bin/ignition', trial.stdout)
         self.assertIn('eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid@', trial.stdout)
-        self.assertIn('core-eidonix-nvfp4-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', trial.stdout)
+        self.assertIn('core-eidonix-nvfp4-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', trial.stdout)
         self.assertIn('--force-moe-decode-a16', trial.stdout)
         for bad in (dict(PLE_DTYPE='bf16'), dict(PLE_DTYPE='fp8'), dict(DFLASH_DRAFTER='agent-merge')):
             self.assertNotEqual(self.prepare(**opts, **bad).returncode, 0)
@@ -624,10 +624,10 @@ printf 'wrong' > '{draft}/config.json'
             with self.subTest(settings=settings):
                 trial = self.prepare(**opts, **settings)
                 self.assertEqual(trial.returncode, 0, trial.stderr)
-                self.assertIn(f'/exporter-0.8.0-{component}/venv/bin/ignition', trial.stdout)
+                self.assertIn(f'/exporter-0.8.1-{component}/venv/bin/ignition', trial.stdout)
                 self.assertIn(flag, trial.stdout)
                 marker = trial.stdout.splitlines()[-1]
-                self.assertNotIn('core-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', marker)
+                self.assertNotIn('core-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', marker)
                 self.assertNotIn(marker, markers)
                 markers.add(marker)
         for bad in (dict(DFLASH_HYBRID='learned'), dict(DFLASH_HYBRID='both', DFLASH_CUTOFF_MODEL='v1:1,2,3,4,0'),
@@ -652,14 +652,14 @@ printf 'wrong' > '{draft}/config.json'
                 self.assertEqual(trial.returncode, 0, trial.stderr)
                 self.assertIn(f'{repo}@{rev}', trial.stdout)
                 self.assertIn(f'{rev}-ple-{dtype}', trial.stdout)
-                self.assertIn(f'core-{target}-{dtype}-dflash2-mxfp8-dari-0.8.0-batch-packed-images2.path', trial.stdout)
+                self.assertIn(f'core-{target}-{dtype}-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path', trial.stdout)
                 self.assertNotIn(MODEL, trial.stdout)
         v2 = self.prepare(**opts, QWEN4_TARGET='unbound-v2')
         self.assertEqual(v2.returncode, 0, v2.stderr)
         self.assertIn(f'{MODEL}@95721525dade08e7b8de950ffc2bbf4525b99715', v2.stdout)
         # Same managed exporter and automatic attachment cache as v1.4, but its own core record.
-        self.assertIn('exporter-0.8.0-multi-vision/', v2.stdout)
-        self.assertIn('core-unbound-v2-fp8-dflash2-mxfp8-dari-multi-vision8-0.8.0-batch-packed-images2.path', v2.stdout)
+        self.assertIn('exporter-0.8.1-multi-vision/', v2.stdout)
+        self.assertIn('core-unbound-v2-fp8-dflash2-mxfp8-dari-multi-vision8-0.8.1-batch-packed-images2.path', v2.stdout)
         self.assertNotIn(f'{MODEL}@{REV}', v2.stdout)
         for invalid in (dict(QWEN4_TARGET='latest'), dict(QWEN4_TARGET='chiseled', PLE_DTYPE='auto'),
                         dict(QWEN4_TARGET='unbound-v2', PLE_DTYPE='bf16'),
@@ -672,13 +672,13 @@ printf 'wrong' > '{draft}/config.json'
         opts = dict(FLARE_PROFILE='dflash2', DRY_RUN='1', IGNITION_BIN='')
         packed = self.prepare(**opts, PARALLEL='8', PACKED_PREFILL='1', DFLASH_DRAFTER='dari')
         self.assertEqual(packed.returncode, 0, packed.stderr)
-        for text in ('/exporter-0.8.0-multi-vision/venv/bin/ignition', '--packed-prefill', '--dflash2-drafter dari',
-                     'core-dflash2-dari-0.8.0-batch-packed.path'):
+        for text in ('/exporter-0.8.1-multi-vision/venv/bin/ignition', '--packed-prefill', '--dflash2-drafter dari',
+                     'core-dflash2-dari-0.8.1-batch-packed.path'):
             self.assertIn(text, packed.stdout)
         kv = self.prepare(**opts, KV_CACHE_FORMAT='nvfp4_4o6kv')
         self.assertEqual(kv.returncode, 0, kv.stderr)
-        for text in ('/exporter-0.8.0-nvfp4-kv/venv/bin/ignition', '--kv-cache-format nvfp4_4o6kv',
-                     'core-dflash2-0.8.0-kv4.path'):
+        for text in ('/exporter-0.8.1-nvfp4-kv/venv/bin/ignition', '--kv-cache-format nvfp4_4o6kv',
+                     'core-dflash2-0.8.1-kv4.path'):
             self.assertIn(text, kv.stdout)
         for invalid in (dict(PACKED_PREFILL='1'), dict(PACKED_PREFILL='true'), dict(KV_CACHE_FORMAT='auto'),
                         dict(PARALLEL='4', PACKED_PREFILL='1', KV_CACHE_FORMAT='nvfp4_4o6kv'),
@@ -696,7 +696,7 @@ printf 'wrong' > '{draft}/config.json'
         preview = self.prepare(**opts, DRY_RUN='1')
         self.assertEqual(preview.returncode, 0, preview.stderr)
         for option in ('--speculative-method tether', '--draft-checkpoint', draft.name, '--tether-ple',
-                       '--online-mxfp8-scope all', '--draft-head-quantization nvfp4', 'core-tether-mxfp8-0.8.0.path'):
+                       '--online-mxfp8-scope all', '--draft-head-quantization nvfp4', 'core-tether-mxfp8-0.8.1.path'):
             self.assertIn(option, preview.stdout)
         self.assertNotIn('--dflash2-drafter', preview.stdout)
         for invalid in (dict(DFLASH_DRAFTER='dari'), dict(PACKED_PREFILL='1'),
@@ -714,7 +714,7 @@ printf 'wrong' > '{draft}/config.json'
         (draft / 'model.safetensors.index.json').write_bytes(b'{}')
         self.assertIn('index', self.prepare(**opts).stderr)
         self.assertFalse(self.activity.exists())
-        self.assertFalse((self.state / 'core-tether-mxfp8-0.8.0.path').exists())
+        self.assertFalse((self.state / 'core-tether-mxfp8-0.8.1.path').exists())
 
     def test_deterministic_mode_reaches_export_and_preserves_default(self):
         self.command(self.ignition.name, '''
@@ -725,11 +725,11 @@ printf 'candidate' > "$ENTRY/model.safetensors"
 printf 'Exported cache entry: %s\\n' "$ENTRY"
 ''')
         self.state.mkdir(mode=0o700)
-        default = self.state / 'core-dflash2-0.8.0.path'
+        default = self.state / 'core-dflash2-0.8.1.path'
         default.write_text('/previous/model.safetensors\n')
         result = self.prepare(FLARE_PROFILE='dflash2', B12X_DYNAMIC_DETERMINISTIC_OUTPUT='1')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.state / 'core-dflash2-0.8.0-deterministic.path').read_text(), f'{self.core}\n')
+        self.assertEqual((self.state / 'core-dflash2-0.8.1-deterministic.path').read_text(), f'{self.core}\n')
         self.assertEqual(default.read_text(), '/previous/model.safetensors\n')
 
     def test_image_slots_select_a_distinct_batch_export_and_cannot_exceed_capacity(self):
@@ -738,8 +738,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                 result = self.prepare(DRY_RUN='1', FLARE_PROFILE=profile, PARALLEL='8', DFLASH_IMAGE_SLOTS='4')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('--image-concurrency 4', result.stdout)
-                stem = ('core-dflash2-0.8.0-batch' if profile == 'dflash2'
-                        else 'core-dflash2-mxfp8-dari-0.8.0-batch-packed')
+                stem = ('core-dflash2-0.8.1-batch' if profile == 'dflash2'
+                        else 'core-dflash2-mxfp8-dari-0.8.1-batch-packed')
                 self.assertIn(f'{stem}-images4.path', result.stdout)
         for invalid in ('0', '-1', '3', '9', '1/2', 'four'):
             with self.subTest(slots=invalid):

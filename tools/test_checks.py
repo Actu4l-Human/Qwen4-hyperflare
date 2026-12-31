@@ -99,6 +99,32 @@ class ToolCheckTest(unittest.TestCase):
         self.assertEqual(out.count("PASS "), 8, out)
         self.assertIn("toolcheck: 8/8 passed", out)
 
+    def test_native_named_calls_require_typed_arguments_in_both_formats(self):
+        for bad_stream in (None, False, True):
+            with self.subTest(bad_stream=bad_stream):
+                formats = []
+                replay_content = []
+
+                def chat(messages, **kw):
+                    self.assertNotIn("draft", kw)
+                    if messages[-1]["role"] == "tool":
+                        replay_content.append(messages[-2]["content"])
+                    if kw.get("tool_choice") == toolcheck.named("add_tags"):
+                        stream = kw.get("stream", False)
+                        formats.append(stream)
+                        args = GOOD_ARGS if stream is not bad_stream else GOOD_ARGS.replace("42", '"42"')
+                        return reply(calls=[("add_tags", args)], finish="tool_calls", token_sha=None)
+                    result = self.server()(messages, **kw)
+                    if not kw.get("tool_choice") and messages[-1]["role"] == "user":
+                        result.content = "Adding the requested tags."
+                    return result
+
+                code, out = run_tool(toolcheck, ["toolcheck.py", "--native"], chat)
+                self.assertEqual(replay_content, ["Adding the requested tags."] * 3)
+                self.assertEqual(code, client.PASS if bad_stream is None else client.FAIL, out)
+                self.assertEqual(formats, [False, True])
+                self.assertNotIn("drafted and draft-off", out)
+
     def test_each_tool_choice_failure_fails_the_check(self):
         for wrong, line in (("required_answers_in_text", "required:"), ("named_ignored", "named:"),
                             ("none_still_calls", "none:"), ("draft_changes_forced", "named-draft:"),
@@ -275,6 +301,48 @@ class LengthCheckTest(unittest.TestCase):
         self.assertEqual(sorted({n for n, _ in asked}), [63, 64, 65, 255, 256, 257])
         self.assertEqual(sorted(str(d) for n, d in asked if n == 64), ["False", "None"])
         self.assertIn("lengthcheck: PASS: 6 prompt lengths", out)
+
+    def test_native_checks_each_length_in_json_and_sse_without_per_request_draft_flags(self):
+        for broken in (None, False, True):
+            with self.subTest(broken=broken):
+                requests = []
+                salts = set()
+
+                def tokens(path, body, timeout):
+                    return {"count": 31 + body["messages"][0]["content"].count(lengthcheck.PAD)}
+
+                def chat(messages, **kw):
+                    self.assertNotIn("draft", kw)
+                    n = tokens(None, {"messages": messages}, None)["count"]
+                    stream = kw.get("stream", False)
+                    requests.append((n, stream))
+                    result = reply("wrong" if n == 4096 and stream is broken else "OK", prompt_tokens=n, token_sha=None)
+                    result.usage["cached_tokens"] = n if kw["cache_salt"] in salts else 0
+                    salts.add(kw["cache_salt"])
+                    return result
+
+                code, out = run_tool(lengthcheck, ["lengthcheck.py", "--native", "--edges", "4096"], chat, tokens)
+                self.assertEqual(code, client.PASS if broken is None else client.FAIL, out)
+                self.assertNotIn("drafted and draft-off", out)
+                if broken is None:
+                    self.assertEqual(requests, [(n, stream) for n in (4095, 4096, 4097) for stream in (False, True)])
+                else:
+                    self.assertIn("FAIL 4096 prompt tokens", out)
+
+    def test_native_length_needs_evidence_of_cold_prefill(self):
+        for cached, expected in ((None, client.UNCHECKED), (1, client.FAIL)):
+            def chat(messages, **kw):
+                r = reply("OK", prompt_tokens=64)
+                r.usage["cached_tokens"] = cached
+                return r
+
+            def tokenize(path, body, timeout):
+                return {"count": 64 + body["messages"][0]["content"].count(lengthcheck.PAD)}
+
+            args = ["lengthcheck.py", "--native", "--edges", "64", "--width", "0"]
+            code, out = run_tool(lengthcheck, args, chat, tokenize)
+            self.assertEqual(code, expected, out)
+            self.assertNotIn("lengthcheck: PASS", out)
 
     def test_default_edges_cover_the_engine_chunk_sizes(self):
         code, out, asked = self.verdict()

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tool calling: typed arguments (whole and streamed), a tool-result turn, and forced tool choice under drafting.
 
-Usage: tools/toolcheck.py      (API_URL / PORT / MODEL / API_KEY as in client.py; thinking off, greedy)
+Usage: tools/toolcheck.py [--native]      (API_URL / PORT / MODEL / API_KEY as in client.py; thinking off)
+On native Flare, --native replaces check 6 with independent JSON and streaming checks of the named call.
+Flare controls draft depth at startup, not via a per-request draft flag. This mode does not assert token parity.
 Checks, each printed PASS or FAIL:
   1. call:           a reply calls add_tags with doc_id the integer 42 and tags a JSON array holding urgent, finance, q3.
   2. stream:         the same request streamed; the argument deltas joined give the same typed arguments.
@@ -19,6 +21,7 @@ Checks, each printed PASS or FAIL:
   8. result-newline: as check 3 with the tool result ending in a newline, and in spaces and a newline.
 Exit 0 all pass, 1 any fails, 2 could not run, 3 nothing failed but a check could not be verified.
 """
+import argparse
 import json
 import sys
 
@@ -179,6 +182,10 @@ def after_result(turn, how: str, used: str):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--native", action="store_true",
+                        help="test named calls in JSON and SSE on Flare instead of comparing draft modes")
+    native = parser.parse_args().native
     results = []                         # (True | False | None for unchecked, why)
     r1 = client.chat(ASK, max_tokens=512, tools=TOOLS)
     ok, why, call = check_call(r1, "call")
@@ -207,9 +214,16 @@ def main() -> int:
     results.append(forced_call(client.chat(ASK, max_tokens=256, tools=both, tool_choice=named("get_weather")),
                                "named", {"get_weather": schemas["get_weather"]}))
 
-    compared = named_draft(both, schemas["add_tags"])
-    if compared is not None:
-        results.append(compared)
+    if native:
+        for stream, label in ((False, "named-json"), (True, "named-stream")):
+            reply = client.chat(ASK, max_tokens=512, tools=both, tool_choice=named("add_tags"),
+                                stream=stream, temperature=0.7, top_p=0.95, top_k=20, seed=4321)
+            valid, detail = forced_call(reply, label, {"add_tags": schemas["add_tags"]})
+            results.append(check_call(reply, label)[:2] if valid else (False, detail))
+    else:
+        compared = named_draft(both, schemas["add_tags"])
+        if compared is not None:
+            results.append(compared)
 
     none = client.chat(ASK, max_tokens=64, tools=TOOLS, tool_choice="none")
     if none.tool_calls:

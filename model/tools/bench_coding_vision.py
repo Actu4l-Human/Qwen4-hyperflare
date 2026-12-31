@@ -44,24 +44,30 @@ def image(alternate):
     return visioncheck.image_part(visioncheck.png(alternate=alternate))
 
 
+def image_pair(sample, alternate, salt):
+    part = image(alternate)
+    circle, square = ('green', 'orange') if alternate else ('red', 'blue')
+
+    def question(seed, shapes, answer):
+        # Change the prefix before the attachment so an unchanged prompt cannot answer the replay.
+        text = (f'Item {seed}. What color is each shape, {shapes}? '
+                'Reply only with two lowercase color names separated by one space.')
+        messages = [dict(role='user', content=[dict(type='text', text=text), part])]
+        return Job('image', dict(messages=messages, seed=seed, max_tokens=32), answer, salt)
+
+    return (question(sample, 'circle then square', f'{circle} {square}'),
+            question(sample + LANES, 'square then circle', f'{square} {circle}'))
+
+
 def plan(seed, images, rep):
     first, replay = [], []
     for lane in range(LANES):
         sample = seed + 2 * LANES * rep + lane
         salt = secrets.token_hex(16)
         if lane >= LANES - images:
-            alternate = bool((sample + rep) % 2)
-            part = image(alternate)
-            circle, square = ('green', 'orange') if alternate else ('red', 'blue')
-            for batch, turn_seed, shapes, answer in (
-                (first, sample, 'circle then square', f'{circle} {square}'),
-                (replay, sample + LANES, 'square then circle', f'{square} {circle}'),
-            ):
-                # Change the prefix before the attachment so an unchanged prompt cannot answer the replay.
-                question = (f'Item {turn_seed}. What color is each shape, {shapes}? '
-                            'Reply only with two lowercase color names separated by one space.')
-                messages = [dict(role='user', content=[dict(type='text', text=question), part])]
-                batch.append(Job('image', dict(messages=messages, seed=turn_seed, max_tokens=32), answer, salt))
+            initial, followup = image_pair(sample, bool((sample + rep) % 2), salt)
+            first.append(initial)
+            replay.append(followup)
         else:
             _, messages, history, calls, edit = agents.fixture((LANES + 1) * rep + lane, random.Random(sample))
             tools = dict(tools=agents.TOOLS, parallel_tool_calls=len(calls) > 1)
@@ -125,29 +131,33 @@ def summarize(rows, wall_s, concurrent):
                 tokens_per_s=tokens / wall_s if concurrent and tokens is not None else None)
 
 
+def send(job, model):
+    # The client's credential override is context-local, not inherited by pool workers.
+    with client.using_key(''):
+        start = time.perf_counter()
+        try:
+            reply = client.chat(model=model, stream=True, thinking=False, timeout=TIMEOUT_S,
+                                cache_salt=job.salt, **agents.SAMPLING, **job.request)
+        except client._HttpError as exc:
+            return start, time.perf_counter(), None, f'http-{exc.status}'
+        except client.ApiError:
+            return start, time.perf_counter(), None, 'request-failed'
+        return start, time.perf_counter(), reply, None
+
+
 def wave(pool, jobs, model):
     gate = threading.Barrier(len(jobs), timeout=20)
 
-    def send(job):
-        # The client's credential override is context-local, not inherited by pool workers.
-        with client.using_key(''):
-            try:
-                gate.wait()
-            except threading.BrokenBarrierError:
-                now = time.perf_counter()
-                return now, now, None, 'dispatch-timeout'
-            start = time.perf_counter()
-            try:
-                reply = client.chat(model=model, stream=True, thinking=False, timeout=TIMEOUT_S,
-                                    cache_salt=job.salt, **agents.SAMPLING, **job.request)
-            except client._HttpError as exc:
-                return start, time.perf_counter(), None, f'http-{exc.status}'
-            except client.ApiError:
-                return start, time.perf_counter(), None, 'request-failed'
-            return start, time.perf_counter(), reply, None
+    def dispatch(job):
+        try:
+            gate.wait()
+        except threading.BrokenBarrierError:
+            now = time.perf_counter()
+            return now, now, None, 'dispatch-timeout'
+        return send(job, model)
 
     # Finish all streams before parsing edit ASTs or computing request fingerprints.
-    batch = list(pool.map(send, jobs))
+    batch = list(pool.map(dispatch, jobs))
     starts, ends, _, _ = zip(*batch)
     wall = max(ends) - min(starts)
     overlap = max(0., min(ends) - max(starts))
@@ -192,7 +202,7 @@ def main(argv=None):
     port = f':{parts.port}' if parts.port else ''
     if parts.path or parts.netloc not in ('127.0.0.1' + port, '[::1]' + port):
         parser.error('use 127.0.0.1 or [::1] with no path except optional /v1')
-    client.API_URL = url
+    previous_url = client.API_URL
     receipt = dict(schema='coding-vision-v1', seed=args.seed, reps=args.reps, images=args.images, clients=LANES,
                    sampling=agents.SAMPLING, timeout_s=TIMEOUT_S, complete=False, passed=False,
                    timing='TTFT to first content/reasoning/tool delta; latency through stream end. '
@@ -201,6 +211,7 @@ def main(argv=None):
     try:
         with (open(args.receipt, 'x', encoding='utf-8', opener=lambda path, flags: os.open(path, flags, 0o600)) as file,
               client.using_key('')):
+            client.API_URL = url
             try:
                 model, lanes = bp.preflight(LANES)
             except client.ApiError:
@@ -215,6 +226,8 @@ def main(argv=None):
             file.write('\n')
     except OSError:
         raise client.ApiError('could not write receipt (path must be new and writable)') from None
+    finally:
+        client.API_URL = previous_url
     print(json.dumps(summary, allow_nan=False))
     if not usable:
         return client.CANNOT_RUN

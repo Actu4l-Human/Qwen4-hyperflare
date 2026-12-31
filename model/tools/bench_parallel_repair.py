@@ -5,9 +5,15 @@ Each image lane replaces one repair per burst with two questions about one PNG.
 Repairs/min counts solved cases over the sum of burst spans, including wrong answers,
 image work and the repair loop's own tool processing and grading. Overlap is between
 client sessions, not necessarily GPU work. Exit 0 for usable data, 2 otherwise.
+Use --workspace isolated or shared to add the same synthetic file manifest to
+the repairs. Only shared permits coding clients to reuse that prefix within
+a burst. Images and separate bursts always have independent scopes.
+Effort applies only to repairs. A thinking budget adds to the 1,024-token turn
+limit; it does not reduce the space available for tool arguments or the answer.
 """
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -18,18 +24,19 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import bench_agents as agents
 import bench_coding_vision as panel
 import bench_prefill as bp
 import bench_repair_loop as loop
 import bench_tasks
 import client
+import request_policy
 
 
 CASES = bench_tasks.repair_cases()
 LANES = panel.LANES
-MAX_TOKENS = 1024
+ANSWER_TOKENS = 1024
 TIMEOUT_S = 150
-REASONING = client.wire_reasoning('off')
 
 
 @dataclass(frozen=True)
@@ -54,8 +61,17 @@ def plan(seed, images):
         yield jobs
 
 
-def burst(pool, jobs, model):
+@cache
+def workspace_prompt():
+    files = (f'src/module_{i // 16:02d}/part_{i:04d}.py  tests/test_part_{i:04d}.py' for i in range(512))
+    return ('Workspace manifest (background only; the work order identifies the task):\n'
+            + '\n'.join(files) + '\n\n' + loop.SYSTEM)
+
+
+def burst(pool, jobs, model, *, reasoning, max_tokens, workspace=None):
     gate = threading.Barrier(LANES, timeout=20)
+    system = workspace_prompt() if workspace else loop.SYSTEM
+    scope = secrets.token_hex(16) if workspace == 'shared' else None
 
     def one(job):
         with client.using_key(''):
@@ -63,7 +79,8 @@ def burst(pool, jobs, model):
             if isinstance(job, Repair):
                 start = time.perf_counter()
                 row = loop.attempt(job.name, CASES[job.name], model=model, seed=job.seed,
-                                   reasoning=REASONING, max_tokens=MAX_TOKENS, timeout=TIMEOUT_S)
+                                   reasoning=reasoning, max_tokens=max_tokens, timeout=TIMEOUT_S,
+                                   system=system, cache_salt=scope)
                 return start, time.perf_counter(), row
             pair = [panel.send(turn, model) for turn in job]
             return pair[0][0], pair[-1][1], pair
@@ -120,32 +137,61 @@ def summarize(bursts):
 def main(argv=None):
     parser = client.ArgumentParser(description=__doc__)
     parser.add_argument('--images', type=int, choices=(0, 1, 2), default=1, help='image clients per burst')
+    parser.add_argument('--workspace', choices=('isolated', 'shared'),
+                        help='add a synthetic file manifest, with private or shared per-burst repair scopes')
+    parser.add_argument('--calibrate', action='store_true', help='warm scheduler timings on unrelated private prompts')
+    parser.add_argument('--effort', choices=loop.EFFORTS, default='off', help='reasoning for repair clients only')
+    parser.add_argument('--thinking-budget', type=int, help='reasoning tokens per repair turn (default 2048 unless off)')
     parser.add_argument('--seed', type=int, default=61937)
     parser.add_argument('--port', type=int, default=8888)
     parser.add_argument('--receipt', type=Path, required=True, help='new private JSON file')
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535 or not 0 <= args.seed <= 2**31 - 2 * LANES * len(CASES):
         parser.error('use port 1 to 65535 and a nonnegative 31-bit seed with room for image offsets')
+    budget = args.thinking_budget
+    if budget is None and args.effort != 'off':
+        budget = 2048
+    try:
+        reasoning = request_policy.reasoning(None, ANSWER_TOKENS, effort=args.effort, budget=budget)
+    except ValueError as error:
+        parser.error(str(error))
+    max_tokens = reasoning.pop('max_tokens')
     receipt = dict(schema='parallel-repair-v1', clients=LANES, images=args.images, seed=args.seed,
                    planned_repairs=(LANES - args.images) * len(CASES), planned_image_requests=2 * args.images * len(CASES),
-                   effort='off', max_tokens=MAX_TOKENS, timeout_s=TIMEOUT_S, sampling=bench_tasks.SAMPLING,
-                   complete=False, usable=False)
+                   effort=args.effort, thinking_token_budget=budget, max_tokens=max_tokens,
+                   timeout_s=TIMEOUT_S, sampling=bench_tasks.SAMPLING,
+                   image_timeout_s=panel.TIMEOUT_S, image_sampling=agents.SAMPLING,
+                   workspace=args.workspace, complete=False, usable=False, bursts=[])
     previous_url = client.API_URL
     try:
         with (open(args.receipt, 'x', encoding='utf-8', opener=lambda path, flags: os.open(path, flags, 0o600)) as file,
               client.using_key('')):
             client.API_URL = f'http://127.0.0.1:{args.port}'
+            phase = 'preflight'
+            bursts = receipt['bursts']
             try:
                 model, lanes = bp.preflight(LANES)
+                receipt.update(model=client._one_line(model), lanes=lanes)
+                if args.calibrate:
+                    phase = 'calibration'
+                    receipt['calibration'] = bp.calibrate()
+                    bp.require_idle(previous_burst=True)
+                phase = 'counters'
+                with ThreadPoolExecutor(LANES) as pool:
+                    for rank, jobs in enumerate(plan(args.seed, args.images)):
+                        if args.workspace:
+                            before = bp.require_idle()
+                        row = burst(pool, jobs, model, reasoning=reasoning, max_tokens=max_tokens, workspace=args.workspace)
+                        row['rank'] = rank
+                        bursts.append(row)
+                        if args.workspace:
+                            row['server_counter_deltas'] = bp.metric_deltas(before, bp.require_idle(previous_burst=True))
             except client.ApiError:
-                json.dump(dict(receipt, error='preflight-failed'), file, allow_nan=False)
-                print('parallel repair: preflight failed', file=sys.stderr)
+                json.dump(dict(receipt, error=f'{phase}-failed'), file, allow_nan=False)
+                print(f'parallel repair: {phase} failed', file=sys.stderr)
                 return client.CANNOT_RUN
-            with ThreadPoolExecutor(LANES) as pool:
-                bursts = [dict(rank=rank, **burst(pool, jobs, model))
-                          for rank, jobs in enumerate(plan(args.seed, args.images))]
             summary = summarize(bursts)
-            receipt.update(lanes=lanes, bursts=bursts, summary=summary, usable=summary['usable'],
+            receipt.update(summary=summary, usable=summary['usable'],
                            complete=not summary['dispatch_failures'] and not summary['request_errors'])
             json.dump(receipt, file, indent=2, allow_nan=False)
             file.write('\n')

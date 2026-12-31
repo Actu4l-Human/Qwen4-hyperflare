@@ -76,12 +76,13 @@ class CodingVisionTest(unittest.TestCase):
         self.assertIsNone(panel.summarize(rows, 5, concurrent=False)['tokens_per_s'])
 
     def test_failed_preflight_writes_private_receipt_and_refuses_to_overwrite_it(self):
-        with (TemporaryDirectory() as tmp, patch.object(client, 'API_URL'),
+        with (TemporaryDirectory() as tmp, patch.object(client, 'API_URL', 'unchanged'),
               patch.object(panel.bp, 'preflight', side_effect=client.ApiError('sensitive'))):
             path = Path(tmp) / 'trial.json'
             args = ['--url', 'http://127.0.0.1:8888', '--receipt', str(path)]
             with self.assertRaises(client.ApiError):
                 panel.main(args)
+            self.assertEqual(client.API_URL, 'unchanged')
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertFalse(json.loads(path.read_text())['complete'])
             self.assertNotIn('sensitive', path.read_text())

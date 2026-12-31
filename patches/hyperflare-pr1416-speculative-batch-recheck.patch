@@ -1,8 +1,8 @@
 diff --git a/helios/src/scheduler/cost.rs b/helios/src/scheduler/cost.rs
-index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad63b139d44 100644
+index 838c79691c6b8d4223d98b0b8054b48292332754..37d395d321b4a86611a5f315bd64e773cbe86cd8 100644
 --- a/helios/src/scheduler/cost.rs
 +++ b/helios/src/scheduler/cost.rs
-@@ -875,8 +875,7 @@ enum ObservationState {
+@@ -1529,8 +1529,7 @@ enum ObservationState {
      /// No valid observation in the current freshness epoch.
      #[default]
      Unmeasured,
@@ -12,7 +12,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
      SingleSample,
      /// Single-sample observation marked stale after a warm sibling contradicted it,
      /// keeping its measured cost for ranking until funded refresh re-measures it.
-@@ -1282,8 +1281,7 @@ pub(super) struct ActionCosts {
+@@ -2001,8 +2000,7 @@ pub(super) struct ActionCosts {
      entries: Vec<(Key, Estimate)>,
      index: std::collections::HashMap<Key, usize>,
      batches: [Vec<usize>; 12],
@@ -22,7 +22,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
      spec_entries_by_batch: Vec<(usize, Vec<usize>)>,
      packed_round_durations: [Vec<Vec<Option<u64>>>; 2],
      /// True once any speculative entry carries a distinct deep-context (`bin == 1`) duration,
-@@ -2510,6 +2508,18 @@ impl ActionCosts {
+@@ -3307,6 +3305,18 @@ impl ActionCosts {
          })
      }
  
@@ -41,7 +41,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
      pub fn is_fresh_for_step(&self, step: &ScheduledStep, key: Key) -> bool {
          if key.kind == GraphKind::Speculative {
              self.is_fresh_for_spec_bin(key, spec_context_bin(step))
-@@ -2988,7 +2998,8 @@ impl ActionCosts {
+@@ -3820,7 +3830,8 @@ impl ActionCosts {
      /// immediate upper-bound clamping. Only in-domain executions whose occupancy dominates
      /// the narrower sibling's observed occupancy (or near-full executions when clamping a
      /// seeded/unmeasured multi-batch prior) may clamp narrower siblings.
@@ -51,7 +51,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
      fn mark_cold_siblings_stale(
          &mut self,
          warm_key: Key,
-@@ -3012,6 +3023,35 @@ impl ActionCosts {
+@@ -3844,6 +3855,36 @@ impl ActionCosts {
          let warm_full_for_persistence =
              spec_is_full_for_persistence_with_prev(warm_key, prev_batch, warm_lanes, warm_tokens);
          let warm_target = spec_target_tokens(warm_key);
@@ -77,6 +77,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
 +                    && u128::from(slot.nanos) * warm_key.batch as u128
 +                        > u128::from(warm_nanos) * key.batch as u128
 +                {
++                    slot.replays.reset();
 +                    slot.state = ObservationState::StaleSingleSample;
 +                    if bin == 0 {
 +                        estimate.state = ObservationState::StaleSingleSample;
@@ -87,7 +88,7 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
          let mut touched_deep = false;
          for &idx in &self.spec_entries_by_batch[batch_pos].1 {
              let (other_key, other) = &mut self.entries[idx];
-@@ -3346,6 +3386,66 @@ mod tests {
+@@ -4184,6 +4225,66 @@ mod tests {
          assert_eq!(w2_record.nanos, 12_000_000);
      }
  
@@ -155,10 +156,10 @@ index a2287af7960b24f0a5a9496e40f7dbe6e66b278c..c9bf8955be7c0c1d5093662804c44ad6
      fn mark_cold_siblings_stale_never_invalidates_strictly_wider_single_sample_shapes() {
          let make = |name: &str, drafts, width| GraphDescriptor {
 diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
-index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f90d7ecb8e 100644
+index 0669434decb6776134ba74e4670aa09673badf50..312cd80c9545c3854a716b65b7f1ecc65dd35be5 100644
 --- a/helios/src/scheduler/policy.rs
 +++ b/helios/src/scheduler/policy.rs
-@@ -4153,9 +4153,9 @@ impl RequestScheduler {
+@@ -4165,9 +4165,9 @@ impl RequestScheduler {
              for (order, target) in targets {
                  if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
                  choices.clear();
@@ -170,7 +171,7 @@ index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f9
                      }
                      if candidate.kind == GraphKind::Speculative {
                          let bin = self.active_spec_bin_for_mask(candidate.mask);
-@@ -4165,11 +4165,14 @@ impl RequestScheduler {
+@@ -4177,11 +4177,14 @@ impl RequestScheduler {
                                  && Some(bin) == ordinary_spec_bin)
                              || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                              || self.costs.is_fresh_for_spec_bin(target, bin)
@@ -187,16 +188,25 @@ index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f9
                              bits(candidate.mask).map(|slot| lengths[slot]).sum::<usize>()
                          } else {
                              bits(candidate.mask)
-@@ -4180,7 +4183,7 @@ impl RequestScheduler {
+@@ -4192,7 +4195,7 @@ impl RequestScheduler {
                                  .sum::<usize>()
                          };
                          if !self.costs.spec_in_refresh_domain(target, active_lanes, active_tokens) {
 -                            return false;
 +                            return None;
                          }
+                     } else if candidate.kind == GraphKind::Mixed {
+                         let has_prefill = candidate.prefill_slot.is_some();
+@@ -4201,7 +4204,7 @@ impl RequestScheduler {
+                             || !self.costs.has_measured_mixed_mode(target, has_prefill)
+                             || self.costs.is_fresh_for_mixed(target, has_prefill)
+                         {
+-                            return false;
++                            return None;
+                         }
                      }
                      if matches!(candidate.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-@@ -4197,7 +4200,7 @@ impl RequestScheduler {
+@@ -4218,7 +4221,7 @@ impl RequestScheduler {
                                      request, cut, age_price,
                                  ))
                          {
@@ -205,7 +215,7 @@ index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f9
                          }
                      } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
                          let non_terminal = self.is_non_terminal_prefill_step(
-@@ -4225,15 +4228,15 @@ impl RequestScheduler {
+@@ -4246,15 +4249,15 @@ impl RequestScheduler {
                                      cut,
                                  )
                              {
@@ -225,7 +235,7 @@ index b9a09d3c374a64cad639596a3ecee28a572a1c7a..7635d9c332f8b62d0709c152ee0b25f9
                  if let Some(candidate) = choices.iter().copied().max_by(compare) {
                      if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
 diff --git a/helios/src/scheduler/policy_tests.rs b/helios/src/scheduler/policy_tests.rs
-index 9118bd9c42b0bee3064b54bf747592520d24901a..3d9458be807b246b7dfab3721f3ce1e823f1a252 100644
+index 7cb3a33ea4f2cf4a9c08cdec27cf8d365ffcdf02..4e0673dc9ec51070dd8d00aff08aeba66ed76084 100644
 --- a/helios/src/scheduler/policy_tests.rs
 +++ b/helios/src/scheduler/policy_tests.rs
 @@ -911,6 +911,80 @@ fn stale_graph_cost_retains_its_last_valid_observation_and_resets_the_median() {

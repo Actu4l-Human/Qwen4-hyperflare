@@ -1,6 +1,7 @@
 """Read the model's pinned Hyperflare stack and derive installation names."""
 
 import argparse
+from dataclasses import dataclass
 from functools import cache
 import hashlib
 import importlib.util
@@ -11,6 +12,7 @@ import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+COALESCE_FLAG = '--scheduler-prefix-coalesce-max-wait-ms'
 REQUIRED = set('schema name title latest releases sources exporter_python tools_dir max_parallel '
                'default_context runtime exporter inputs'.split())
 OPTIONAL = {'lab', 'deferred_inputs', 'tensorfold_control', 'bench', 'recipe_family'}
@@ -70,6 +72,9 @@ def load(path=ROOT / 'model/stack.json') -> dict:
     flags = runtime.get('required_flags')
     require(isinstance(flags, list) and all(matches(f, r'--[\w-]+') for f in flags), 'runtime.required_flags')
     patches(runtime.get('patches'), 'runtime.patches')
+    if 'coalesce_patch' in runtime:
+        patches([runtime['coalesce_patch']], 'runtime.coalesce_patch')
+        require(runtime['coalesce_patch'] not in runtime['patches'], 'runtime.coalesce_patch')
     exporter = data['exporter']
     require(relative(exporter.get('lock')) and exporter['lock'] in data['inputs'], 'exporter.lock')
     imports = exporter.get('import_check')
@@ -79,7 +84,7 @@ def load(path=ROOT / 'model/stack.json') -> dict:
     lab = data.get('lab', {})
     require(isinstance(lab, dict), 'lab')
     for field, group in [('exporter.variants', exporter.get('variants')), ('lab.runtime', lab.get('runtime', {})),
-                         ('lab.recipes', lab.get('recipes', {}))]:
+                         ('lab.ignition', lab.get('ignition', {})), ('lab.recipes', lab.get('recipes', {}))]:
         require(isinstance(group, dict), field)
         for name, paths in group.items():
             require(matches(name, r'[\w.-]+'), field)
@@ -101,21 +106,45 @@ def inputs():
     return get()['inputs']
 
 
-def runtime_patches() -> list[tuple[str, str]]:
-    return [(path, inputs()[path]) for path in get()['runtime']['patches']]
+@dataclass(frozen=True)
+class Runtime:
+    release: str
+    label: str
+    patches: tuple[tuple[str, str], ...]
+    required_flags: tuple[str, ...]
+
+    @property
+    def component(self):
+        return f'runtime-{self.release}-{self.label}'
+
+    @property
+    def directory(self):
+        rows = ''.join(f'{Path(p).name} {digest}\n' for p, digest in self.patches)
+        digest = hashlib.sha256(rows.encode()).hexdigest()[:12]
+        return f'flare-{self.release}-{self.label}-{digest}'
 
 
-def patch_set():
-    rows = ''.join(f'{Path(p).name} {digest}\n' for p, digest in runtime_patches())
-    return hashlib.sha256(rows.encode()).hexdigest()[:12]
+def runtime(release, *, coalesce=False) -> Runtime:
+    spec = get()['runtime']
+    label, paths, flags = spec['label'], spec['patches'], spec['required_flags']
+    if coalesce:
+        if 'coalesce_patch' not in spec:
+            raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN for this model')
+        label += '-coalesce'
+        paths = [*paths, spec['coalesce_patch']]
+        flags = [*flags, COALESCE_FLAG]
+    return Runtime(release, label, tuple((p, inputs()[p]) for p in paths), tuple(flags))
 
 
-def runtime_dir(release):
-    return f"flare-{release}-{get()['runtime']['label']}-{patch_set()}"
-
-
-def runtime_component(release):
-    return f"runtime-{release}-{get()['runtime']['label']}"
+def runtimes() -> dict[str, Runtime]:
+    result = {}
+    for release in releases():
+        base = runtime(release)
+        result[base.component] = base
+        if 'coalesce_patch' in get()['runtime']:
+            prefix = runtime(release, coalesce=True)
+            result[prefix.component] = prefix
+    return result
 
 
 def exporters() -> dict[str, tuple[str, tuple[str, ...]]]:

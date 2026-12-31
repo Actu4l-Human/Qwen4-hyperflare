@@ -1,8 +1,8 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac84b6464a3 100644
+index 435caf54b96ebe6f36a19e0fdf1866b507d03fba..f58b9d7d73af66c90a3833105f63c7d078061779 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
-@@ -1543,6 +1543,12 @@ pub struct CoreOptions {
+@@ -1803,6 +1803,12 @@ pub struct CoreOptions {
          value_parser = PossibleValuesParser::new(["1", "2", "4", "8"]).map(|value| value.parse::<usize>().unwrap()))]
      pub embedding_table_workers: Option<usize>,
  
@@ -15,7 +15,7 @@ index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac8
      /// Maximum drafts per round; 0 disables speculation [default: core setting].
      #[arg(long, value_name = "N", help_heading = "Speculation options")]
      pub mtp_draft_tokens: Option<usize>,
-@@ -1788,6 +1794,9 @@ impl ServingOptions {
+@@ -2128,6 +2134,9 @@ impl ServingOptions {
          if let Some(n) = self.max_concurrency {
              options.extend(["--max-concurrency".into(), n.to_string()]);
          }
@@ -25,7 +25,7 @@ index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac8
          if let Some(n) = self.mtp_draft_tokens {
              options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
          }
-@@ -1901,6 +1910,7 @@ impl ServingOptions {
+@@ -2257,6 +2266,7 @@ impl ServingOptions {
              no_embedding_table_prefetch: self.no_embedding_table_prefetch,
              embedding_table_workers: self.embedding_table_workers,
              max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
@@ -33,7 +33,7 @@ index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac8
              mtp_draft_tokens: self.mtp_draft_tokens,
              mtp_verification_token_budget: None,
              mtp_max_verification_token_budget: None,
-@@ -2344,6 +2354,14 @@ mod tests {
+@@ -2751,6 +2761,14 @@ mod tests {
          }
      }
  
@@ -48,7 +48,7 @@ index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac8
      #[test]
      fn omitted_limits_preserve_core_defaults() {
          let args = run(&["flare", "run", "model.safetensors"]);
-@@ -2360,6 +2378,7 @@ mod tests {
+@@ -2767,6 +2785,7 @@ mod tests {
                  .contains(&"--embedding-table-cache-size".to_owned())
          );
          assert_eq!(options.max_concurrency, None);
@@ -56,29 +56,11 @@ index 5003b8b6c050c26e2b64c0f61bb51e5a3bd0dee1..6de3227315d2ae8f3264978d7d86cac8
          assert_eq!(options.kv_cache_limit, KvCacheLimit::Auto);
          assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
          assert_eq!(options.memory_limit, None);
-diff --git a/helios/src/execution.rs b/helios/src/execution.rs
-index 663c3d5e1b9bcf7433083613a0c5ea94342e8e53..e8dda32d721a2b1bd2bad0dde71b87b8ecd399a7 100644
---- a/helios/src/execution.rs
-+++ b/helios/src/execution.rs
-@@ -11,6 +11,13 @@ pub(crate) mod host_wait;
- pub(crate) mod kv_migration;
- mod manifest;
- pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
-+
-+pub(crate) const VISION_EMBEDDING_REPLAY: &str = "vision_embedding_replay_v1";
-+pub(crate) const VISION_EMBEDDING_ROWS: &str = "vision_embedding_rows_v1";
-+pub(crate) const VISION_EMBEDDING_ROW: &str = "vision_embedding_row_v1";
-+pub(crate) const VISION_EMBEDDING_MAX_ENTRIES: usize = 32;
-+pub(crate) const VISION_EMBEDDING_CAPACITY: usize = 4096;
-+pub(crate) const VISION_EMBEDDING_WIDTH: usize = 2048;
- mod parallel;
- mod rank_stream;
- mod ranks;
 diff --git a/helios/src/execution/ranks.rs b/helios/src/execution/ranks.rs
-index 8ce227d6c6f02958c1a772baf78bbe160998cb7e..dc53ababc04587c0e6c802eadc0b461568928cdf 100644
+index 53e995a814bc257ac2246f3eed5f70788522ff30..b8dbcc8b745e9b2c460bf8e7bc14138e6f767578 100644
 --- a/helios/src/execution/ranks.rs
 +++ b/helios/src/execution/ranks.rs
-@@ -325,6 +325,11 @@ impl RankExecutor {
+@@ -366,6 +366,11 @@ impl RankExecutor {
          self.inner.next_fence()
      }
  
@@ -90,11 +72,29 @@ index 8ce227d6c6f02958c1a772baf78bbe160998cb7e..dc53ababc04587c0e6c802eadc0b4615
      #[cfg(feature = "server")]
      pub(crate) fn has_copy_gate(&self) -> bool {
          self.leases.has_gate()
+diff --git a/helios/src/execution.rs b/helios/src/execution.rs
+index 1110a3340b6b533ff74c1f078769c9358d9386b8..bec77cf68000cd2914477ed19d8eb69b9cfa59a3 100644
+--- a/helios/src/execution.rs
++++ b/helios/src/execution.rs
+@@ -13,6 +13,13 @@ mod manifest;
+ pub(crate) use manifest::{
+     checked_output_readback_bytes, valid_encode_geometry, valid_packed_prefill_geometry,
+ };
++
++pub(crate) const VISION_EMBEDDING_REPLAY: &str = "vision_embedding_replay_v1";
++pub(crate) const VISION_EMBEDDING_ROWS: &str = "vision_embedding_rows_v1";
++pub(crate) const VISION_EMBEDDING_ROW: &str = "vision_embedding_row_v1";
++pub(crate) const VISION_EMBEDDING_MAX_ENTRIES: usize = 32;
++pub(crate) const VISION_EMBEDDING_CAPACITY: usize = 4096;
++pub(crate) const VISION_EMBEDDING_WIDTH: usize = 2048;
+ mod parallel;
+ mod rank_stream;
+ mod ranks;
 diff --git a/helios/src/model/catalog.rs b/helios/src/model/catalog.rs
-index 776c37429e3b9e4f951f687b78717b041e0ccd97..e859f841491e9edb7b7c99f2e6e05d57d0d644d0 100644
+index 77fbbd6ebd5f36ec4362240f0236412c95f4e5f1..3ba281a5067773546471ad28f11bbc945a9285b6 100644
 --- a/helios/src/model/catalog.rs
 +++ b/helios/src/model/catalog.rs
-@@ -225,6 +225,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
+@@ -296,6 +296,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
          return Err("model logprob capacity differs from its declared output buffers".into());
      }
      config.contract.validate(manifest)?;
@@ -102,7 +102,7 @@ index 776c37429e3b9e4f951f687b78717b041e0ccd97..e859f841491e9edb7b7c99f2e6e05d57
      config.sampling_ranges.validate(&config.sampling_defaults)?;
      if config
          .sampling_ranges
-@@ -280,7 +281,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
+@@ -351,7 +352,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
          );
      }
      for graph in &manifest.graphs {
@@ -111,7 +111,7 @@ index 776c37429e3b9e4f951f687b78717b041e0ccd97..e859f841491e9edb7b7c99f2e6e05d57
              continue;
          }
          select_shape_with_drafts(
-@@ -418,6 +419,82 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
+@@ -489,6 +490,82 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
      Ok(())
  }
  
@@ -194,7 +194,7 @@ index 776c37429e3b9e4f951f687b78717b041e0ccd97..e859f841491e9edb7b7c99f2e6e05d57
  fn speculative_shape(config: &ModelConfig, batch: usize, tokens: usize) -> bool {
      (1..=config.limits.request_slots).contains(&batch)
          && config.speculative_widths.contains(&tokens)
-@@ -517,7 +594,8 @@ pub fn select_shape_with_drafts(
+@@ -588,7 +665,8 @@ pub fn select_shape_with_drafts(
          .into());
      }
      let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
@@ -205,10 +205,10 @@ index 776c37429e3b9e4f951f687b78717b041e0ccd97..e859f841491e9edb7b7c99f2e6e05d57
              && graph.token_capacity == tokens
              && graph.prefill_capacity == prefill
 diff --git a/helios/src/model/packing.rs b/helios/src/model/packing.rs
-index 0b41e839d1006e2264b80522c4df9bb87db70ddc..b0fd32f202dc887e5ebee28d4e44bb972bae4fb4 100644
+index f4c85a451a94ce40c0842a115f97dec3dd926fd3..401c3dc8959130701fa4338aa5242ef64fc10b5b 100644
 --- a/helios/src/model/packing.rs
 +++ b/helios/src/model/packing.rs
-@@ -532,6 +532,25 @@ impl Inputs {
+@@ -543,6 +543,25 @@ impl Inputs {
          })
      }
  
@@ -235,10 +235,10 @@ index 0b41e839d1006e2264b80522c4df9bb87db70ddc..b0fd32f202dc887e5ebee28d4e44bb97
          &mut self,
          config: &ModelConfig,
 diff --git a/helios/src/runtime_core/selection.rs b/helios/src/runtime_core/selection.rs
-index 363125d247f531e66b30d59afbcec19e2e0718c5..b672fc71e5298c919badfbcf4cf449f6d528d7f2 100644
+index a80f5ae3be3df5fbb70a6f848dfc75b1fb3266e5..a79cdb3211f37d96b24d5c44f9cbd058b911f64a 100644
 --- a/helios/src/runtime_core/selection.rs
 +++ b/helios/src/runtime_core/selection.rs
-@@ -59,6 +59,8 @@ pub struct LoadOptions {
+@@ -62,6 +62,8 @@ pub struct LoadOptions {
      /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
      pub embedding_table_workers: Option<usize>,
      pub max_concurrency: Option<usize>,
@@ -247,7 +247,7 @@ index 363125d247f531e66b30d59afbcec19e2e0718c5..b672fc71e5298c919badfbcf4cf449f6
      pub mtp_draft_tokens: Option<usize>,
      /// Select one exact packed verification capacity per batch before proposal sampling.
      pub mtp_verification_token_budget: Option<usize>,
-@@ -358,6 +360,11 @@ impl LoadOptions {
+@@ -362,6 +364,11 @@ impl LoadOptions {
              selected_token_capacity, ..
          } = self.speculation(execution, active, config)?;
          let multi_rank = cores.len() > 1 || self.cluster_rank.is_some();
@@ -259,7 +259,7 @@ index 363125d247f531e66b30d59afbcec19e2e0718c5..b672fc71e5298c919badfbcf4cf449f6
          let mut rank_catalog = None;
          let mut rank_tuning_catalog = None;
          for (rank, core) in cores.iter_mut().enumerate() {
-@@ -368,6 +375,22 @@ impl LoadOptions {
+@@ -372,6 +379,22 @@ impl LoadOptions {
              if execution.max_active != prepared as u64 {
                  return Err(invalid("rank concurrency capacities differ"));
              }
@@ -282,21 +282,21 @@ index 363125d247f531e66b30d59afbcec19e2e0718c5..b672fc71e5298c919badfbcf4cf449f6
              let all_serving_names: HashSet<_> = execution.graphs.iter().map(|graph| graph.name.clone()).collect();
              let mut names = HashSet::new();
              let mut variants = HashSet::new();
-@@ -502,7 +525,8 @@ impl LoadOptions {
+@@ -534,7 +557,8 @@ impl LoadOptions {
              }
              let limits = batch_limits(&execution.graphs, enabled, active);
              execution.graphs.retain(|graph| {
--                within_batch_limit(graph, active, limits)
+-                within_batch_limit(graph, active, &limits)
 +                (graph.name != crate::execution::VISION_EMBEDDING_REPLAY || self.vision_embedding_cache_entries != 0)
-+                    && within_batch_limit(graph, active, limits)
++                    && within_batch_limit(graph, active, &limits)
                      && (is_diffusion_kind(&graph.kind)
+                         || graph.kind == "encode"
                          || graph.speculation_enabled.is_none_or(|value| value == enabled))
-                     && (graph.kind != "decode" || !enabled)
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b942186cbd6 100644
+index 3051311bd464a99ea67d85741a522e98a337b50f..dbb60ace82790eb9670e8f6bbb9f4fed263d0d80 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -4582,7 +4582,17 @@ impl RequestScheduler {
+@@ -6055,7 +6055,17 @@ impl RequestScheduler {
          {
              return Err("speculative round completion requires its terminal confidence sidecar".into());
          }
@@ -315,7 +315,7 @@ index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b94
      }
  
      pub fn complete_packed_round(
-@@ -4616,7 +4626,7 @@ impl RequestScheduler {
+@@ -6089,7 +6099,7 @@ impl RequestScheduler {
                  .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
              return Err("invalid speculative round confidence sidecar".into());
          }
@@ -324,7 +324,7 @@ index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b94
      }
  
      fn complete_inner(
-@@ -4626,6 +4636,7 @@ impl RequestScheduler {
+@@ -6099,6 +6109,7 @@ impl RequestScheduler {
          timing: crate::execution::ExecutionTiming,
          survival: Option<&[Vec<f32>]>,
          confidence: Option<&[Vec<f32>]>,
@@ -332,7 +332,7 @@ index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b94
      ) -> Result<Vec<GeneratedToken>> {
          if records.len() < self.limits.request_capacity() || records.len() > REQUEST_LANES {
              return Err("completion does not cover the prepared request capacity".into());
-@@ -4792,6 +4803,7 @@ impl RequestScheduler {
+@@ -6265,6 +6276,7 @@ impl RequestScheduler {
                  );
              }
          }
@@ -340,7 +340,7 @@ index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b94
          let allow_queued_spec_probe = step.step.kind == GraphKind::Speculative;
          self.refresh
              .validate_completion_for(step.origin, timing, allow_queued_spec_probe)?;
-@@ -4801,7 +4813,10 @@ impl RequestScheduler {
+@@ -6274,7 +6286,10 @@ impl RequestScheduler {
              unreachable!("validated text submission");
          };
          self.refresh.complete(submission.origin, timing);
@@ -353,10 +353,10 @@ index a78f35e41e1a93a07bde2f2c57df060d60c4fd86..366b4a8db74a2a4329aba46fad7f1b94
              && !self.costs.has_measured_prefill_peer(submission.step.kind)
          {
 diff --git a/helios/src/server/diffusion_runtime.rs b/helios/src/server/diffusion_runtime.rs
-index af3379ad1100e39bea85d270511c2e79b9831d93..278f6f23761c045d3a494979b24e79e3b457aea1 100644
+index 529abfa59fa7ab79fd8a8bb9a7a1de7bb7026019..de95f4058db65bcb93d4cfa97ac6c65168788664 100644
 --- a/helios/src/server/diffusion_runtime.rs
 +++ b/helios/src/server/diffusion_runtime.rs
-@@ -1813,7 +1813,7 @@ impl DiffusionWorker {
+@@ -1942,7 +1942,7 @@ impl DiffusionWorker {
              {
                  match prepared {
                      Ok(Some(images)) => {
@@ -365,7 +365,7 @@ index af3379ad1100e39bea85d270511c2e79b9831d93..278f6f23761c045d3a494979b24e79e3
                          self.scheduler
                              .diffusion_conditioned_inputs_ready(handle, true)?;
                      }
-@@ -1866,7 +1866,7 @@ impl DiffusionWorker {
+@@ -1995,7 +1995,7 @@ impl DiffusionWorker {
                      continue;
                  };
                  let handle = active.handle;
@@ -375,10 +375,10 @@ index af3379ad1100e39bea85d270511c2e79b9831d93..278f6f23761c045d3a494979b24e79e3
                      Ok(()) => {
                          self.preparing_image = Some(handle);
 diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
-index c20ffb02fca168cf06cf99af62b5212361a1cc6b..5e8e160c5951d7da794077f00f38d2cf50adca92 100644
+index 2500c11733b48747b1b415ce9602517420800511..0621d4b56ac03944415d48e4a2bffc5ce092c6b5 100644
 --- a/helios/src/server/metrics.rs
 +++ b/helios/src/server/metrics.rs
-@@ -550,6 +550,9 @@ pub(super) struct Metrics {
+@@ -612,6 +612,9 @@ pub(super) struct Metrics {
      constrained_max_inflight: AtomicU64,
      cache_lookups: AtomicU64,
      cache_hits: AtomicU64,
@@ -388,394 +388,33 @@ index c20ffb02fca168cf06cf99af62b5212361a1cc6b..5e8e160c5951d7da794077f00f38d2cf
      cache_lookup_tokens: AtomicU64,
      cache_misses: AtomicU64,
      reused_tokens: AtomicU64,
-@@ -1719,6 +1722,21 @@ impl Metrics {
+@@ -2014,6 +2017,21 @@ impl Metrics {
                  "Prefix lookups returning a GPU-ready checkpoint.",
-                 &self.cache_hits,
+                 cache_hits,
              ),
 +            (
 +                "vision_embedding_cache_hits_total",
 +                "Completed GPU vision embedding replays for eligible salted requests.",
-+                &self.vision_embedding_hits,
++                self.vision_embedding_hits.load(Ordering::Relaxed),
 +            ),
 +            (
 +                "vision_embedding_cache_misses_total",
 +                "Eligible salted vision submissions that ran the GPU encoder.",
-+                &self.vision_embedding_misses,
++                self.vision_embedding_misses.load(Ordering::Relaxed),
 +            ),
 +            (
 +                "vision_embedding_cache_evictions_total",
 +                "Vision embedding cache entries replaced to admit a new embedding.",
-+                &self.vision_embedding_evictions,
++                self.vision_embedding_evictions.load(Ordering::Relaxed),
 +            ),
              (
                  "cache_lookup_tokens_total",
-                 "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
-diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index c51229af23aa4dcb6e7897924e88495267b266ed..fbd5bcb2e58a66f6af524bfae0863e1fa48deef4 100644
---- a/helios/src/server/runtime.rs
-+++ b/helios/src/server/runtime.rs
-@@ -18,6 +18,20 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
- 
- #[cfg(all(feature = "runtime-core", target_os = "linux"))]
- mod cost_cache;
-+mod vision_embedding_cache;
-+
-+use vision_embedding_cache::{Key as VisionEmbeddingKey, Rows as VisionEmbeddingRows};
-+
-+#[derive(Clone, Copy)]
-+struct VisionEmbeddingUse {
-+    row: usize,
-+    replay: bool,
-+}
-+
-+pub(super) struct PreparedVisionImage {
-+    pub(super) inputs: crate::frontend::images::ProcessedImages,
-+    identity: Option<[u8; 32]>,
-+}
- 
- use crate::{
-     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
-@@ -1177,7 +1191,7 @@ struct Active<'a> {
-     last_token: Option<u32>,
-     next_image: usize,
-     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
--    prepared_image: Option<crate::frontend::images::ProcessedImages>,
-+    prepared_image: Option<PreparedVisionImage>,
-     stops: super::stops::TokenStops,
-     text_stops: Option<super::stops::TextStops<'a>>,
-     carried: Carried,
-@@ -1410,6 +1424,9 @@ pub(crate) trait RuntimeExecutor: 'static {
-     fn park(&self) -> bool;
-     fn outstanding(&self) -> usize;
-     fn has_copy_gate(&self) -> bool;
-+    fn supports_vision_embedding_replay(&self) -> bool {
-+        false
-+    }
-     fn set_offload_background_urgent(&self, urgent: bool);
-     fn supports_kv_page_migration(&self) -> bool {
-         false
-@@ -1502,6 +1519,9 @@ impl RuntimeExecutor for RankExecutor {
-     fn has_copy_gate(&self) -> bool {
-         RankExecutor::has_copy_gate(self)
-     }
-+    fn supports_vision_embedding_replay(&self) -> bool {
-+        RankExecutor::is_local(self)
-+    }
-     fn set_offload_background_urgent(&self, urgent: bool) {
-         RankExecutor::set_offload_background_urgent(self, urgent)
-     }
-@@ -2213,6 +2233,21 @@ impl ModelRuntime {
-                     queue_capacity,
-                 );
-                 worker.omni = omni_diffusion;
-+                if executor.supports_vision_embedding_replay() {
-+                    match crate::model::catalog::vision_embedding_replay(&worker_config, executor.manifest()) {
-+                        Ok(Some((graph, entries))) => {
-+                            worker.vision_embedding_cache = Some((graph, VisionEmbeddingRows::new(entries)));
-+                        }
-+                        Ok(None) => {}
-+                        Err(error) => {
-+                            let mut shutdown = executor.close();
-+                            close_store(store, &mut shutdown);
-+                            shutdown.error.get_or_insert(error.clone());
-+                            let _ = ready_tx.send(Err(error));
-+                            return shutdown;
-+                        }
-+                    }
-+                }
-                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                 if let Some((cache, _restored)) = graph_cost_cache {
-                     worker.attach_cost_cache(cache);
-@@ -2822,11 +2857,9 @@ pub(super) type ImagePreparationJob = (
-     RequestHandle,
-     crate::frontend::images::PreparedImageInput,
-     Arc<AtomicBool>,
-+    Option<Arc<str>>,
- );
--pub(super) type ImagePreparationResult = (
--    RequestHandle,
--    Result<Option<crate::frontend::images::ProcessedImages>>,
--);
-+pub(super) type ImagePreparationResult = (RequestHandle, Result<Option<PreparedVisionImage>>);
- 
- pub(super) struct ImagePreparation {
-     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
-@@ -2845,15 +2878,19 @@ impl ImagePreparation {
-         let worker_stop = stop.clone();
-         let worker_undrained = undrained.clone();
-         let thread = thread::spawn(move || {
--            while let Ok((handle, image, cancelled)) = jobs.recv() {
-+            while let Ok((handle, image, cancelled, embedding_salt)) = jobs.recv() {
-                 if worker_stop.load(Ordering::Acquire) {
-                     break;
-                 }
-                 let prepared = if cancelled.load(Ordering::Acquire) {
-                     Ok(None)
-                 } else {
--                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
--                        image.materialize_cached(store.as_ref()).map(Some)
-+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
-+                        let inputs = image.materialize_cached(store.as_ref())?;
-+                        let identity = embedding_salt.as_deref().and_then(|salt| {
-+                            vision_embedding_cache::image_identity(salt, image.geometry, &inputs)
-+                        });
-+                        Ok(Some(PreparedVisionImage { inputs, identity }))
-                     })) {
-                         Ok(result) => result,
-                         Err(_) => Err(Error::execution(
-@@ -3039,6 +3076,9 @@ struct Worker<'a> {
-     image_preparation: Option<ImagePreparation>,
-     preparing_image: Option<RequestHandle>,
-     image_preparation_cursor: usize,
-+    vision_embedding_cache: Option<(usize, VisionEmbeddingRows)>,
-+    // Vision steps require both an empty queue and completion feedback.
-+    vision_embedding_in_flight: Option<(crate::cache::Fence, VisionEmbeddingUse)>,
-     can_toggle_grammar_in_place: bool,
-     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
-     async_grammar_covers_standard: bool,
-@@ -3211,6 +3251,8 @@ impl<'a> Worker<'a> {
-             image_preparation: None,
-             preparing_image: None,
-             image_preparation_cursor: 0,
-+            vision_embedding_cache: None,
-+            vision_embedding_in_flight: None,
-             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
-                 || sampling_graphs_bind_grammar_enabled(config),
-             grammar_delivery: None,
-@@ -3496,6 +3538,9 @@ impl<'a> Worker<'a> {
-                     return Ok(());
-                 }
-                 let result = self.scheduler.reset_prefix_cache();
-+                if let Some((_, rows)) = &mut self.vision_embedding_cache {
-+                    rows.clear();
-+                }
-                 self.flush_store_evictions();
-                 self.update_metrics();
-                 let _ = reply.send(result);
-@@ -3856,6 +3901,9 @@ impl<'a> Worker<'a> {
-         }
-         self.scheduler.assert_idle()?;
-         executor.synchronize_idle()?;
-+        if let Some((_, rows)) = &mut self.vision_embedding_cache {
-+            rows.clear();
-+        }
-         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-         let peer = executor.sleep_peers(level, timeout)?;
-         let local = match controller.sleep(level) {
-@@ -4362,7 +4410,7 @@ impl<'a> Worker<'a> {
-             {
-                 match prepared {
-                     Ok(Some(images)) => {
--                        active_diff.prepared_image = Some(images);
-+                        active_diff.prepared_image = Some(images.inputs);
-                         self.scheduler
-                             .diffusion_conditioned_inputs_ready(handle, true)?;
-                     }
-@@ -5226,6 +5274,15 @@ impl<'a> Worker<'a> {
-                                     active.request,
-                                     image.clone(),
-                                     active.incoming.cancelled.clone(),
-+                                    if self.vision_embedding_cache.is_some()
-+                                        && active.incoming.prompt.conditioned_inputs.len() == 1
-+                                        && active.selected_images.len() == 1
-+                                        && image.feature_range.start == 0
-+                                    {
-+                                        active.incoming.prompt.cache_salt().map(Arc::from)
-+                                    } else {
-+                                        None
-+                                    },
-                                 )
-                             })
-                         }
-@@ -5250,6 +5307,7 @@ impl<'a> Worker<'a> {
-                                         active_diff.handle,
-                                         image.clone(),
-                                         active_diff.incoming.cancelled_handle(),
-+                                        None,
-                                     )
-                                 })
-                         }
-@@ -5451,7 +5509,20 @@ impl<'a> Worker<'a> {
-                 }
-             }
-         }
--        let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
-+        let vision_cache_use = self.vision_embedding_in_flight
-+            .filter(|(fence, _)| *fence == completion.fence)
-+            .map(|(_, used)| used);
-+        let vision_replay = vision_cache_use.is_some_and(|used| used.replay);
-+        if vision_replay != self.vision_embedding_cache.as_ref()
-+            .is_some_and(|(graph, _)| *graph == completion.graph_index)
-+        {
-+            return Err("unexpected Qwen4 vision embedding replay completion".into());
-+        }
-+        let generated = if vision_replay {
-+            self.scheduler.complete_vision_embedding_replay(
-+                completion.fence, &completion.records, completion.timing,
-+            )?
-+        } else if let Some(confidence) = completion.proposal_confidence.as_ref() {
-             self.scheduler.complete_packed_round_with_survival(
-                 completion.fence, &completion.records, completion.timing,
-                 &confidence[..measured_step.batch_capacity],
-@@ -5463,6 +5534,15 @@ impl<'a> Worker<'a> {
-                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
-             )?
-         };
-+        if let Some(used) = vision_cache_use {
-+            let slot = measured_step.lanes[0].request.slot as usize;
-+            let success = completion.records[slot].status == 1;
-+            if used.replay && success {
-+                self.metrics.vision_embedding_hits.fetch_add(1, Ordering::Relaxed);
-+            }
-+            self.vision_embedding_cache.as_mut().unwrap().1.finish(used.row, used.replay, success);
-+            self.vision_embedding_in_flight = None;
-+        }
-         if let Some(audio_variant) = audio_variant
-             && !pending_audio_chunks.is_empty()
-         {
-@@ -6576,7 +6656,17 @@ impl<'a> Worker<'a> {
-         Ok(true)
-     }
- 
-+    #[cfg(test)]
-     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
-+        self.reserve_and_pack_inner(step, fence, None)
-+    }
-+
-+    fn reserve_and_pack_inner(
-+        &mut self,
-+        step: &ScheduledPlan,
-+        fence: crate::cache::Fence,
-+        vision_replay_graph: Option<usize>,
-+    ) -> Result<()> {
-         self.scheduler.commit(step, fence)?;
-         let inputs = self
-             .inputs
-@@ -6586,29 +6676,20 @@ impl<'a> Worker<'a> {
-             let request = self.active[step.lanes[0].request.slot as usize]
-                 .as_mut()
-                 .ok_or("missing active vision request")?;
--            inputs.pack_vision(
--                step,
--                self.config,
--                request.request,
--                self.scheduler.request(request.request)?.image_slot
--                    .ok_or("vision request lacks an image feature slot")?,
--                request
--                    .prepared_image
--                    .as_ref()
--                    .ok_or("missing selected vision inputs")?,
--                0,
--                usize::try_from(
--                    self.scheduler.request(request.request)?.feature_index(
--                        i32::try_from(
--                            request.selected_images[request.next_image]
--                                .feature_range
--                                .start,
--                        )
--                        .map_err(|_| "conditioned feature index exceeds integer range")?,
--                    )?,
--                )
--                .map_err(|_| "conditioned feature destination is negative")?,
--            )?;
-+            let live = self.scheduler.request(request.request)?;
-+            let image_slot = live.image_slot.ok_or("vision request lacks an image feature slot")?;
-+            let image = &request.selected_images[request.next_image];
-+            if let Some(graph) = vision_replay_graph {
-+                inputs.pack_vision_embedding_replay(graph, request.request, image_slot, image.geometry.patches)?;
-+            } else {
-+                inputs.pack_vision(
-+                    step, self.config, request.request, image_slot,
-+                    &request.prepared_image.as_ref().ok_or("missing selected vision inputs")?.inputs, 0,
-+                    usize::try_from(live.feature_index(i32::try_from(image.feature_range.start)
-+                        .map_err(|_| "conditioned feature index exceeds integer range")?)?)
-+                        .map_err(|_| "conditioned feature destination is negative")?,
-+                )?;
-+            }
-             request.prepared_image = None;
-             request.next_image += 1;
-             self.preparing_image = None;
-@@ -6661,6 +6742,27 @@ impl<'a> Worker<'a> {
-         Ok(())
-     }
- 
-+    fn choose_vision_embedding(&mut self, step: &ScheduledStep) -> Option<VisionEmbeddingUse> {
-+        if step.kind != GraphKind::Vision {
-+            return None;
-+        }
-+        let (_, rows) = self.vision_embedding_cache.as_mut()?;
-+        let request = self.active[step.lanes[0].request.slot as usize].as_ref()?;
-+        let key = VisionEmbeddingKey {
-+            identity: request.prepared_image.as_ref()?.identity?,
-+            bucket: step.token_capacity,
-+        };
-+        if let Some(row) = rows.lookup(key) {
-+            return Some(VisionEmbeddingUse { row, replay: true });
-+        }
-+        self.metrics.vision_embedding_misses.fetch_add(1, Ordering::Relaxed);
-+        let (row, evicted) = rows.reserve(key)?;
-+        if evicted {
-+            self.metrics.vision_embedding_evictions.fetch_add(1, Ordering::Relaxed);
-+        }
-+        Some(VisionEmbeddingUse { row, replay: false })
-+    }
-+
-     fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
-         self.check_async_transfers()?;
-         self.scheduler
-@@ -6687,7 +6789,11 @@ impl<'a> Worker<'a> {
-         }
-         validate_sampling_admissions(step, &self.admissions)?;
-         let fence = executor.next_fence()?;
--        self.reserve_and_pack(step, fence)?;
-+        let vision_embedding = self.choose_vision_embedding(step);
-+        let replay_graph = vision_embedding.filter(|used| used.replay)
-+            .and_then(|_| self.vision_embedding_cache.as_ref().map(|(index, _)| *index));
-+        let graph = replay_graph.unwrap_or(graph);
-+        self.reserve_and_pack_inner(step, fence, replay_graph)?;
-         debug_assert_eq!(
-             self.scheduler
-                 .submitted_step(fence)
-@@ -6744,6 +6850,14 @@ impl<'a> Worker<'a> {
-                 });
-             }
-         }
-+        let vision_row = vision_embedding.map_or(-1, |used| used.row as i32).to_le_bytes();
-+        if step.kind == GraphKind::Vision && executor.manifest().graphs[graph].input_bindings.iter()
-+            .any(|binding| binding.buffer_name == crate::execution::VISION_EMBEDDING_ROW)
-+        {
-+            uploads.push(crate::execution::Upload {
-+                buffer: crate::execution::VISION_EMBEDDING_ROW, offset: 0, bytes: &vision_row,
-+            });
-+        }
-         let submitted_ns = super::observation::monotonic_ns();
-         let staged_grammar_hint = if let Some(controller) = &self.grammar_delivery
-             && executor.manifest().graphs[graph].grammar_delivery
-@@ -6780,6 +6894,10 @@ impl<'a> Worker<'a> {
-         if submitted? != Some(fence) {
-             return Err("executor refused a reserved scheduler submission".into());
-         }
-+        if let Some(used) = vision_embedding {
-+            debug_assert!(self.vision_embedding_in_flight.is_none());
-+            self.vision_embedding_in_flight = Some((fence, used));
-+        }
-         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-         if step.kind.is_text_forward()
-             || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
-@@ -8807,7 +8925,7 @@ mod tests {
-         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
-         let mut preparing_image = Some(failed);
-         active[failed.slot as usize].as_mut().unwrap().prepared_image =
--            Some(crate::frontend::images::ProcessedImages::default());
-+            Some(PreparedVisionImage { inputs: Default::default(), identity: None });
-         cancel_stopped(
-             &stopped,
-             &mut scheduler,
+                 "Prompt tokens offered by the GPU prefix lookups counted in flare_cache_lookups_total.",
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index 3ad2c0ec0ba75a477a5e61cd85c96b03757f4cc0..15606250468ce85d84fa2a185669d4bc7a1ef308 100644
+index 94b9775b782dbf8a53b477388cd1d3b70d7da476..96f04257dc1af4f348558d9ecc00e114ec0473c5 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
-@@ -7459,7 +7459,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
+@@ -7855,7 +7855,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
      res_tx
          .send((
              handle,
@@ -784,7 +423,7 @@ index 3ad2c0ec0ba75a477a5e61cd85c96b03757f4cc0..15606250468ce85d84fa2a185669d4bc
          ))
          .unwrap();
      assert!(worker.complete_image_preparation().unwrap());
-@@ -7665,7 +7665,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
+@@ -8060,7 +8060,7 @@ fn handle_sleep_waits_for_cancelled_in_flight_image_preparation_and_rejects_undr
              res_tx
                  .send((
                      handle,
@@ -982,3 +621,364 @@ index 0000000000000000000000000000000000000000..cf22861139a09b5ccf32ec76e0eb21ee
 +        assert_eq!(cache.reserve(a), Some((0, false)));
 +    }
 +}
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index 85a3358338ec09d49bd4a5ceee4802463eea5e0f..562169199b01fbcf6748409d4023019246588de9 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -18,6 +18,20 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
+ 
+ #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+ mod cost_cache;
++mod vision_embedding_cache;
++
++use vision_embedding_cache::{Key as VisionEmbeddingKey, Rows as VisionEmbeddingRows};
++
++#[derive(Clone, Copy)]
++struct VisionEmbeddingUse {
++    row: usize,
++    replay: bool,
++}
++
++pub(super) struct PreparedVisionImage {
++    pub(super) inputs: crate::frontend::images::ProcessedImages,
++    identity: Option<[u8; 32]>,
++}
+ 
+ use crate::{
+     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
+@@ -1355,7 +1369,7 @@ struct Active<'a> {
+     last_token: Option<u32>,
+     next_image: usize,
+     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
+-    prepared_image: Option<crate::frontend::images::ProcessedImages>,
++    prepared_image: Option<PreparedVisionImage>,
+     stops: super::stops::TokenStops,
+     text_stops: Option<super::stops::TextStops<'a>>,
+     carried: Carried,
+@@ -1702,6 +1716,9 @@ pub(crate) trait RuntimeExecutor: 'static {
+     fn is_multi_host(&self) -> bool {
+         false
+     }
++    fn supports_vision_embedding_replay(&self) -> bool {
++        false
++    }
+     fn set_offload_background_urgent(&self, urgent: bool);
+     fn supports_kv_page_migration(&self) -> bool {
+         false
+@@ -1821,6 +1838,9 @@ impl RuntimeExecutor for RankExecutor {
+     fn is_multi_host(&self) -> bool {
+         RankExecutor::is_multi_host(self)
+     }
++    fn supports_vision_embedding_replay(&self) -> bool {
++        RankExecutor::is_local(self)
++    }
+     fn set_offload_background_urgent(&self, urgent: bool) {
+         RankExecutor::set_offload_background_urgent(self, urgent)
+     }
+@@ -2630,6 +2650,21 @@ impl ModelRuntime {
+                     queue_capacity,
+                 );
+                 worker.omni = omni_diffusion;
++                if executor.supports_vision_embedding_replay() {
++                    match crate::model::catalog::vision_embedding_replay(&worker_config, executor.manifest()) {
++                        Ok(Some((graph, entries))) => {
++                            worker.vision_embedding_cache = Some((graph, VisionEmbeddingRows::new(entries)));
++                        }
++                        Ok(None) => {}
++                        Err(error) => {
++                            let mut shutdown = executor.close();
++                            close_store(store, &mut shutdown);
++                            shutdown.error.get_or_insert(error.clone());
++                            let _ = ready_tx.send(Err(error));
++                            return shutdown;
++                        }
++                    }
++                }
+                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                 if let Some((cache, _restored)) = graph_cost_cache {
+                     worker.attach_cost_cache(cache);
+@@ -3454,11 +3489,9 @@ pub(super) type ImagePreparationJob = (
+     RequestHandle,
+     crate::frontend::images::PreparedImageInput,
+     Arc<AtomicBool>,
++    Option<Arc<str>>,
+ );
+-pub(super) type ImagePreparationResult = (
+-    RequestHandle,
+-    Result<Option<crate::frontend::images::ProcessedImages>>,
+-);
++pub(super) type ImagePreparationResult = (RequestHandle, Result<Option<PreparedVisionImage>>);
+ 
+ pub(super) struct ImagePreparation {
+     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
+@@ -3477,15 +3510,19 @@ impl ImagePreparation {
+         let worker_stop = stop.clone();
+         let worker_undrained = undrained.clone();
+         let thread = thread::spawn(move || {
+-            while let Ok((handle, image, cancelled)) = jobs.recv() {
++            while let Ok((handle, image, cancelled, embedding_salt)) = jobs.recv() {
+                 if worker_stop.load(Ordering::Acquire) {
+                     break;
+                 }
+                 let prepared = if cancelled.load(Ordering::Acquire) {
+                     Ok(None)
+                 } else {
+-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-                        image.materialize_cached(store.as_ref()).map(Some)
++                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
++                        let inputs = image.materialize_cached(store.as_ref())?;
++                        let identity = embedding_salt.as_deref().and_then(|salt| {
++                            vision_embedding_cache::image_identity(salt, image.geometry, &inputs)
++                        });
++                        Ok(Some(PreparedVisionImage { inputs, identity }))
+                     })) {
+                         Ok(result) => result,
+                         Err(_) => Err(Error::execution(
+@@ -3724,6 +3761,9 @@ struct Worker<'a> {
+     image_preparation: Option<ImagePreparation>,
+     preparing_image: Option<RequestHandle>,
+     image_preparation_cursor: usize,
++    vision_embedding_cache: Option<(usize, VisionEmbeddingRows)>,
++    // Vision steps require both an empty queue and completion feedback.
++    vision_embedding_in_flight: Option<(crate::cache::Fence, VisionEmbeddingUse)>,
+     can_toggle_grammar_in_place: bool,
+     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
+     async_grammar_covers_standard: bool,
+@@ -3913,6 +3953,8 @@ impl<'a> Worker<'a> {
+             image_preparation: None,
+             preparing_image: None,
+             image_preparation_cursor: 0,
++            vision_embedding_cache: None,
++            vision_embedding_in_flight: None,
+             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
+                 || sampling_graphs_bind_grammar_enabled(config),
+             grammar_delivery: None,
+@@ -4573,6 +4615,9 @@ impl<'a> Worker<'a> {
+                     return Ok(());
+                 }
+                 let result = self.scheduler.reset_prefix_cache();
++                if let Some((_, rows)) = &mut self.vision_embedding_cache {
++                    rows.clear();
++                }
+                 self.flush_store_evictions();
+                 self.update_metrics();
+                 let _ = reply.send(result);
+@@ -5111,6 +5156,9 @@ impl<'a> Worker<'a> {
+         }
+         self.scheduler.assert_idle()?;
+         executor.synchronize_idle()?;
++        if let Some((_, rows)) = &mut self.vision_embedding_cache {
++            rows.clear();
++        }
+         let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
+         let peer = match executor.sleep_peers(level, timeout) {
+             Ok(peer) => peer,
+@@ -6591,7 +6639,7 @@ impl<'a> Worker<'a> {
+             {
+                 match prepared {
+                     Ok(Some(images)) => {
+-                        active_diff.prepared_image = Some(images);
++                        active_diff.prepared_image = Some(images.inputs);
+                         self.scheduler
+                             .diffusion_conditioned_inputs_ready(handle, true)?;
+                     }
+@@ -7579,6 +7627,15 @@ impl<'a> Worker<'a> {
+                                     active.request,
+                                     image.clone(),
+                                     active.incoming.cancelled.clone(),
++                                    if self.vision_embedding_cache.is_some()
++                                        && active.incoming.prompt.conditioned_inputs.len() == 1
++                                        && active.selected_images.len() == 1
++                                        && image.feature_range.start == 0
++                                    {
++                                        active.incoming.prompt.cache_salt().map(Arc::from)
++                                    } else {
++                                        None
++                                    },
+                                 )
+                             })
+                         }
+@@ -7603,6 +7660,7 @@ impl<'a> Worker<'a> {
+                                         active_diff.handle,
+                                         image.clone(),
+                                         active_diff.incoming.cancelled_handle(),
++                                        None,
+                                     )
+                                 })
+                         }
+@@ -7807,7 +7865,20 @@ impl<'a> Worker<'a> {
+                 }
+             }
+         }
+-        let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
++        let vision_cache_use = self.vision_embedding_in_flight
++            .filter(|(fence, _)| *fence == completion.fence)
++            .map(|(_, used)| used);
++        let vision_replay = vision_cache_use.is_some_and(|used| used.replay);
++        if vision_replay != self.vision_embedding_cache.as_ref()
++            .is_some_and(|(graph, _)| *graph == completion.graph_index)
++        {
++            return Err("unexpected Qwen4 vision embedding replay completion".into());
++        }
++        let generated = if vision_replay {
++            self.scheduler.complete_vision_embedding_replay(
++                completion.fence, &completion.records, completion.timing,
++            )?
++        } else if let Some(confidence) = completion.proposal_confidence.as_ref() {
+             self.scheduler.complete_packed_round_with_survival(
+                 completion.fence, &completion.records, completion.timing,
+                 &confidence[..measured_step.batch_capacity],
+@@ -7819,6 +7890,15 @@ impl<'a> Worker<'a> {
+                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
+             )?
+         };
++        if let Some(used) = vision_cache_use {
++            let slot = measured_step.lanes[0].request.slot as usize;
++            let success = completion.records[slot].status == 1;
++            if used.replay && success {
++                self.metrics.vision_embedding_hits.fetch_add(1, Ordering::Relaxed);
++            }
++            self.vision_embedding_cache.as_mut().unwrap().1.finish(used.row, used.replay, success);
++            self.vision_embedding_in_flight = None;
++        }
+         if let Some(audio_variant) = audio_variant
+             && !pending_audio_chunks.is_empty()
+         {
+@@ -9039,7 +9119,17 @@ impl<'a> Worker<'a> {
+         Ok(true)
+     }
+ 
++    #[cfg(test)]
+     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
++        self.reserve_and_pack_inner(step, fence, None)
++    }
++
++    fn reserve_and_pack_inner(
++        &mut self,
++        step: &ScheduledPlan,
++        fence: crate::cache::Fence,
++        vision_replay_graph: Option<usize>,
++    ) -> Result<()> {
+         self.scheduler.commit(step, fence)?;
+         let inputs = self
+             .inputs
+@@ -9049,29 +9139,20 @@ impl<'a> Worker<'a> {
+             let request = self.active[step.lanes[0].request.slot as usize]
+                 .as_mut()
+                 .ok_or("missing active vision request")?;
+-            inputs.pack_vision(
+-                step,
+-                self.config,
+-                request.request,
+-                self.scheduler.request(request.request)?.image_slot
+-                    .ok_or("vision request lacks an image feature slot")?,
+-                request
+-                    .prepared_image
+-                    .as_ref()
+-                    .ok_or("missing selected vision inputs")?,
+-                0,
+-                usize::try_from(
+-                    self.scheduler.request(request.request)?.feature_index(
+-                        i32::try_from(
+-                            request.selected_images[request.next_image]
+-                                .feature_range
+-                                .start,
+-                        )
+-                        .map_err(|_| "conditioned feature index exceeds integer range")?,
+-                    )?,
+-                )
+-                .map_err(|_| "conditioned feature destination is negative")?,
+-            )?;
++            let live = self.scheduler.request(request.request)?;
++            let image_slot = live.image_slot.ok_or("vision request lacks an image feature slot")?;
++            let image = &request.selected_images[request.next_image];
++            if let Some(graph) = vision_replay_graph {
++                inputs.pack_vision_embedding_replay(graph, request.request, image_slot, image.geometry.patches)?;
++            } else {
++                inputs.pack_vision(
++                    step, self.config, request.request, image_slot,
++                    &request.prepared_image.as_ref().ok_or("missing selected vision inputs")?.inputs, 0,
++                    usize::try_from(live.feature_index(i32::try_from(image.feature_range.start)
++                        .map_err(|_| "conditioned feature index exceeds integer range")?)?)
++                        .map_err(|_| "conditioned feature destination is negative")?,
++                )?;
++            }
+             request.prepared_image = None;
+             request.next_image += 1;
+             self.preparing_image = None;
+@@ -9124,6 +9205,27 @@ impl<'a> Worker<'a> {
+         Ok(())
+     }
+ 
++    fn choose_vision_embedding(&mut self, step: &ScheduledStep) -> Option<VisionEmbeddingUse> {
++        if step.kind != GraphKind::Vision {
++            return None;
++        }
++        let (_, rows) = self.vision_embedding_cache.as_mut()?;
++        let request = self.active[step.lanes[0].request.slot as usize].as_ref()?;
++        let key = VisionEmbeddingKey {
++            identity: request.prepared_image.as_ref()?.identity?,
++            bucket: step.token_capacity,
++        };
++        if let Some(row) = rows.lookup(key) {
++            return Some(VisionEmbeddingUse { row, replay: true });
++        }
++        self.metrics.vision_embedding_misses.fetch_add(1, Ordering::Relaxed);
++        let (row, evicted) = rows.reserve(key)?;
++        if evicted {
++            self.metrics.vision_embedding_evictions.fetch_add(1, Ordering::Relaxed);
++        }
++        Some(VisionEmbeddingUse { row, replay: false })
++    }
++
+     fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
+         self.check_async_transfers()?;
+         self.scheduler
+@@ -9150,7 +9252,11 @@ impl<'a> Worker<'a> {
+         }
+         validate_sampling_admissions(step, &self.admissions)?;
+         let fence = executor.next_fence()?;
+-        self.reserve_and_pack(step, fence)?;
++        let vision_embedding = self.choose_vision_embedding(step);
++        let replay_graph = vision_embedding.filter(|used| used.replay)
++            .and_then(|_| self.vision_embedding_cache.as_ref().map(|(index, _)| *index));
++        let graph = replay_graph.unwrap_or(graph);
++        self.reserve_and_pack_inner(step, fence, replay_graph)?;
+         debug_assert_eq!(
+             self.scheduler
+                 .submitted_step(fence)
+@@ -9207,6 +9313,14 @@ impl<'a> Worker<'a> {
+                 });
+             }
+         }
++        let vision_row = vision_embedding.map_or(-1, |used| used.row as i32).to_le_bytes();
++        if step.kind == GraphKind::Vision && executor.manifest().graphs[graph].input_bindings.iter()
++            .any(|binding| binding.buffer_name == crate::execution::VISION_EMBEDDING_ROW)
++        {
++            uploads.push(crate::execution::Upload {
++                buffer: crate::execution::VISION_EMBEDDING_ROW, offset: 0, bytes: &vision_row,
++            });
++        }
+         let submitted_ns = super::observation::monotonic_ns();
+         let staged_grammar_hint = if let Some(controller) = &self.grammar_delivery
+             && executor.manifest().graphs[graph].grammar_delivery
+@@ -9243,6 +9357,10 @@ impl<'a> Worker<'a> {
+         if submitted? != Some(fence) {
+             return Err("executor refused a reserved scheduler submission".into());
+         }
++        if let Some(used) = vision_embedding {
++            debug_assert!(self.vision_embedding_in_flight.is_none());
++            self.vision_embedding_in_flight = Some((fence, used));
++        }
+         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
+         if step.kind.is_text_forward()
+             || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
+@@ -11908,7 +12026,7 @@ mod tests {
+         assert_eq!(failure_metrics.failed.load(Ordering::Relaxed), 1);
+         let mut preparing_image = Some(failed);
+         active[failed.slot as usize].as_mut().unwrap().prepared_image =
+-            Some(crate::frontend::images::ProcessedImages::default());
++            Some(PreparedVisionImage { inputs: Default::default(), identity: None });
+         cancel_stopped(
+             &stopped,
+             &mut scheduler,
