@@ -1,0 +1,226 @@
+diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
+index 435caf5..e347513 100644
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -1356,7 +1356,7 @@ pub struct ServerOptions {
+ #[derive(Clone, Debug, Args)]
+ #[command(
+     args_override_self = true,
+-    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults."
++    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults.\n\nFLARE_QWEN4_DRAFT_TRACE: run ID for qwen4_draft_v1 confidence logs on a trace-enabled core. Only cache salts prefixed with qwen4-draft-v1: opt in."
+ )]
+ pub struct Run {
+     /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
+diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
+index c8ea3a1..ebbfd6b 100644
+--- a/helios/src/model/tests.rs
++++ b/helios/src/model/tests.rs
+@@ -944,6 +944,32 @@ fn completion_frontiers_follow_declared_history_cursor() {
+     assert!(validate_completion(&config, &contract, GraphKind::Speculative, &record).is_err());
+ }
+ 
++#[test]
++fn qwen4_draft_trace_completion_accepts_only_allocated_payload_bits() {
++    let mut config = config();
++    config.model_id = "Qwen4-35B-A3B".into();
++    config.contract.vocabulary = 248_320;
++    let contract = config.contract.graphs.iter().find(|g| g.kind == GraphOperation::Speculative).unwrap();
++    let record = |payload| CompletionRecord {
++        consumed_tokens: 8,
++        status: 1,
++        token_id: 7,
++        vector: Some(crate::execution::TokenVector {
++            emitted_count: 1,
++            offered_drafts: 2,
++            verification_width: 3,
++            model_reserved: payload,
++            draft_cache_consumed: 8 - contract.draft_cursor.as_ref().unwrap().lag_tokens as i64,
++            ..Default::default()
++        }),
++        ..Default::default()
++    };
++    let tag = 0x5144i64 << 48;
++    assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x8f)).is_ok());
++    assert!(validate_completion(&config, contract, GraphKind::Decode, &record(tag | 0x8f)).is_err());
++    assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x18f)).is_err());
++}
++
+ #[test]
+ fn invalid_sources_and_storage_views_reject_before_packing() {
+     let config = config();
+diff --git a/helios/src/model.rs b/helios/src/model.rs
+index cb420cb..e36438a 100644
+--- a/helios/src/model.rs
++++ b/helios/src/model.rs
+@@ -486,6 +486,8 @@ pub fn mixed_prompt_conditioning(
+     Ok(entries)
+ }
+ 
++pub(crate) const QWEN4_DRAFT_TRACE_TAG: i64 = 0x5144i64 << 48;
++
+ pub fn validate_completion(
+     config: &ModelConfig,
+     contract: &contract::GraphContract,
+@@ -495,7 +497,17 @@ pub fn validate_completion(
+     if ((record.status == 1 || record.status == 2)
+         && record.token_id >= config.contract.vocabulary as i64)
+         || record.vector.as_ref().is_some_and(|v| {
+-            v.model_reserved != -1
++            let reserved_valid = v.model_reserved == -1
++                || (matches!(config.model_id.as_str(),
++                        "Qwen4-35B-A3B" |
++                        "nokeepai-Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1f7840a408eb57cc64f5460ef07f2")
++                    && config.contract.vocabulary == 248_320
++                    && kind == GraphKind::Speculative
++                    && matches!(record.status, 1 | 2)
++                    && v.emitted_count > 0
++                    && (0..=7).contains(&v.offered_drafts)
++                    && (v.model_reserved ^ QWEN4_DRAFT_TRACE_TAG) >> (4 * v.offered_drafts) == 0);
++            !reserved_valid
+                 || v.tokens
+                     .iter()
+                     .any(|id| *id >= config.contract.vocabulary as i64)
+diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
+index 2500c11..af3daaa 100644
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -607,7 +607,7 @@ pub(super) struct Metrics {
+     launches: [AtomicU64; 14],
+     sampling_launches: [AtomicU64; 5],
+     speculative: Vec<Vec<RoundMetrics>>,
+-    draft_sources: Vec<[AtomicU64; 2]>,
++    draft_sources: Vec<[[AtomicU64; 2]; 2]>,
+     mixed_grammar_decode_steps: AtomicU64,
+     constrained_max_inflight: AtomicU64,
+     cache_lookups: AtomicU64,
+@@ -1104,9 +1104,11 @@ impl Metrics {
+                 .accepted
+                 .fetch_add(v.accepted_drafts as u64, Ordering::Relaxed);
+             for depth in 0..v.offered_drafts as usize {
+-                self.draft_sources[depth][0].fetch_add(1, Ordering::Relaxed);
++                let copied = (v.copy_offered_mask as u64).checked_shr(depth as u32).unwrap_or(0) & 1;
++                let outcomes = &self.draft_sources[depth][copied as usize];
++                outcomes[0].fetch_add(1, Ordering::Relaxed);
+                 if depth < v.accepted_drafts as usize {
+-                    self.draft_sources[depth][1].fetch_add(1, Ordering::Relaxed);
++                    outcomes[1].fetch_add(1, Ordering::Relaxed);
+                 }
+             }
+         }
+@@ -1851,18 +1853,17 @@ impl Metrics {
+             self.speculative_draft_tokens,
+         );
+         text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
+-        for (index, outcomes) in self.draft_sources.iter().enumerate() {
++        for (index, sources) in self.draft_sources.iter().enumerate() {
+             let depth = index + 1;
+-            let offered = outcomes[0].load(Ordering::Relaxed);
+-            let accepted = outcomes[1].load(Ordering::Relaxed);
+-            let _ = writeln!(
+-                text,
+-                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"offered\"}} {offered}"
+-            );
+-            let _ = writeln!(
+-                text,
+-                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"accepted\"}} {accepted}"
+-            );
++            for (source, outcomes) in ["mtp", "copy"].into_iter().zip(sources) {
++                for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
++                    let value = count.load(Ordering::Relaxed);
++                    let _ = writeln!(
++                        text,
++                        "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"{source}\",outcome=\"{outcome}\"}} {value}"
++                    );
++                }
++            }
+         }
+         text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
+         for (reason, label) in FinishReason::LABELS {
+@@ -3504,10 +3505,11 @@ mod tests {
+             "flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 1",
+             "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 1",
+             "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0",
++            "flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"offered\"} 0",
++            "flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"accepted\"} 0",
+         ] {
+             assert!(text.lines().any(|value| value == line), "{line}");
+         }
+-        assert!(!text.contains("source=\"copy\""));
+     }
+ 
+     #[test]
+@@ -4000,6 +4002,21 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
+     assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 1"));
+ }
+ 
++#[cfg(test)]
++#[test]
++fn copy_provenance_counts_do_not_contaminate_neural_series() {
++    let metrics = Metrics::new(0, 0, 0, 8);
++    let record = CompletionRecord { status: 1,
++        vector: Some(crate::execution::TokenVector { verification_width: 8, emitted_count: 2,
++            offered_drafts: 2, accepted_drafts: 1, copy_offered_mask: 1,
++            ..Default::default() }), ..Default::default() };
++    metrics.speculative_completed(1, 8, 2, 1000, &[record]);
++    let text = metrics.render();
++    assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"accepted\"} 1"));
++    assert!(text.contains("flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 0"));
++    assert!(text.contains("flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"offered\"} 1"));
++}
++
+ #[cfg(test)]
+ #[test]
+ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
+@@ -4015,7 +4032,7 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
+         metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
+         assert_eq!(metrics.speculative[0].len(), capacity);
+         assert_eq!(metrics.draft_sources.len(), drafts);
+-        assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
++        assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
+         let drafts = u16::try_from(drafts).unwrap();
+         metrics.progress(0, capacity, 1, &[(drafts, drafts)]);
+         let text = metrics.render();
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index 85a3358..aba231a 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -7789,6 +7789,39 @@ impl<'a> Worker<'a> {
+                     if let Some(vector) = record.vector.as_ref() {
+                         let offered =
+                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
++                        // Qwen4 DFlash2 opt-in calibration; no request content or token IDs.
++                        if kind == GraphKind::Speculative
++                            && vector.model_reserved >= crate::model::QWEN4_DRAFT_TRACE_TAG
++                        {
++                            static TRACE_RUN: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
++                                std::env::var("FLARE_QWEN4_DRAFT_TRACE").ok().filter(|run| {
++                                    (1..=64).contains(&run.len()) && run.bytes().all(|b| {
++                                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
++                                    })
++                                })
++                            });
++                            if let Some(run) = TRACE_RUN.as_ref()
++                                && self.active(lane.request).and_then(|a| a.incoming.prompt.cache_salt())
++                                    .is_some_and(|salt| salt.starts_with("qwen4-draft-v1:"))
++                            {
++                                let scheduled = lane.tokens.saturating_sub(1);
++                                if offered <= scheduled && scheduled <= 7 {
++                                    let peaks: Vec<_> = (0..offered)
++                                        .map(|i| (vector.model_reserved >> (4 * i)) & 15)
++                                        .collect();
++                                    eprintln!("qwen4_draft_v1 {}", serde_json::json!({
++                                        "run": run,
++                                        "request": format!("{}-{}", lane.request.slot, lane.request.generation),
++                                        "peaks": peaks,
++                                        "offered": offered,
++                                        "scheduled": scheduled,
++                                        "accepted": vector.accepted_drafts,
++                                        "emitted": vector.emitted_count,
++                                        "copy": vector.copy_offered_mask != 0,
++                                    }));
++                                }
++                            }
++                        }
+                         if offered > 0 {
+                             let accepted_drafts = (vector.accepted_drafts as usize).min(offered);
+                             let buf = drafts.get_or_insert_with(|| {

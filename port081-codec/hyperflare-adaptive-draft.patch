@@ -1,0 +1,112 @@
+diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
+index e347513..a4da18e 100644
+--- a/flare-cli/src/cli.rs
++++ b/flare-cli/src/cli.rs
+@@ -1356,7 +1356,7 @@ pub struct ServerOptions {
+ #[derive(Clone, Debug, Args)]
+ #[command(
+     args_override_self = true,
+-    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults.\n\nFLARE_QWEN4_DRAFT_TRACE: run ID for qwen4_draft_v1 confidence logs on a trace-enabled core. Only cache salts prefixed with qwen4-draft-v1: opt in."
++    after_help = "Examples:\n  flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE\n  flare run model.safetensors\n  flare run model.safetensors --host 0.0.0.0 --port 8080\n\nOmitted options derive automatically from hardware, host configuration, and core defaults.\n\nFLARE_QWEN4_DRAFT_TRACE: run ID for qwen4_draft_v1 or qwen4_draft_v2 logs on a trace-enabled core. Only cache salts prefixed with qwen4-draft-v1: opt in."
+ )]
+ pub struct Run {
+     /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
+diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
+index ebbfd6b..73e38ad 100644
+--- a/helios/src/model/tests.rs
++++ b/helios/src/model/tests.rs
+@@ -968,6 +968,12 @@ fn qwen4_draft_trace_completion_accepts_only_allocated_payload_bits() {
+     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x8f)).is_ok());
+     assert!(validate_completion(&config, contract, GraphKind::Decode, &record(tag | 0x8f)).is_err());
+     assert!(validate_completion(&config, contract, GraphKind::Speculative, &record(tag | 0x18f)).is_err());
++    let valid = |bits| validate_completion(&config, contract, GraphKind::Speculative, &record(tag | bits)).is_ok();
++    assert!(valid((4 << 36) | (8 << 28) | 0x8f));
++    assert!(!valid((5 << 36) | (8 << 28) | 0x8f));
++    assert!(!valid((1 << 36) | 0x8f));
++    assert!(!valid((1 << 28) | 0x18f));
++    assert!(!valid((1 << 39) | (1 << 28)));
+ }
+ 
+ #[test]
+diff --git a/helios/src/model.rs b/helios/src/model.rs
+index e36438a..bac5262 100644
+--- a/helios/src/model.rs
++++ b/helios/src/model.rs
+@@ -488,6 +488,17 @@ pub fn mixed_prompt_conditioning(
+ 
+ pub(crate) const QWEN4_DRAFT_TRACE_TAG: i64 = 0x5144i64 << 48;
+ 
++// v1: seven 4-bit confidence bins. v2 additionally records the number of
++// active rows and the scale index measured by the proposal kernel.
++fn valid_draft_trace(reserved: i64, offered: i64) -> bool {
++    let payload = reserved ^ QWEN4_DRAFT_TRACE_TAG;
++    let metadata = payload >> 28;
++    let peaks = payload & ((1 << 28) - 1);
++    peaks >> (4 * offered) == 0
++        && (metadata == 0
++            || ((1..=64).contains(&(metadata & 255)) && (0..=4).contains(&(metadata >> 8))))
++}
++
+ pub fn validate_completion(
+     config: &ModelConfig,
+     contract: &contract::GraphContract,
+@@ -506,7 +517,7 @@ pub fn validate_completion(
+                     && matches!(record.status, 1 | 2)
+                     && v.emitted_count > 0
+                     && (0..=7).contains(&v.offered_drafts)
+-                    && (v.model_reserved ^ QWEN4_DRAFT_TRACE_TAG) >> (4 * v.offered_drafts) == 0);
++                    && valid_draft_trace(v.model_reserved, v.offered_drafts));
+             !reserved_valid
+                 || v.tokens
+                     .iter()
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index aba231a..f65c63a 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -7809,7 +7809,7 @@ impl<'a> Worker<'a> {
+                                     let peaks: Vec<_> = (0..offered)
+                                         .map(|i| (vector.model_reserved >> (4 * i)) & 15)
+                                         .collect();
+-                                    eprintln!("qwen4_draft_v1 {}", serde_json::json!({
++                                    let mut event = serde_json::json!({
+                                         "run": run,
+                                         "request": format!("{}-{}", lane.request.slot, lane.request.generation),
+                                         "peaks": peaks,
+@@ -7818,7 +7818,36 @@ impl<'a> Worker<'a> {
+                                         "accepted": vector.accepted_drafts,
+                                         "emitted": vector.emitted_count,
+                                         "copy": vector.copy_offered_mask != 0,
+-                                    }));
++                                    });
++                                    let active = (vector.model_reserved >> 28) & 255;
++                                    if active == 0 {
++                                        eprintln!("qwen4_draft_v1 {event}");
++                                    } else {
++                                        let scale = 100 + 5 * ((vector.model_reserved >> 36) & 7);
++                                        event["active"] = active.into();
++                                        event["scale"] = scale.into();
++                                        event["context_log2"] = live.consumed_tokens.max(1).ilog2().into();
++                                        // Charge a launch once. Do not report collective work on a
++                                        // step which contains an unmarked or grammar-constrained lane.
++                                        if row == 0 && active as usize == measured_step.lanes.len()
++                                            && let Some(ns) = completion.timing.gpu_ns.into_iter().flatten().max()
++                                            && ns > 0 && measured_step.lanes.iter().all(|l| {
++                                                self.active(l.request).and_then(|a| a.incoming.prompt.cache_salt())
++                                                    .is_some_and(|s| s.starts_with("qwen4-draft-v1:"))
++                                                && completion.records[l.request.slot as usize].vector.as_ref()
++                                                    .is_some_and(|v| v.model_reserved >= crate::model::QWEN4_DRAFT_TRACE_TAG
++                                                        && v.emitted_count > 0)
++                                            })
++                                        {
++                                            let tokens: i64 = measured_step.lanes.iter().map(|l| {
++                                                completion.records[l.request.slot as usize].vector.as_ref().unwrap().emitted_count
++                                            }).sum();
++                                            event["program"] = serde_json::json!({
++                                                "batch": measured_step.batch_capacity, "packed": measured_step.packed_token_capacity,
++                                                "gpu_ns": ns, "emitted": tokens });
++                                        }
++                                        eprintln!("qwen4_draft_v2 {event}");
++                                    }
+                                 }
+                             }
+                         }
