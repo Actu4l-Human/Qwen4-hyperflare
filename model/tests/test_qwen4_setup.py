@@ -12,9 +12,9 @@ from unittest.mock import patch
 import stack
 import toolchain as setup
 
-DEFAULT_EXPORTER = 'exporter-0.8.1-multi-vision'
-DRAFTER_EXPORTER = 'exporter-0.8.1-multi-vision-drafters'
-DSPINE2_EXPORTER = 'exporter-0.8.1-dspine2'
+DEFAULT_EXPORTER = 'exporter-0.8.1-multi-vision-r2'
+DRAFTER_EXPORTER = 'exporter-0.8.1-multi-vision-drafters-r2'
+DSPINE2_EXPORTER = 'exporter-0.8.1-dspine2-r2'
 DSPINE2_PATCH = 'model/patches/hyperflare-qwen4-dspine2.patch'
 RUNTIME = 'runtime-0.8.1-vision'
 RUNTIME_DIR = stack.runtime('0.8.1').directory
@@ -434,10 +434,12 @@ class ReleaseSetupTest(unittest.TestCase):
                 SetupTest.provide_exporter(cwd, None, None)
 
         for release, (runtime_rev, recipes_rev) in stack.releases().items():
-            self.assertEqual(recipes_rev, '92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9')
+            self.assertEqual(recipes_rev, '4e9beaa91ce0af0892a8ff8f0794dcf947c8d864')
             for variant, recipe_patches in stack.get()['exporter']['variants'].items():
                 with self.subTest(release=release, variant=variant):
                     component = f'exporter-{release}-{variant}'
+                    with self.assertRaises(ValueError):
+                        setup.ensure(self.root, component.removesuffix('-r2'), offline=True)
                     with patch.object(setup.subprocess, 'run', side_effect=build_command) as run:
                         setup.ensure(self.root, component, offline=False)
                         commands = [args[0] for args, _ in run.call_args_list]

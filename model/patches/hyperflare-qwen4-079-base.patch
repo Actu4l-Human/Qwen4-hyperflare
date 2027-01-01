@@ -1,56 +1,7 @@
-diff --git a/hyperflare_recipes/components/prompt_logprobs.py b/hyperflare_recipes/components/prompt_logprobs.py
-index 217d6da..5652dc6 100644
---- a/hyperflare_recipes/components/prompt_logprobs.py
-+++ b/hyperflare_recipes/components/prompt_logprobs.py
-@@ -211,7 +211,7 @@ class _FunctionalPromptReduction:
- 
- class PreparedPromptScoring:
-     def __init__(self, source, weight, outputs, frame, *, vocabulary, valid_vocabulary=None, rank=0,
--                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16):
-+                 runtime=None, session, coordinator=None, name, logits_dtype=torch.bfloat16, workspace=None):
-         local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
-         def zeros(shape, dtype):
-             return torch.zeros(shape, dtype=dtype, device=source.device)
-@@ -233,7 +233,7 @@ class PreparedPromptScoring:
-                 if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None
-                 else "auto"
-             )
--            projection_type, options = QuantizedProjection, dict(activation_mode=mode)
-+            projection_type, options = QuantizedProjection, dict(activation_mode=mode, workspace=workspace)
-         for start in range(0, source.shape[0], rows):
-             count = min(rows, source.shape[0] - start)
-             view = source[start:start + count]
-@@ -302,11 +302,11 @@ class PromptScoring:
-         return storage_ranges(self.outputs.buffers())
- 
-     def prepare(self, source, weight, *, vocabulary, valid_vocabulary=None, session, coordinator, name,
--                logits_dtype=torch.bfloat16):
-+                logits_dtype=torch.bfloat16, workspace=None):
-         operation = PreparedPromptScoring(source, weight, self.outputs, self.frame, vocabulary=vocabulary,
-             valid_vocabulary=valid_vocabulary,
-             rank=self.rank, runtime=self.runtime, session=session, coordinator=coordinator,
--            name=name, logits_dtype=logits_dtype)
-+            name=name, logits_dtype=logits_dtype, workspace=workspace)
-         return operation.functional(session=session)
- 
- 
-@@ -320,6 +320,11 @@ def scored_prefill_capacities(chunk):
- 
- 
- def prefill_modes(prefills, decodes, scoring):
-+    """Enumerate singleton prompt variants and decode batches.
-+
-+    Scoring binds one prompt's target tokens. Recipes register packed
-+    terminal text separately so those graphs never carry scoring inputs.
-+    """
-     result = [("prefill", "prefill", tuple(reversed(prefills)))]
-     if scoring:
-         result.append(("scored_prefill", "prefill", tuple(reversed(scored_prefill_capacities(max(prefills))))))
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-index 07de915..1b0c4b4 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -15,11 +15,10 @@ from typing import NamedTuple
+@@ -17,11 +17,10 @@
  import torch
  
  from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
@@ -63,16 +14,16 @@ index 07de915..1b0c4b4 100644
      terminal_prefill_capacities as _terminal_prefill_capacities,
  )
  
-@@ -55,7 +54,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
-     serving_context,
+@@ -56,7 +55,7 @@
  )
  from ignition.preparation.capture import capture_forwards
+ from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 -from .contract import prepare as prepare_contract
 +from .contract import decoder_signatures, prepare as prepare_contract
  from ignition.preparation.contract import history_region
  from ignition.preparation.rebuild_manifest import declare_weights
  from ignition.preparation import runtime_core_pb2 as contract_proto
-@@ -92,6 +91,7 @@ from .decoder import (
+@@ -93,6 +92,7 @@
      DecoderScratch,
      ModelWeights,
      PreparedDecoder,
@@ -80,7 +31,7 @@ index 07de915..1b0c4b4 100644
  )
  from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
  from .maintenance import PreparedMaintenance
-@@ -204,6 +204,12 @@ class PreparationConfig(BasePreparationConfig):
+@@ -205,6 +205,12 @@
      def __post_init__(self):
          if not isinstance(self.parameters, Qwen38Parameters):
              raise TypeError("Qwen3.8 PreparationConfig requires Qwen38Parameters")
@@ -93,18 +44,18 @@ index 07de915..1b0c4b4 100644
          if self.mtp_only and (not self.mtp
                  or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
              raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
-@@ -370,6 +376,10 @@ class PreparationConfig(BasePreparationConfig):
- 
+@@ -372,6 +378,10 @@
          return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
  
-+    @property
+     @property
 +    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
 +        return self.parameters.packed_prefill_shapes
 +
-     @property
++    @property
      def prefill_capacities(self) -> tuple[int, ...]:
          from ignition.components.capacity import prefill_capacities
-@@ -434,7 +444,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
+ 
+@@ -434,7 +444,7 @@
              if config.speculative_method == "tether":
                  value["draft"].update(tether_identity or _tether_identity(config, draft_config))
              elif draft_config is not None:
@@ -113,7 +64,7 @@ index 07de915..1b0c4b4 100644
                  value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
      return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
  
-@@ -940,7 +950,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -961,7 +971,7 @@
          from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
          from hyperflare_recipes.components.dflash2_weights import DraftWeights
  
@@ -122,7 +73,7 @@ index 07de915..1b0c4b4 100644
          draft_snapshot = resolve_draft_snapshot(
              config.draft_snapshot,
              repository=spec.repository,
-@@ -948,6 +958,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -969,6 +979,7 @@
              rank=rank,
              hosts=config.hosts,
          )
@@ -130,7 +81,7 @@ index 07de915..1b0c4b4 100644
          draft_config = load_draft_config(draft_snapshot, geometry=g)
          draft_config.validate_context(config.context)
          with transient_storage_context(core_storage):
-@@ -1015,6 +1026,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1036,6 +1047,7 @@
                     **({"force_dense_a16": True} if config.force_dense_a16 else {}),
                     "speculative_method": config.speculative_method,
                     **({"tether": tether_identity} if has_tether else {}),
@@ -138,7 +89,7 @@ index 07de915..1b0c4b4 100644
                     "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
                     **({"language_model_only": True} if config.image_concurrency == 0 else {}),
                     **({"online_mxfp8_scope": config.online_mxfp8_scope}
-@@ -1159,25 +1171,26 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1197,24 +1209,25 @@
          terminal_capacities = _terminal_prefill_capacities(
              config.prefill_capacities, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
          )
@@ -156,29 +107,28 @@ index 07de915..1b0c4b4 100644
                         + (len(config.speculative_round_shapes) if config.mtp else 0)
                         + len(config.mixed_shapes))
          with phase(progress, "Construct graph catalog", total=graph_count) as stage:
--            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
--                    packed_token_capacity=0):
++            def register(name, function, signature):
++                functions[name] = function
++                signatures[name] = signature
++                stage.update(advance=1)
++
+             def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
+                     packed_token_capacity=0):
 -                if kind == "scored_prefill":
 -                    function = PreparedScoredPrefill(function, requests, inputs)
 -                    fields = (*fields, "prompt_target_tokens")
-+            def register(name, function, signature):
-                 functions[name] = function
+-                functions[name] = function
 -                signatures[name] = GraphSignature(kind, batch, tokens, tuple(fields), speculation_enabled=enabled,
 -                                                  prefill_capacity=prefill_capacity,
 -                                                  packed_token_capacity=packed_token_capacity)
-+                signatures[name] = signature
-                 stage.update(advance=1)
- 
-+            def add(name, function, kind, batch, tokens, fields, *, enabled=None, prefill_capacity=0,
-+                    packed_token_capacity=0):
+-                stage.update(advance=1)
 +                register(name, function, GraphSignature(kind, batch, tokens, tuple(fields),
 +                    speculation_enabled=enabled, prefill_capacity=prefill_capacity,
 +                    packed_token_capacity=packed_token_capacity))
-+
+ 
              if has_vision:
-                 vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
-                 for capacity in (16384, 4096, 1024, 256):
-@@ -1198,75 +1211,62 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+                 assert vision_storage is not None
+@@ -1235,75 +1248,62 @@
                      add(f"vision{capacity}", PreparedVisionGeneration(handoff, encoder), "vision", 1, capacity, vision_fields)
                      owners.extend((handoff, encoder))
  
@@ -669,19 +619,18 @@ index 6ab03c7..394a485 100644
              packing.prompt.row_slot_ids[0], o.frame)
  
 diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recipes/qwen38/ple.py
-index fcf1c02..2080137 100644
 --- a/hyperflare_recipes/recipes/qwen38/ple.py
 +++ b/hyperflare_recipes/recipes/qwen38/ple.py
-@@ -22,7 +22,7 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
+@@ -23,7 +23,7 @@
  from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
  from ignition.progress import phase
  from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
 -from .geometry import QWEN38_GEOMETRY
 +from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY
  from ignition.preparation.persistent import persistent_copy
- from ignition.preparation.scratch import planned_scratch, prime_owners
  from ignition.preparation.triton import warmup_triton
-@@ -587,6 +587,20 @@ def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
+ from ignition.preparation.tuning import register_finalizer
+@@ -587,6 +587,20 @@
      return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
  
  
@@ -702,7 +651,7 @@ index fcf1c02..2080137 100644
  def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1, quant_mode: str = "nvfp4_group16"):
      eos = config["eos_token_id"]
      return ple_embedding.Caps(
-@@ -683,9 +697,7 @@ class PLETable:
+@@ -683,9 +697,7 @@
          config, layout = table_layout(manifest, device, raw_config=raw_config)
          if fp8:
              scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
@@ -713,7 +662,7 @@ index fcf1c02..2080137 100644
              plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
              weight_cols = g.ple_embedding_width
              table_bytes = g.ple_fp8_bytes
-@@ -693,6 +705,7 @@ class PLETable:
+@@ -693,6 +705,7 @@
              scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
              if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
                  raise ValueError("PLE global scale must be a finite positive FP32 scalar")
@@ -721,7 +670,7 @@ index fcf1c02..2080137 100644
              plane_specs = (
                  ("weight", g.ple_packed_width, "U8"),
                  ("weight_scale", g.ple_scale_width, "F8_E4M3"),
-@@ -730,11 +743,11 @@ class PLETable:
+@@ -730,11 +743,11 @@
                  scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
                  table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
                      allocate=persistent_empty),
@@ -733,32 +682,8 @@ index fcf1c02..2080137 100644
 -                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox,
 +                    float(scale.item()), prefetch_mailbox=prefetch_mailbox,
                      allow_bf16_norms=allow_bf16_norms)
-             except BaseException:
-                 if prefetch_mailbox is not None:
-@@ -1039,15 +1052,18 @@ class PreparedPLE:
-                 ),
-                 invocation=short_conv.invocation_from_tensors(**args),
-             )
--            self.convolution_binding = self._prepare_binding(
-+            from hyperflare_recipes.components.recurrent import prepare_sequence_binding
-+
-+            self.convolution_binding = prepare_sequence_binding(
-                 self.convolution_plan,
-                 args,
--                session,
--                f"{name}.convolution",
--                short_conv.bind,
-+                session=session,
-+                name=f"{name}.convolution",
-+                public_bind=short_conv.bind,
-+                mode=mode,
-                 bind_plan=True,
--                attribute="convolution_binding",
-                 workspace=workspace,
-+                set_binding=lambda binding: setattr(self, "convolution_binding", binding),
-             )
-         else:
-             self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
+             except BaseException as exc:
+                 for resource in (prefetch_mailbox, mailbox):
 diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
 index afe9e7e..a2ca840 100644
 --- a/hyperflare_recipes/recipes/qwen38/recipe.py
@@ -1937,3 +1862,20 @@ index dc4087d..90e06fb 100644
  def test_qwen4_dflash2_spec_and_config_accepts_radixark_fields():
      spec = draft_spec(QWEN4_35B_GEOMETRY)
      assert isinstance(spec, DraftSpec)
+diff --git a/hyperflare_recipes/components/gdn_recovery.py b/hyperflare_recipes/components/gdn_recovery.py
+--- a/hyperflare_recipes/components/gdn_recovery.py
++++ b/hyperflare_recipes/components/gdn_recovery.py
+@@ -101,11 +101,11 @@
+                               STATE_COLUMNS: tl.constexpr, MAX_SEQS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_T: tl.constexpr):
+     _speculative_decode_short_conv_kernel(
+         Projected, Weight, Starts, ConvSlots, Fresh, Accepted, NumSeqs, NumTokens, ConvState, Mixed,
+-        CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, STATE_CAPACITY=STATE_COLUMNS,
++        CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, state_capacity=STATE_COLUMNS,
+         stride_state_slot=STATE_STRIDE, stride_state_channel=STATE_CHANNEL_STRIDE,
+         stride_state_position=STATE_POSITION_STRIDE,
+         MAX_SPECULATIVE=STATE_COLUMNS - 3, KERNEL_SIZE=4, DILATION=1, INPUT_ROW_STRIDE=INPUT_STRIDE,
+-        MAX_SEQS=MAX_SEQS, MAX_TOKENS=MAX_TOKENS, BLOCK_C=128)
++        max_seqs=MAX_SEQS, max_tokens=MAX_TOKENS, BLOCK_C=128)
+     # Token-row normalization redistributes channel values across producer warps.
+     tl.debug_barrier()
+     request, head = tl.program_id(0), tl.program_id(1)

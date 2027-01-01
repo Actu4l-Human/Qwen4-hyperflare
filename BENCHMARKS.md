@@ -219,6 +219,16 @@ All three staggered shared bursts had **one work-budget skip** with waiting enab
 
 A caller that already stages followers after the first visible content does not need an extra wait here. Simultaneous trusted agents got that same reuse without client staging. For simultaneous shared arrivals, ready-to-first p95 fell from 33.93 to 4.64 s. Separate salts defeated reuse as intended.
 
+**Fewer agents and short prompts.** With the wait-capable 0.8.1 binary, `--mode shared --clients 4 --seed 14123 --calibrate --reps 3` gave 71/72 exact. Switching the cap from 0 to 5,000 ms reduced simultaneous shared median wall from 16.87 [16.52–17.08] to 4.59 [4.55–4.77] s and staggered shared from 16.82 [16.68–17.14] to 4.56 [4.54–4.60] s. Full followers 0/18 → 18/18. Unrelated 17.10 [16.67–17.19] → 17.11 [16.86–17.39] s. The one wrong answer was with waiting off. No cross-talk.
+
+`--mode short --clients 8 --seed 16031 --reps 3`, cold: both 24/24 exact, 758 median physical tokens and no shared captures. Wall 0.44 [0.36–0.58] → 0.53 [0.44–0.81] s and ready-to-first p95 0.38 → 0.58 s. No evidence for waiting on short prompts.
+
+**Dari under pressure, corrected runtime and original dependencies.** `bench_scheduler.py --decoders 4 --reps 3 --tokens 512 --seed 14123`: nine of nine newcomers exact, all received their first token before the original clients finished. Median first token 0.438 [0.324–1.341] s, respectively 0.334/0.408/0.991 s at 129/343/1,483 prompt tokens. No client-observed gap over 250 ms among 18,396 intervals (3,105 while a newcomer awaited its first event).
+
+`bench_turn_retention.py --pressure 8` gave 100% stripped reuse, 53 evictions and 16 fallback refreshes but only 2/4 answers. The last answer also failed in the fresh isolated control. With `--tokens 16384 --steps 2 --turns 3 --pressure 12`, 96.7% reuse, 108 evictions, three fallback refreshes and 3/4 correct. Both returned grade status 1. Both had clean isolation, no budget overrun and all reasoning counters present.
+
+`bench_chunk_tail.py --trials 3 --warmup 2 --seed 16462` (4,096-token chunks): 13 endpoint captures across 21 prime/edit pairs, but only **two** edits recovered at least the full reusable prefix. Once at 12,352 target tokens (12,288 reused), once at 20,720 (20,493 reused). The other 19 reused only 0 or 13 tokens. Treat captures as work performed, not evidence of saved prefill.
+
 ### Eight-frame pairing on 0.8.1
 
 Same signed Dari core and same byte-checked inputs as the 0.8.0 failure reproducer. Each process handled eight waves of eight videos, then 48 cache and 36 growing-history requests. Both prefixes of each build used fresh servers with `FLARE_VISION_PACK_PAIRS=0` or `1`. All 512 video, 384 cache and 288 history requests were correct and all counter checks passed, with no failed streams or process loss. Packing halved the eight-frame encoder launches from 512 to 256 per visit, with zero cache hits.
@@ -302,6 +312,21 @@ DSpine2 completed 13,653 naturally sampled tokens, not the same 13,503 as Dari. 
 | DSpine2 128 | 224 | 76.82 [72.92–82.61] | 5.25 / 2.49 | 72 |
 
 Dari off hit the turn limit once, plus 70 incorrect answers. DSpine2 off missed one second color question (61938, wave 11). All remaining unsolved repairs were incorrect, not timeouts. At high/64 DSpine2 won on rate only once despite a higher pooled rate. At high/128 switching to DSpine2 gained eight solves but lost 23. For short clean-branch repairs on these older dependencies, prefer Dari 64 for a balance or 128 to reduce errors. Shared-manifest agents need a separate comparison.
+
+#### Shared workspace, initial 0.8.1 dependencies
+
+Same 512-file synthetic manifest per trusted repair burst, high/128, `PREFIX_COALESCE_MS=5000`, fresh private salt per wave. Excluded calibration; three visits per arm, alternating DSpine2 and Dari, matched seeds 61942–61944. The image client runs two questions while the repair loops edit and test. All waves overlapped eight clients. Correct/min pools elapsed time; brackets are individual runs. No request, dispatch or meter failures, and every unsolved repair was an incorrect answer.
+
+| Coding + vision | Drafter | Repairs | Correct/min [range] | Repair / image-pair p95, s | Exact images |
+|---|---|---:|---:|---:|---:|
+| 7 + 1 | Dari | 237/252 | 59.87 [56.10–64.37] | 6.90 / 2.92 | 72/72 |
+| 7 + 1 | DSpine2 | 238/252 | 61.51 [60.25–63.16] | 6.84 / 2.96 | 72/72 |
+| 6 + 2 | Dari | 205/216 | 54.09 [51.85–57.79] | 6.74 / 2.94 | 144/144 |
+| 6 + 2 | DSpine2 | 198/216 | 53.99 [51.16–57.07] | 6.33 / 3.01 | 141/144 |
+
+At 7+1, DSpine2 gained just one solve. At 6+2 its three missed colors were second questions on seed 61942 (waves 2, 3 and 6). With two image clients, Dari kept the same rate with seven more solves. Do not project the earlier release's fixed-work ranking onto these mixed workloads.
+
+**Same shared 7+1 inputs, shorter reasoning budget.** Three high/64 visits solved 226/252 for Dari (64.15/min [62.45–65.44], p95 6.30 s repair / 2.73 s image pair) and 228/252 for DSpine2 (65.22/min [61.31–70.53], 6.18 / 2.78 s). Images 71/72 vs 72/72; one wrong second-turn color on Dari, seed 61944 wave 1. All other misses were incorrect repairs, with no request, dispatch or meter errors. Across this panel, 64 saved time but lost 11 and 10 solves vs 128.
 
 ### Can the upstream dependency heads replace these pins?
 
@@ -401,6 +426,257 @@ Cold PLE verify on the repeat ranged 13.568–15.040 vs 13.664–14.240 µs. At 
 **MTP, one lane.** New state and empty kernel directory. Export completed in 697 s: kernel preparation 240.1 s plus a new **60.9 s shared-expert schedule** phase, 87 compiled forwards in 71.6 s, 22 warmed in 41.1 s, 25 serving graphs prepared in 10.3 s and 76.0 s native export. Signature verified, format 2, 46 companions, ABI 6, ten graphs needing 48 SMs, no persistent worker or codec. The path’s ledger stem `de33d5eaaa1d…` matches the old namespace but now has 309 freshly measured records across 3,592 candidates instead of 271 records. This is why the generation must be in the **directory** too.
 
 `FLARE_PROFILE=mtp PARALLEL=1 PREPARE=0 ./start.sh --foreground` served the expected model on loopback, streamed 837, and passed both shape/color and 64-token probes. `tools/bench_agents.py --seed 61937 --cases 16 --metrics --continue-on-error --receipt FILE`: 32/32 turns completed, zero failed or skipped, 21 valid. Required tools 16/16 exact, median 0.756 s. Edit replays 3/16, median 0.549 s. Stopped the server and released the port. This qualifies the one-lane path, not concurrent coding.
+
+**DFlash2, one lane, RadixArk.** New private marker, seeded only with the MTP b12x directory. Export 1,078 s. Kernel races 223.4 s, shared-expert overlap tuning 71.8 s, compile 24/24 in 502.3 s, warm 24/24 in 56.6 s, serving graphs 27/27 in 8.5 s, native export 74.3 s. Verified format 2, 46 companions, ABI 6, 11 full-SM graphs, seven width-eight and one width-one speculative graphs. Zero codec or persistent workers. Ledger `f169d1bf2640…` recorded 360/360 selections from 4,352 candidates, including seven actual fused verifier races, 14 dynamic ModelOpt NVFP4 MoE and 19 FP8 QSA signatures. The MTP ledger likewise confirmed the new callback ran for five three-way races (three chose 128/2, two 128/4, all with PDL), with no rejected candidates.
+
+Passed the same foreground startup, 837, colors and image-token checks. Agent benchmark: 32/32 turns, no transport failures or skips, 21 valid, 16/16 exact tool calls (1.382 s median), 3/16 exact edits (0.522 s median). The low edit scores are real. Both single-lane profiles now satisfy the documented startup checks. Neither measures the eight-lane setting.
+
+**What changed in the tuner.** The original and r2 MTP runs had 271/309 winners (4,295/3,592 measured candidates), and RadixArk 310/360 (5,001/4,352), zero rejects in all four. Neither old/new pair shared a single exact selection key. Compare profiles, not individual winners, across this upgrade. The closing ledger now includes `flare.prepared_composition` races *after* the b12x progress line. MTP chose four deferred, three immediate and one serial shared-expert schedule; DFlash2 chose nine deferred and one immediate. These appear repeatedly as `shared-expert-overlap-schedule`; group by the actual selection key, not just the request name. In the DFlash2 export 4,322 first-phase candidates plus 30 schedule candidates account for all 4,352.
+
+**Default eight-lane Dari, r2.** Used the same target and draft weights as the first 0.8.1 release. Copied only the r2 single-lane DFlash2 b12x seed (3,436 files), not its forwards. Export 3,632 s including 502.3 s tuning kernels, 255.6 s scheduling shared experts, 2,322.6 s compiling 92 forwards, 241.1 s warming them, 58.6 s preparing the 107 serving graphs and 95.2 s native export. Confirmed the new marker `core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path`. Verified format 2, 46 companion files, ABI 6, eleven graphs requiring 48 SMs, no persistent worker or GPU KV codec. Four vision buckets plus the attachment-replay graph. 64 width-eight and five width-one speculative graphs.
+
+The `5db27f2a03db…` namespace has **965/965 measured selections** versus 731 on the old default, zero common exact keys. All 17,541 candidates accounted for, none rejected (17,451 plus 90 in the shared-expert stage). The 34 MoE paths still used dynamic NVFP4; all 82 QSA entries were FP8, compression four and budget 2,048. Of 64 fused GDN races, 37 chose 128/2 and 27 chose 128/4, PDL on. Of 74 CuTe short-convolution races, 43 chose state eviction; all 16 Triton choices left it off. The 30 expert schedule groups chose 17 deferred, 11 immediate, two serial. Count by selection key to retain all 30 rather than collapsing repeated names into one.
+
+**First r2 P8 screen (`screen-dari`).** Native standard binary `eeda2100a6e6`, no saved timings, isolated fresh process, same seeds 61937 / 4321 as the original-pair screen. Verified the 20,000,448 KiB mapped table was still `nh`, zero anonymous huge pages. Streaming arithmetic and both vision probes passed. No transport, meter or dispatch failures. The scripted mixed panels and cold mix returned grade status 1. All counts below are from completed work, one visit only.
+
+| Work, new Dari P8 | Observed |
+|---|---|
+| Seven scripted coding lanes + one image lane | 8/28 coding pairs, 4/4 image pairs exact, 64/64 replies, 18.02 s |
+| Six scripted coding lanes + two image lanes | 3/24 coding pairs, 8/8 image pairs exact, 64/64 replies, 15.49 s |
+| Closed loop 7+1, thinking off | 61/84 repairs in 31.84 s, 23 wrong, 114.95 correct/min, 24/24 images, p95 repair / image pair 2.79 / 2.07 s |
+| Fixed eight-client replay | 168/168 turns, 30,883 tokens, 156.06 s (197.89 tok/s), 38.31 s full overlap; first delta p95 4.90 s |
+| Natural stops | 13,412 tokens, 3,224 estimated steps, longest stream 98.21 s |
+| Required / automatic calls | 16/16 each; exact edit replays 3/16 and 4/16 |
+| Cold mix, 90/90 requests | 48/60 exact, 262.35 tok/s |
+| Growing image history / serial repairs | 36/36 with 45 encodes and zero packs; 8/12, zero truncations |
+
+Against `hf081fixed/receipts/screen-dari` on the original pair, `compare_draft_mix.py` found −0.53% paired time per token [−6.25%, +3.62%], +3.29% across 13 identical-output bursts (46 requests). Both arms scored 48/60. The interval crosses zero and the same-output subset moves the other way. Do not attribute one screen to a speedup.
+
+**Native repeated server, r2 Dari.** `validated-dari-1` passed 9/9 tools, all 72 cold exact boundary replies (36 lengths, JSON/SSE), video and PDF checks. Uncapped reasoning 311 tokens; capped at exactly 8/32/128 with visible answers in each transport. Ten exact protocol answers and seven expected HTTP 400s. Responses: all eight roots and 32 branches, 122.3 ms median stateless vs 117.3 ms chained. Depth seven was active: 945 draft rounds, 2,808 accepted of 6,042 verified positions and 3,780 output tokens.
+
+**Exposure check before opt-outs.** On the *actual* r2 signed model, [#823](https://github.com/local-inference-lab/flashinfer/pull/823) affected M=32, 39, 43, 48 and 55 packed context rows. Not 35 or 64. The verified control has five one-field eviction opt-outs. Of 13 pruned gate schedules, two fused and six tensor-core choices could be restored without changing backend, reduction K or precision. Five required another implementation and were excluded. The first analysis keyed schedules just by request name; it would have lost 29 records. Reindexed the expert comparisons by unique selection key and verified every previously recorded config, graph and candidate count before using the result.
+
+**Short-conv exposure.** A read-only compile-key lookup initially failed with `No CUDA GPUs are available` because that CPU analysis wrapper hid the device. Repeated it on the exclusively held GB10; key construction requires a real device ordinal. Both eviction variants were present for all four measured PLE geometries and both standalone GDN geometries with stride 12,288. Neither measured stride-12,352 standalone GDN geometry was in this export’s b12x store. Treat those packed timings as exploratory. A cache hit means compiled, not necessarily chosen.
+
+**Independent r2 re-export (`control`).** Same 3,436-file b12x seed, identical export arguments, different core ID. Signed 3,698 s including 505.9 s kernel tuning, 258.2 s overlap tuning, 2,355.5 s compiling all 92 forwards, 241.4 s warming, 58.6 s for the 107 graphs and 91.7 s native export. Same ABI, no GPU codec; 12 graphs required 48 SMs.
+
+Both ledgers held 965 selections, 17,541 candidate measurements, zero rejects. **436 of 935 matched keys changed configuration, 382 changed executable lists**. Of those, 157 were BF16 GEMV, 113 blockscaled, 43 short convolution, 18 hyperconnection decode, 13 fused GDN. QSA changed 45 configs. The only 30 unmatched keys per arm were prepared compositions: same geometry, workload and default but different catalogs of child plans. The second run chose 14 deferred and 16 immediate expert schedules. Do not judge a single export by its wall-clock improvement.
+
+On `screen-control`, 168 fixed turns took 174.07 s (177.42 tok/s), first delta p95 3.81 s, eight-way overlap 35.36 s. Naturally sampled outputs differed: 13,824 tokens in 3,290 estimated steps, slowest stream 93.16 s. The closed loop solved 58/84 in 32.89 s (105.81/min), 26 incorrect, p95 repair / image 2.84 / 2.05 s, all 24 image answers correct. Scripted panels: 6/28 and 8/24 coding, 4/4 and 8/8 images. Required and automatic tools 16/16 each; edits 6/16 and 2/16. Image history 36/36, serial repairs 9/12. No transport, meter or dispatch errors. Both scripted panels and the 46/60 cold mix returned grade status 1. Cold mix: 266.45 tok/s; versus the first new core, −1.54% time per token [−4.48%, +1.76%]. On 12 identical-output bursts (45 requests), −3.90%. The same-pins fixed-replay spread is larger than the observed cold-mix difference across upgrades.
+
+#### Signed program crossover: eviction and gate pruning
+
+Used the **actual r2 Dari winners**, not the fastest nominal tile in a PR. Checked fresh offline descriptions against all five signed context-projection and eight signed gate program sets. Reproducing the Triton reducer IDs required the managed CUDA 13 toolkit’s libdevice, ptxas and the 0.8.1 Ignition runtime patches. Each projection comparison changes one CuTe GEMM program while keeping quantization, reduction, split-K and workspace fixed. Each eligible gate comparison changes one Triton program, holding its BF16 boundaries and any CuTe projection fixed. Verified the programs actually captured, with a known exact reference, changed inputs, guard rows and bitwise checks on every timed output. No rejected cases or mismatches.
+
+Two independent fresh captures, opposite experiment order, each with 16 alternating pairs under no explicit flush and 16 with a 64 MiB same-stream read/write **outside** the events. One complete operation per CUDA graph. Pressure does not prove a DRAM access. No outlier removal. For eviction, 640 timed launches and 56,885,248 checked BF16 elements. Below, positive means **disabling** the r2 eviction hint cost more time. Numbers are medians of paired differences, not differences of medians.
+
+| Context projection, rows / splits | Added µs, visits 1 / 2 | Added µs with pressure, visits 1 / 2 | Slower opt-outs / 64 |
+|---|---:|---:|---:|
+| 32 / 8 | 32.37 / 29.74 | 26.26 / 28.43 | 64 |
+| 39 / 4 | 33.63 / 27.79 | 29.89 / 32.59 | 64 |
+| 43 / 8 | 31.50 / 30.83 | 23.49 / 24.45 | 62 |
+| 48 / 8 | 30.32 / 32.82 | 22.75 / 23.78 | 63 |
+| 55 / 8 | 32.82 / 35.12 | 20.19 / 19.89 | 62 |
+
+The M=32 no-flush paired ranges were +22.69 to +66.05 and +21.41 to +56.42 µs. The pressure outlier at M=43 was −79.36 µs. Keep the upstream default. This is one (2048,10240) projection, not a model-wide percentage.
+
+**Gate pruning ([#836](https://github.com/local-inference-lab/flashinfer/pull/836)).** 1,024 timed launches. The six tensor-core gate-block alternatives at rows 2, 3, 4, 5, 6 and 8 did not win consistently across pressures or captures. At M=5 the pressure median went from +3.17% to −2.16%. Keep the new choice there. Two fused cases merit separate treatment. Negative means the prior tile was faster.
+
+| Rows, changed dimensions | Prior vs r2, paired median % [range], first / second | With pressure, first / second | Prior faster, no pressure / pressure, each of 32 |
+|---|---|---|---:|
+| 35, M/H 32/32 → 16/16 | −7.59 [−52.57, −1.35] / −5.35 [−50.29, −0.65] | −6.65 [−34.09, +33.81] / −4.92 [−19.45, +7.82] | 32 / 30 |
+| 64, H 32 → 16 | −3.03 [−44.61, +0.11] / −3.45 [−38.82, +3.18] | +0.04 [−16.56, +31.99] / −0.86 [−44.42, +3.05] | 29 / 21 |
+
+The M=35 effect was reproducible at the gate. At 64 it largely disappeared under pressure. An opportunity to reconsider a schedule is **not** an application win. Neither a force-all kernel override nor a larger global tuning budget follows from these results.
+
+#### r2 image, cache and video stress
+
+Four fresh Dari servers: managed standard and wait builds, each off/on for `FLARE_VISION_PACK_PAIRS`. Each handled eight waves of eight simultaneous requests with eight decoded frames per request. All input and seed digests matched. **256/256 video, 192/192 cache and 144/144 growing-history answers exact**. All counter checks passed. No process loss, missing replies or cross-scope failures. The video test used 512 encoder calls per server without packing and 256 with it, no cache hits.
+
+| Eight-frame traffic | Wave median [range] s | Eight waves, s | First token p95, s |
+|---|---:|---:|---:|
+| Standard, off | 3.799 [3.743–4.204] | 30.751 | 3.758 |
+| Standard, on | 3.391 [3.310–3.592] | 27.228 | 3.309 |
+| Wait, off | 3.826 [3.750–4.039] | 30.662 | 3.756 |
+| Wait, on | 3.377 [3.249–3.471] | 26.891 | 3.308 |
+
+For 48 cache checks per server, 30 hits and 42 misses each. Encoding launches fell from 54 to 42 with 12 pairs. For 36 growing-history checks, 15 hits and 45 misses, launches 45 → 27 with 18 pairs. Do not infer a single-image win from the eight-frame arm.
+
+**Pressure on the new core.** Matched the original run's 21 synthetic prime/edit prompt hashes, seed 16462, three trials and two warmups. After the other pressure probes, 17 endpoint captures, **zero** full chunk reuses. One 20,720-token prime published three snapshots including one endpoint, then reused just 13 tokens in the edit (3.217 s first token). The original-pair visit published four including two endpoints and restored 20,493 tokens (0.101 s). With 20,678 shared tokens, that 20,493 is 13 + five full chunks. The generic endpoint count alone does not say which prefix was retained.
+
+`bench_scheduler.py`, four 512-token decoders, 9/9 newcomers exact and all started streaming before the decoders finished. Median first token 0.441 [0.320–1.203] s; none of the 18,396 SSE gaps exceeded 250 ms, including 3,143 overlapping arrival-to-first. `bench_turn_retention.py --pressure 8` graded **1/4**, despite 100% stripped reuse (55 evictions, 17 fallback refreshes). The 16K/12-pressure case graded **2/4** with 96.7% stripped reuse, 106 evictions and three fallback refreshes. Both had clean isolation, zero budget overruns, no missing reasoning counts and the same final miss on a fresh salt. Both returned grade status 1.
+
+**Fresh-server repeat and reason for caution.** Replayed all 21 identical prompt/edit hash pairs first on fresh processes (`isolated-tail`). Original dependencies: four full reuses and 21 endpoint captures, 49.48 s summed edit TTFT versus 54.02 s after pressure. R2: two full reuses and 19 captures, 54.70 s versus 59.14 s after pressure. Both r2 hits were in the first trial at 12,352 and 16,512 tokens. Priming and evictions change what is left to reuse, and a generic endpoint event does not specify the token position. Do not promise last-chunk reuse under load. Adding the explicit final user lookup to the retention script (`--pressure 8 --final-question`) gave 4/4 vs 3/4, 99.96% stripped reuse on both, fresh-salt isolation and no missing or over-budget reasoning counts.
+
+**Concurrent common-prefix check on r2.** Same signed Dari core and wait-capable binary; only the wait cap changed, 0 → 5,000 ms. Same `bench_prefill.py --mode shared --clients 8 --reps 3 --seed 16031 --calibrate` setup, excluding 6.81–6.83 s of calibration. Across 18 bursts 141/144 exact, zero cross-talk or request errors. Each shared condition restored 0 → 21/21 followers; unrelated 0 → 0. One simultaneous and one staggered wrong code with waiting, one staggered miss without.
+
+| Condition | Median wall s [range], off → wait | Physical prefill median | Ready-to-first p95 s |
+|---|---|---:|---:|
+| Simultaneous shared | 33.26 [32.93–33.47] → 4.83 [4.62–4.91] | 216,606 → 27,648 | 33.27 → 4.65 |
+| Staggered shared | 33.43 [33.24–33.47] → 4.76 [4.71–4.86] | 216,515 → 27,648 | 33.32 → 4.60 |
+| Staggered unrelated | 33.33 [32.97–33.45] → 33.74 [33.73–33.80] | 216,732 → 216,732 | 33.23 → 33.58 |
+
+For one authorized project this reduced duplicate processing. It did not speed distinct requests. Keep different clients’ salts separate.
+
+#### DSpine2 and same-day controls on r2
+
+DSpine2 took 3,974 s to export (506.1 s kernel tuning, 268.5 s shared experts, 2,571.9 s compiling 92 forwards, 261.3 s warmup, 64.2 s for 107 serving graphs, 95.9 s native). Verified format 2, 46 companions, 45,793,839,167 total bytes, ABI 6, 13 full-SM graphs, no persistent worker or GPU codec. Same four vision buckets and cache graph, eight lanes and two image slots. Ledger `3902fdd8414e…`: 959/959 measured from 16,428 candidates, zero rejects. 77 QSA shapes, 34 dynamic NVFP4 MoE. GDN 33 × 128/2 and 31 × 128/4, all PDL. Of 675 keys shared with the fresh control, 320 winners and 285 executable lists changed. DSpine2 is a different export, not just another proposal model switched under an otherwise identical graph.
+
+| First corrected r2 screen per signed artifact | Dari | Dari re-export | DSpine2 |
+|---|---:|---:|---:|
+| Fixed 30,883 tokens, 168/168 turns, s | 156.06 | 174.07 | 135.93 |
+| Fixed work tok/s, full client span | 197.89 | 177.42 | 227.19 |
+| First-event p95 / all-eight overlap, s | 4.90 / 38.31 | 3.81 / 35.36 | 3.79 / 37.58 |
+| Natural tokens / estimated steps | 13,412 / 3,224 | 13,824 / 3,290 | 13,537 / 2,373 |
+| Natural longest stream, s | 98.21 | 93.16 | 87.97 |
+| Solves / 84 and solves/min, thinking off | 61 / 114.95 | 58 / 105.81 | 63 / 127.37 |
+| Repair / image-pair p95, s | 2.79 / 2.07 | 2.84 / 2.05 | 2.56 / 2.10 |
+| Scripted coding pairs, 7+1 / 6+2 | 8/28 / 3/24 | 6/28 / 8/24 | 8/28 / 10/24 |
+| Exact following edit, required / auto, each of 16 | 3 / 4 | 6 / 2 | 2 / 5 |
+| Cold mix exact / 60 and tok/s | 48 / 262.35 | 46 / 266.45 | 48 / 260.55 |
+| Serial repairs / 12 | 8 | 9 | 10 |
+
+On each: 24/24 closed-loop image answers, 4/4 and 8/8 image pairs, 16/16 required and 16/16 automatic calls and 36/36 scoped replays. No request, meter or dispatch errors; grade misses on both scripted coding panels and cold mix. DSpine2's 21 unsolved repairs were incorrect answers. It completed the fixed work faster in this visit, with fewer estimated steps for natural output, but cold time/token changed +0.69% [−2.75%, +2.89%] vs Dari and +2.26% [−2.12%, +5.52%] vs the re-export. Compare repeated graded tasks with the actual image load before deciding.
+
+**Native DSpine2 r2 gate.** Another clean server (`validated-spine-1`) gave 9/9 tools, 72/72 uncached boundary answers, all 8/32/128 reasoning caps exactly in JSON and SSE with 415 tokens uncapped, both PDF and video checks, ten protocol answers with seven expected 400s, all eight roots and 32 branches. Depth seven: 3,369 accepted of 7,241 positions in 1,040 draft rounds, 4,434 tokens generated. Zero transport, usage or protocol errors.
+
+**Local cutover.** After both single-lane checks, two signed Dari exports, the DSpine2 export, both eight-lane native panels and the four cache/packing controls, synchronized the r2 launcher. Prior signed cores and installers were left intact. `python3 -B tools/template_sync.py verify` reported 195 shared files; `python3 -B tools/stack.py validate --digests` passed. The old preview checker tested against the earlier 0.8.1 filename and correctly reported a mismatch. `./start.sh --dry-run` with the existing local settings selected the verified **r2** marker, still with eight lanes, eight attachment entries and the configured key-file requirement. An independent empty-environment loopback preview selected the same core. No live non-loopback server was started.
+
+**Integrated checks, January 1, 2027.** From the updated working checkout, `scripts/check-offline.sh` again passed shell syntax, 1,034 shared tests (35 skipped), benchmark statistics, digests, synchronization of 195 template files and 248 model tests (11 skipped). With the pinned media interpreter, `python -B -m unittest test_media_input test_video_worker test_pdf_worker test_document_input test_media_gateway test_media_cases test_bench_media test_pdfcheck` in `tools/` passed 88/88. `python3 -B scripts/check-patches.py --hyperflare DIR --recipes DIR` passed all 20 stacks (31 patches), including eight patches on the prefix-wait runtime. No CPU test failures.
+
+**Trial storage.** After both checkout restart tests, removed only the superseded private r1 MTP, RadixArk, fresh-control, frozen-selection and dual-graph copies. The cleanup checked the signed inventories, original markers, exact private root, hard-link ownership, lock files and lack of a running service. Measured +230,180,999,168 bytes free. Receipts and selection data remain. The previous default and DSpine2 rollback artifacts and the tested r2 artifacts were retained.
+
+#### Short coding workloads on r2
+
+`grade-1..3-{dari,control,spine}` rotated launch order, same high/64, high/128 and off budget definitions and 61937–61939 seeds as the previous comparison. Thinking off uses the first screen plus two fresh visits. All 324 waves overlapped eight clients; no HTTP errors, meter failures or dispatch failures. Jobs are graded with tools, not inferred from throughput. Correct/min is solved divided by the sum of wall times, not the median of the three visit rates.
+
+| Core / budget | Repairs / 252 | Correct/min [range] | Repair / image-pair p95, s | Exact images / 72 |
+|---|---:|---:|---:|---:|
+| Dari off | 176 | 99.13 [90.88–114.95] | 3.01 / 2.76 | 71 |
+| Re-export off | 175 | 102.42 [100.41–105.81] | 3.07 / 2.16 | 71 |
+| DSpine2 off | 189 | 119.39 [114.80–127.37] | 2.87 / 2.26 | 72 |
+| Dari 64 | 227 | 87.47 [82.59–91.64] | 4.65 / 2.21 | 72 |
+| Re-export 64 | 226 | 84.35 [78.98–90.93] | 4.83 / 2.36 | 72 |
+| DSpine2 64 | 225 | 88.39 [86.65–89.82] | 4.52 / 2.29 | 72 |
+| Dari 128 | 233 | 76.07 [72.18–78.97] | 5.77 / 3.51 | 72 |
+| Re-export 128 | 236 | 77.64 [70.63–85.41] | 5.44 / 3.96 | 72 |
+| DSpine2 128 | 229 | 76.85 [72.81–79.04] | 5.49 / 2.23 | 72 |
+
+With thinking off at seed 61939, Dari truncated `page-start` at 1,024 tokens; the re-export hit the nine-call limit on `ceiling`. The two off-mode misses on images were wrong colors. All other unsolved cases were incorrect answers. Turning off thinking increased DSpine2's correct/min but lost **36 solves** vs high/64. At high/64 DSpine2 gained 17 and lost 19 against the default; the +1.1% pooled rate is smaller than the difference between Dari exports. Do not promote a universal drafter on that basis.
+
+**Repeated the entire off-mode seed 61939** on fresh servers for the `page-start` truncation and `ceiling` tool limit. Identical case, seed and lane tuples for all 336 repairs, 242 solved and 94 incorrect. Dari 60/84, re-export 58/84, DSpine2 60/84 and Prexon 64/84; 96/96 exact image answers and no request, meter, tool-limit or truncation failures. `ceiling` now took three calls and passed on every core. `page-start` remained wrong on both Dari exports, but completed without clipping. Treat the original two limit hits as observed, not guaranteed.
+
+#### Alternative DFlash2 drafters on r2
+
+Same verified Unbound target, same 8/2/8 geometry and seed directory, no manual precision override. Confirmed only the registered drafter name changed in the export argument vector after the managed executable and temporary config paths were excluded. New signed core IDs. `DFLASH_DRAFTER=kyoko` selects Stage 1, `prexon-v10` and `prexon` are distinct weight revisions, not aliases.
+
+**Kyoko Stage 1, `1713e236`.** 3,655 s export including 510.3 s kernels, 251.9 s shared experts, 2,299.8 s for 92 forwards, 239.8 s warmup, 107 graphs. Signature verified, 16 graphs needing 48 SMs, no GPU codec. Ledger `6af83f2f14d2…`: 965 races and 17,541 candidates, no rejects. Of 935 common keys, 466 configs and 404 executable lists differed from the first Dari. 35/29 GDN choices for 128/2 and 128/4.
+
+`screen-kyoko`: all 168 fixed turns in 170.49 s (181.14 tok/s), first p95 4.63 s, 39.00 s full overlap. Natural: 13,216 tokens / 3,105 steps in 93.22 s longest stream. Seven short repairs plus one image lane solved 66/84 in 33.34 s, 118.76/min, 18 incorrect. Repair / image-pair p95 2.97 / 2.18 s. **23/24** image replies: wrong colors at wave 10, seed 62112, also missed in the earlier dual-mode repeat. Scripted pairs: 8/28 and 8/24 coding, 4/4 and 8/8 images. Required and automatic tools 16/16 each, edits 6/16 and 4/16. History 36/36, serial 7/12, no truncations. No request, dispatch or meter errors. Cold mix 46/60, 266.61 tok/s, 12,111/21,995 draft positions accepted. Paired time per token −1.60% [−3.77%, +1.38%] against Dari. The two scripted panels and cold mix returned grade status 1.
+
+**Prexon v10, `cb57c2e6`.** Only the drafter argument changed vs Dari. Signed 3,641 s export, 505.2 s tuning kernels, 246.7 s tuning shared experts, 2,301.8 s compiling 92 forwards, 240.4 s warm, 107 graphs, 12 requiring 48 SMs. Ledger `b6b39f953e1b…`: 965 measured from 17,541 candidates, no rejects. Of 935 common keys, 475 changed config and 421 changed programs. 37/27 verifier choices for 128/2 and 128/4.
+
+`screen-prexon-v10`: 168/168 turns in 143.80 s (214.77 tok/s), first p95 5.11 s and 34.25 s full overlap. Natural: 13,600 tokens over 3,302 steps, longest stream 94.74 s. 61/84 repairs in 30.47 s (120.13/min), 23 wrong, 24/24 images and p95 repair/image-pair 2.78/2.06 s. Scripted 12/28 and 8/24 coding pairs, 4/4 and 8/8 image pairs. Required and automatic calls 16/16, edits 7/16 and 4/16. Image history 36/36 and serial 8/12 with no truncations. No request, dispatch or meter failures. Both scripted and cold panels had grade misses. Cold 49/60, 279.90 tok/s, 12,214 of 21,459 positions accepted. Paired time/token vs Dari −6.27% [−9.89%, −2.44%] in one 90-request visit. Thirteen identical-output bursts (46 requests) gave −3.39%. This is encouraging for cold mixed traffic, not yet a result on sustained repair work.
+
+**Targeted mixed color repeats.** Reconstructed the exact repair case, lane, image seeds and grades for wave 10 of 61937, wave 11 of 61938 (one image, reasoning off), and waves 2/3/6 of 61942 (two images, shared manifest, high/128). Three presentations per wave with new private scopes, alternating case order. All 60 bursts overlapped eight clients, shortest overlap 1.06 s. Across 384 repairs and 192 image answers, zero request, dispatch or meter errors. Do not compare the two binaries as one factor here.
+
+| Runtime | Drafter | Solved / 96 | Image exact / 48 |
+|---|---|---:|---:|
+| Standard | Kyoko | 75 | 46 |
+| Standard | Dari | 81 | 47 |
+| Coalescing | DSpine2 | 84 | 48 |
+| Coalescing | Dari | 83 | 46 |
+
+The original Kyoko mistake at image seed 62112 did not recur. It missed two other colors and hit one repair tool limit. Other unsolved jobs were incorrect. Different misses on both active candidates and controls are evidence against treating a single perfect run as a visual accuracy guarantee.
+
+**Prexon, `08d6f118`.** The other supported revision retained the same target and differed from Dari only in the drafter option. Signed 3,701 s export: 518.5 s tuning kernels, 270.5 s shared experts, 2,317.8 s for 92 forwards, 245.6 s warmup, 107 graphs, nine needing 48 SMs. Its `8cae1e852f54…` ledger recorded 965/965 and 17,541 candidates, no rejects. Of 935 common keys 446 changed config, 399 changed programs; 40/24 verifier choices for 128/2 and 128/4. None of these exports enabled the GPU codec.
+
+`screen-prexon` completed all 168 turns in 169.39 s (182.32 tok/s), 4.39 s p95 first event, 36.06 s full overlap. Natural: 13,468 tokens, 3,267 estimated steps, longest 93.81 s. 60/84 closed-loop repairs in 29.07 s, 123.86/min, 24 incorrect, 24/24 image answers and 2.59/1.98 s p95. Scripted: 9/28 and 6/24 coding, 4/4 and 8/8 images. Required 16/16, automatic 15/16 (case 15, wrong tools), edit replays 6/16 and 4/16. Image history 36/36, serial 9/12, none truncated. No transport, dispatch or meter errors. Both scripted panels and cold mix returned grade status 1. Cold 49/60, 273.56 tok/s and 12,133 of 22,185 draft positions accepted. Paired time/token −4.10% [−6.70%, −1.62%] against Dari; 13 identical-output bursts (46 requests), −3.34%.
+
+**Required vs automatic follow-up.** Replayed the same case-15 automatic-call failure on Prexon and Dari with the original 16 first-call request hashes, then ran the required panel too. All four reruns scored 16/16 calls, no failed requests or skips. That wrong-tool choice did not recur. Exact follow-up edits on required / automatic were just 2/16 and 2/16 for Prexon vs 4/16 and 4/16 for Dari. Tool syntax is not an edit-quality test.
+
+**Three-seed short loops, alternate drafters.** Same high/64 and high/128 and no-thinking fixtures as in [the control table](#short-coding-workloads-on-r2). Rotated these three drafters through the same 61937–61939 seeds. All 324 waves genuinely concurrent, no request, meter or dispatch failures. Fresh servers per visit, not distinct exports per seed. Each bracket is the range over the three visits.
+
+| Drafter / budget | Solved / 252 | Correct/min [range] | Repair / image-pair p95, s | Images / 72 |
+|---|---:|---:|---:|---:|
+| Kyoko off | 181 | 106.17 [93.12–118.76] | 3.04 / 2.31 | 71 |
+| Prexon v10 off | 182 | 107.82 [102.24–120.13] | 2.92 / 2.18 | 72 |
+| Prexon off | 177 | 112.48 [105.75–123.86] | 2.81 / 2.44 | 72 |
+| Kyoko 64 | 226 | 88.90 [86.30–94.16] | 4.58 / 2.08 | 72 |
+| Prexon v10 64 | 224 | 88.53 [86.91–91.34] | 4.54 / 2.13 | 72 |
+| Prexon 64 | 224 | 84.24 [81.50–88.77] | 4.88 / 2.25 | 71 |
+| Kyoko 128 | 232 | 77.24 [76.83–77.45] | 5.49 / 3.59 | 71 |
+| Prexon v10 128 | 231 | 82.56 [80.97–85.24] | 5.09 / 3.43 | 72 |
+| Prexon 128 | **244** | **86.09 [83.98–87.71]** | 5.37 / 3.43 | 72 |
+
+Prexon off stopped at the nine-call limit once (`round-away`, seed 61938, wave 11). All other unsolved repairs were incorrect. Three wrong image answers were color mistakes. At high/128 Prexon scored 81, 82 and 81 and gained 16 solves while losing five against Dari. Prexon v10 and Prexon both beat Dari on rate in all three high/128 visits. This comparison picked a candidate; reserve new seeds for confirmation.
+
+**Native Prexon failure.** `validated-prexon-1` returned status 1 for `work/media/bin/python tools/videocheck.py` at 326 prompt tokens. This is a strict color/shape order grade on the generated VP8 clip. The test prints its expectation but not the actual answer, so this receipt cannot distinguish wrong order, wording, or truncation. Do not relabel it as a pass. The process stayed alive. Tools 9/9, all 72 cold boundary replies, reasoning caps 8/32/128 (318 free), PDF, protocol 10 exact/7 expected 400s and 8/32 roots/branches all passed. Depth seven, 971 rounds, 2,960 accepted of 6,226 positions and 4,091 generated tokens.
+
+**Other native panels.** `validated-prexon-v10-1` and `validated-kyoko-1` passed 9/9 tools, 72/72 uncached JSON/SSE length probes, the 8/32/128 reasoning caps with visible answers (256 and 240 uncapped), the original video prompt, PDF, ten protocol grades, seven expected 400s, eight exact roots and 32 exact branches each. Prexon v10: 2,902 accepted of 6,039 positions in 928 rounds, 3,989 generated tokens. Kyoko: 2,971 of 6,299 in 982 rounds, 3,979 generated.
+
+#### Repeating fixed and natural coding on r2
+
+Used the first screen and two additional fresh servers per profile. Compare `bench_concurrent_traces.py` seeds 4321–4323 with the same trace revision, requested/completed quantities and prompt token counts. Each ran **168/168 turns and 30,883 tokens**. Also ran the natural-stop trace, the exact same 90 cold-mix requests (seed 63667, *not three different cold seeds*) and required/automatic tool panels at 61937–61939. Nine visits total, no request errors or skipped calls. Statistics below are visit medians [range], except grades and speculative counts, which sum visits.
+
+| Workload | Dari | DSpine2 | Prexon v10 |
+|---|---:|---:|---:|
+| Fixed coding tok/s | 197.89 [184.87–210.02] | **216.79 [207.97–227.19]** | 200.48 [188.33–214.77] |
+| Wall s | 156.06 [147.05–167.05] | 142.45 [135.93–148.50] | 154.04 [143.80–163.99] |
+| First / visible p95, s | 5.03 / 5.90 | 4.50 / 5.00 | 5.11 / 6.11 |
+| All eight overlapping, s | 42.29 [38.31–43.13] | 37.58 [35.44–41.61] | 34.25 [31.12–36.94] |
+| Natural longest stream s | 97.24 [95.53–98.21] | **87.59 [87.57–87.97]** | 94.39 [92.41–94.74] |
+| Natural tokens / estimated step | 4.17 [4.16–4.33] | 5.70 [5.65–5.70] | 4.12 [4.04–4.25] |
+| Cold mix tok/s | 262.35 [260.67–267.44] | 252.61 [251.87–260.55] | **272.10 [267.74–279.90]** |
+| Cold grades / 180 | 144 | 149 | 144 |
+| Cold draft positions accepted / offered | 35,874 / 63,913 | 37,152 / 85,487 | 36,644 / 65,315 |
+| Edit replay, required / auto, each of 48 | 11 / 11 | 9 / 19 | 12 / 12 |
+
+Initial calls were 48/48 under each tool mode on each core. Fixed throughput for DSpine2 vs Dari changed +14.81%, +17.27%, **−0.97%**. On the last visit, the 6,408-token turn took 48.01 s for Dari and 66.77 s for DSpine2. Natural output totals ranged from 13,026 to 13,699, so those timings are not constant work. DSpine2 led the natural visits by 8.31–10.42% but lost cold time/token in all three visits. Prexon v10 cut cold time/token by 6.27%, 1.71% and 2.64% without a higher total cold score. The first visits came from longer screens; the two subsequent shorter visits also change warmup and run order.
+
+#### Real checkout and paired workload holdout
+
+`proof-r2-off` and `proof-r2-wait` each ran `./start.sh --dry-run`, managed start, known streamed arithmetic, both vision probes, `./start.sh restart`, the 7+1 repair workload, then `./stop.sh` on loopback. Checked actual binary hash, argument vector and r2 Dari core against the dry run, prior PID exit on restart, new PID survival through the benchmark and free port after shutdown. No manual runtime, exporter or core. Both programs are 0.8.1 builds; the wait option selects a separate managed executable. Same high/128 inputs, seed 61941, one private workspace per wave, 11-prompt calibration excluded.
+
+| Actual managed profile | No wait | 5,000 ms ceiling |
+|---|---:|---:|
+| Repairs solved / 84 | 81 | 75 |
+| Exact image replies / 24 | 24 | 23 |
+| Wall, s | 224.53 | 78.16 |
+| Correct repairs/min | 21.64 | 57.58 |
+| Repair / image-pair p95, s | 19.32 / 13.10 | 7.03 / 2.85 |
+| Physical prefill tokens | 1,038,598 | 160,635 |
+
+All 12 waves overlapped eight clients per arm, zero HTTP, dispatch and meter errors. **The waiting build solved six fewer jobs and missed the first color question at wave 3** even though its correct/min was 2.66× higher. Do not describe this single pair as a quality-neutral win.
+
+**Reversed order, same seed, both actual managed commands.** Repeated both restart and stop checks. With the wait build first: 75/84 solved, 24/24 images, 76.15 s, 160,975 physical prefill tokens. Standard second: 76/84, 24/24, 224.30 s, 1,039,876 tokens. No request, dispatch or meter errors. The color miss did not recur. Changing builds gained two and lost eight solves on the first pair, gained six and lost seven on the second. Across both repeats, 157/168 vs 150/168 and 48/48 vs 47/48 images, but **20.99 vs 58.32 correct repairs/min**. These use one seed twice and change the executable as well as the flag.
+
+**R2 development set, common manifest.** High/128, seven coding loops + one image client, three interleaved visits each at 61942–61944, same 5,000 ms cap. Dari: 232/252 solved (74, 79, 79), 58.79/min [56.28–60.44], repair / image p95 6.80 / 2.71 s, 71/72 visual answers. DSpine2: 233/252 (77, 77, 79), 59.98/min [59.68–60.31], 6.98 / 3.22 s and 72/72. One second-turn color miss on Dari (61944, wave 9). All 72 waves overlapped eight clients; all unsolved repairs were incorrect, zero HTTP, dispatch or meter failures. Relative to Dari, 12 repairs improved, 11 regressed and 229 were unchanged. Resampling the three paired visits as units gives +2.02% correct/min [−0.82%, +7.16%] and +0.40 percentage point success [−2.38, +3.57]. With three distinct visits, this does not establish a throughput advantage. The fixed-work win alone was not predictive here.
+
+**Independent holdout, same executable.** Three previously unused seeds (61945–61947), both drafter orders, both wait orders, same `ec214ab0871b` executable in every cell, depth seven, 393,216 KV tokens, 7+1, high/128. Within each drafter the wait cap was the only command change. Used a fresh server each time. Excluded 6.88–7.19 s calibration. All 144 bursts overlapped eight clients. No transport, dispatch, meter or tool-limit failures; all unsolved cases were incorrect answers.
+
+| Drafter and cap | Repairs / 252 | Correct/min [range] | Repair / image pair p95, s | Images / 72 | Physical prefill per visit |
+|---|---:|---:|---:|---:|---:|
+| Dari, 0 | 237 | 21.35 [21.03–21.96] | 18.99 / 12.78 | 72 | 1,038,371–1,039,111 |
+| Dari, 5,000 ms | 231 | 57.45 [54.72–58.89] | 7.28 / 2.91 | 71 | 160,704–161,229 |
+| DSpine2, 0 | 235 | 21.07 [20.21–21.76] | 19.00 / 13.64 | 72 | 1,038,892–1,039,305 |
+| DSpine2, 5,000 ms | 234 | **61.17 [58.93–62.86]** | 6.77 / 3.04 | 72 | 160,945–161,301 |
+
+Waiting increased correct/min on all six matched visits. It improved 12 and lost 18 case outcomes with Dari; improved 13 and lost 14 with DSpine2. The one wrong image was a second-turn color on Dari with waiting, seed 61946, wave 3. Pooling the three development and three held-out seeds at 5,000 ms, DSpine2 delivered **467/504 at 60.57/min** and 144/144 images versus Dari 463/504 at 58.12/min and 142/144. DSpine2 was faster in 5/6 visits. A 10,000-resample paired whole-visit interval gives +4.22% [+0.74%, +8.55%] for rate but only +0.79 percentage points [−2.18, +3.77] for accuracy. Pooled image-pair p95 was **slower** at 3.04 vs 2.71 s. This is one project-shaped workload, not an independent six-project sample. Scope reuse matters much more than draft selection.
+
+**Other r2 drafters on the same 7+1 development set.** Shared manifest, 5,000 ms cap, high/128, 61942–61944. Every wave overlapped all eight clients. All 216 image replies in these three arms were correct. No limits, timeout, request, dispatch or meter failures. All misses were incorrect repairs.
+
+| Drafter | Solved / 252 [per visit] | Correct/min [range] | Repair / image p95, s | Improved / regressed vs Dari |
+|---|---:|---:|---:|---:|
+| Kyoko | 238 [81, 78, 79] | 62.55 [60.83–63.71] | 6.52 / 2.79 | 17 / 11 |
+| Prexon v10 | 238 [80, 80, 78] | 60.79 [58.35–64.25] | 6.95 / 2.88 | 17 / 11 |
+| Prexon | 236 [78, 80, 78] | 61.47 [59.51–64.23] | 6.77 / 2.84 | 13 / 9 |
+
+Kyoko was faster than Dari on all three visits (+6.4% pooled). Its initial paired solve-rate lead was 2.38 percentage points [−1.19, +8.33] over just three independent visits. Use new seeds for the decision.
+
+**Private-scope negative control.** Same byte-identical manifest with separate repair scopes (`--workspace isolated`, seed 61948). All four visits matched job identities and stayed at 1,038,424–1,039,103 physical tokens. Off → 5,000 ms: Dari 81 → 79 of 84 repairs, 21.94 → 21.16/min, 24 → 23 images; DSpine2 80 → 76 of 84, 22.42 → 20.97/min, 24 → 24 images. One color miss, no request errors. This rules out the identical-text-only explanation for the large improvement. Leave waiting off for independent scopes.
+
+**Kyoko confirmation.** On the same three held-out 7+1 shared seeds at high/128 it solved 76, 76 and 76 (228/252), 58.22/min [55.92–59.72], 72/72 images, no operational failures. Its early lead did not carry over: +1.33% correct/min [−4.87%, +9.13%] versus Dari. Across all six seeds 466/504 at 60.35/min and 144/144 images; repair/image p95 6.61/2.80 s.
 
 ## Hyperflare 0.8.0: concurrent coding with vision
 

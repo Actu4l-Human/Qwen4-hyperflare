@@ -351,10 +351,9 @@ index 0adbe51bac4e4040460364df9f3aac5ef4259516..18d66698548ffac59e1255803e1f4adb
      def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
          proj = self.projections[key]
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec2cc475af 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -72,7 +72,14 @@ from .checkpoint_schema import (
+@@ -73,7 +73,14 @@
      MODEL_ID,
      REVISION,
  )
@@ -370,7 +369,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
  from .qsa_sharded import (
      DECODE_GATHER_COLUMNS,
      DECODE_MAX_ROWS,
-@@ -84,7 +91,14 @@ from ignition.preparation.scratch import ScratchArena
+@@ -85,7 +92,14 @@
  from ignition.progress import phase
  
  from .draft_config import draft_spec
@@ -386,18 +385,18 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
  from .attention import QSAState, RotaryTables
  from .decoder import (
      _PIPELINED_PREFILL_MIN_TOKENS,
-@@ -175,6 +189,10 @@ class PreparationConfig(BasePreparationConfig):
+@@ -175,6 +189,10 @@
+     @property
      def target_head_quantization(self) -> str | None:
          return self.parameters.target_head_quantization
- 
++
 +    @property
 +    def kv_cache_format(self) -> str:
 +        return self.parameters.kv_cache_format
-+
+ 
      @property
      def stream_overlap(self) -> bool:
-         return self.parameters.stream_overlap.enabled
-@@ -223,6 +241,8 @@ class PreparationConfig(BasePreparationConfig):
+@@ -224,6 +242,8 @@
              raise ValueError("--mtp-expert-quantization requires MTP speculation")
          if self.target_head_quantization not in (None, "mxfp8"):
              raise ValueError("target head quantization must be mxfp8")
@@ -406,7 +405,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
          if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                  not self.mtp or self.speculative_method not in ("dflash2", "tether")):
              raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2 or Tether")
-@@ -239,6 +259,8 @@ class PreparationConfig(BasePreparationConfig):
+@@ -240,6 +260,8 @@
                  raise ValueError("DFlash2 requires separate prefill and verification graphs")
  
          if self.mtp and self.speculative_method == "tether":
@@ -415,7 +414,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
              if self.geometry != QWEN4_35B_GEOMETRY or self.draft_snapshot is None:
                  raise ValueError("Tether requires Qwen4 and a local draft checkpoint")
              if self.mixed_prefill:
-@@ -307,13 +329,17 @@ class PreparationConfig(BasePreparationConfig):
+@@ -308,13 +330,17 @@
              raise TypeError("mixed_prefill must be a boolean")
          world_size = 1 if self.devices is None else len(self.devices)
          active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
@@ -437,19 +436,21 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
          if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
              raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
          widths = self.speculative_widths
-@@ -410,9 +436,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
-     sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
-                     for path in sorted(components.glob("*.py"))})
+@@ -408,11 +434,12 @@
+     """Namespace in-memory and persistent Helios/Selene prefix caches; bump `"contract"` if a recipe or
+     component change alters KV or continuation-state semantics under unchanged checkpoint and config inputs."""
      geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
 +    kv_dtype = "float8_e4m3fn" if (config is None or config.kv_cache_format == "fp8") else config.kv_cache_format
      value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
               "headers": manifest.headers_sha256,
--             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
-+             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
+              "config": manifest.metadata_sha256["config.json"],
+              "contract": "qwen38.graph-inputs.v1",
+-             "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
++             "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
      if steering_sha256 is not None:
          value["steering_sidecar_sha256"] = steering_sha256
      if config is not None:
-@@ -802,6 +829,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -823,6 +850,16 @@
      if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
          raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
      g = manifest.geometry
@@ -466,7 +467,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
      vision_cache_entries = getattr(config.parameters, "vision_embedding_cache_entries", 0)
      if (type(vision_cache_entries) is not int or not 0 <= vision_cache_entries <= 32
              or vision_cache_entries and (g is not QWEN4_35B_GEOMETRY or shard.world_size != 1 or not config.image_concurrency)):
-@@ -1042,7 +1079,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1063,7 +1100,9 @@
                        if config.expert_scale_compression is not None else {}),
                     **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                     **({} if config.target_head_quantization is None else {
@@ -477,7 +478,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
          forward_namespace=tiered.identity_fields(),
          headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
      session.__enter__()
-@@ -1053,7 +1092,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1074,7 +1113,7 @@
              speculative_tokens = 7 if config.mtp else 0
              layout = HybridStateLayout.build(
                  speculative_tokens=speculative_tokens, world_size=shard.world_size,
@@ -486,7 +487,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
              )
              snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
              slots = config.request_capacity
-@@ -1064,7 +1103,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1085,7 +1124,7 @@
                  speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                  backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                  maximum_rows=state_maximum,
@@ -495,7 +496,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
              register_benchmark_state(
                  session, next(iter(state.gdn.values())).recurrent,
                  storage=state.backing, restore=state.reset_for_preparation,
-@@ -1086,10 +1125,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1101,10 +1140,9 @@
              text_config = weights.tree.config.text_config
              _validate_rotary_context(text_config, config.context, device, geometry=g)
              rotary = RotaryTables.allocate(text_config, config.context, device)
@@ -508,7 +509,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
              planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
              admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
              transfer = StateTransferMetadata.allocate(slots, device)
-@@ -1457,6 +1495,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1503,6 +1541,8 @@
              "force_dense_a16": config.force_dense_a16,
              "expert_scale_compression": config.expert_scale_compression,
              "target_head_quantization": config.target_head_quantization}
@@ -517,7 +518,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..0b2d0e3fa320d91abde8fb7d0835edec
          if scoring is not None:
              memory.update(scoring.memory_report())
          if speculation is not None:
-@@ -1474,7 +1514,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1520,7 +1560,7 @@
          cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
              tokens_per_record=4 if name == "compressed_k_cache" else 1)
              for layer, value in (final_cache or cache).items()

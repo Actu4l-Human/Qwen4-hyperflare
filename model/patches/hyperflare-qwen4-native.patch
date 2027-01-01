@@ -117,10 +117,9 @@ index 1d25795b714db919ace0bb2acc6acb3f70db97f9..947321fc6281dac6585fb8a275844283
  
      @property
 diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recipes/qwen38/ple.py
-index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d568b7f1b 100644
 --- a/hyperflare_recipes/recipes/qwen38/ple.py
 +++ b/hyperflare_recipes/recipes/qwen38/ple.py
-@@ -587,6 +587,11 @@ def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
+@@ -587,6 +587,11 @@
      return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
  
  
@@ -132,7 +131,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
  def _fp8_lookup_scale(scale: torch.Tensor, geometry) -> torch.Tensor:
      """Bind the stored scalar losslessly to b12x's BF16 FP8 lookup operand."""
      f32 = geometry is QWEN4_35B_GEOMETRY and scale.dtype == torch.float32 and scale.shape == (1,)
-@@ -638,8 +643,9 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1,
+@@ -638,8 +643,9 @@
              "make_ngram_vocab_size_divisible_by": g.ple_table_alignment,
              **config,
          }
@@ -143,7 +142,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
      geometry = ple_embedding.compute_geometry(
          caps,
          prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
-@@ -647,12 +653,13 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1,
+@@ -647,12 +653,13 @@
          multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
      )
      layout = ple_embedding.storage_layout(caps, geometry=geometry)
@@ -161,7 +160,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
              )
      elif (
          layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
-@@ -669,7 +676,7 @@ class PLETable:
+@@ -669,7 +676,7 @@
      config: dict
      layout: ple_embedding.TableLayout
      geometry: ple_embedding.GeometryTensors
@@ -170,7 +169,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
      weights: torch.Tensor
      scales: torch.Tensor | None
      hashes: torch.Tensor
-@@ -693,9 +700,15 @@ class PLETable:
+@@ -693,9 +700,15 @@
          g = manifest.geometry
          fp8 = _ple_is_fp8(manifest)
          raw_config = json.loads((manifest.snapshot / "config.json").read_text())
@@ -188,7 +187,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
              scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
              lookup_scale = _fp8_lookup_scale(scale, g)
              plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
-@@ -740,14 +753,14 @@ class PLETable:
+@@ -740,14 +753,14 @@
                      prefetch_mailbox.host_view.zero_()
                  ready = torch.cuda.Event(external=True)
                  ready.record(torch.cuda.current_stream(device))
@@ -204,9 +203,9 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
 -                    float(scale.item()), prefetch_mailbox=prefetch_mailbox,
 +                    0.0 if bf16 else float(scale.item()), prefetch_mailbox=prefetch_mailbox,
                      allow_bf16_norms=allow_bf16_norms)
-             except BaseException:
-                 if prefetch_mailbox is not None:
-@@ -778,7 +791,8 @@ class PLETable:
+             except BaseException as exc:
+                 for resource in (prefetch_mailbox, mailbox):
+@@ -782,7 +795,8 @@
              hashes[target] = list(getattr(self.layout.geometry, name))
          weight_shape = getattr(self.layout, "weight_shape", None)
          caps = self.layout.caps
@@ -216,7 +215,7 @@ index 208013719391b9160e7ec01137211ac83d21e3d8..cef10b6984327e77d1c90e8cdee3b87d
          if weight_shape is not None:
              table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
              embedding_width = caps.embedding_dim // caps.head_count
-@@ -786,13 +800,13 @@ class PLETable:
+@@ -790,13 +804,13 @@
              table_rows = TABLE_ROWS
              embedding_width = 160
          table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
@@ -321,10 +320,9 @@ index efa47246986be38b6c86d37a0ccb7ae17c273942..7711ae54ee90be79b0971b62ff462db1
          return weight.view(torch.float8_e4m3fn), scale, None
      if mode == "nvfp4_group16" and scales is not None and scale is not None:
 diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
-index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..56d5f710294e187a89032e3d74ee2c457021c52b 100644
 --- a/hyperflare_recipes/recipes/qwen38/weights.py
 +++ b/hyperflare_recipes/recipes/qwen38/weights.py
-@@ -469,6 +469,16 @@ class QwenWeightLoader(DirectWeightLoader):
+@@ -445,6 +445,16 @@
          g = self.geometry
          ids = _expert_ids(layer, expert_ids, geometry=g)
          prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
@@ -339,8 +337,8 @@ index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..56d5f710294e187a89032e3d74ee2c45
 +                expert_ids=ids,
 +            )
          fmt, mode = expert_format(self.quantization, prefix)
-         activation_options = {}
-         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
+         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
+         calibrated_w4a16 = (
 diff --git a/tests/recipes/test_qwen4_bf16_ple.py b/tests/recipes/test_qwen4_bf16_ple.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..c6ec1460056212f4846274dc97ce66a03dd283ba

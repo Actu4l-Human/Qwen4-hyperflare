@@ -13,6 +13,7 @@ git -C "$recipe_dir" init -q
 git -C "$recipe_dir" fetch --no-tags --depth 1 "https://github.com/$recipe_source.git" "$recipe_rev"
 git -C "$recipe_dir" checkout --detach FETCH_HEAD
 git -C "$recipe_dir" apply "$PWD/model/patches/hyperflare-qwen4-079-base.patch"
+git -C "$recipe_dir" apply "$PWD/model/patches/hyperflare-qwen4-gdn-verify.patch"
 git -C "$recipe_dir" apply "$PWD/model/patches/hyperflare-qwen4-079-multi-vision.patch"
 git -C "$recipe_dir" apply "$PWD/model/patches/hyperflare-qwen4-transformers-5251.patch"
 python -B model/scripts/check-recipe.py "$recipe_dir"

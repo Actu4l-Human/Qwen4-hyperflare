@@ -1,22 +1,3 @@
-diff --git a/hyperflare_recipes/components/prompt_logprobs.py b/hyperflare_recipes/components/prompt_logprobs.py
-index 5652dc6..64f81d1 100644
---- a/hyperflare_recipes/components/prompt_logprobs.py
-+++ b/hyperflare_recipes/components/prompt_logprobs.py
-@@ -220,11 +220,14 @@ class PreparedPromptScoring:
-         logits = zeros((rows, local), logits_dtype)
-         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
-         from b12x.gemm.blockscaled import NVFP4LinearWeight
-+        from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
-         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
- 
-         self.parts = []
-         if isinstance(weight, torch.Tensor):
-             projection_type, options = UnquantizedProjection, {}
-+        elif is_bf12_csr_weight(weight):
-+            projection_type, options = BF12CSRProjection, {}
-         elif isinstance(weight, TensorFP8Weight):
-             projection_type, options = TensorFP8Projection, {}
-         else:
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
 index e96e80f..246992a 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
@@ -76,18 +57,18 @@ index e96e80f..246992a 100644
                  torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
              )
 diff --git a/hyperflare_recipes/recipes/qwen38/decoder.py b/hyperflare_recipes/recipes/qwen38/decoder.py
-index 6d6626a..47d0918 100644
+index 9cfe85e..6c66479 100644
 --- a/hyperflare_recipes/recipes/qwen38/decoder.py
 +++ b/hyperflare_recipes/recipes/qwen38/decoder.py
-@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
+@@ -12,6 +12,7 @@ import weakref
  
  import torch
  
 +from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
+ from hyperflare_recipes.components.moe import slice_valid_tokens
  from hyperflare_recipes.components.parallel import TensorParallelShard
  from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
- from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
-@@ -49,7 +50,10 @@ torch.utils._pytree.register_dataclass(DecoderAuxiliary)
+@@ -51,7 +52,10 @@ torch.utils._pytree.register_dataclass(DecoderAuxiliary)
  class PreparedDecoderForward:
      def __init__(self, decoder):
          self.decoder = decoder
@@ -99,7 +80,7 @@ index 6d6626a..47d0918 100644
  
      def _compiled_stages_with_pre_begin(self, pre_begin=None):
          from .staged import build_decoder_stages
-@@ -1498,13 +1502,19 @@ class PreparedDecoder:
+@@ -1585,13 +1589,19 @@ class PreparedDecoder:
          self.vocabulary_parallel = bool(vocabulary_parallel)
          self.local_logits = None
          lm_head_weight = getattr(weights, "target_lm_head", weights.tree.lm_head.weight)

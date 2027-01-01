@@ -7,7 +7,7 @@
   "releases": {
     "0.8.1": {
       "engine": "457614a194095dfdf84c45a8c4ce35e99d798cc6",
-      "recipes": "92d9f7f3f32347698bef4111c2bcd6d4d7fba1f9"
+      "recipes": "4e9beaa91ce0af0892a8ff8f0794dcf947c8d864"
     }
   },
   "sources": {
@@ -43,82 +43,94 @@
       "patches/hyperflare-forward-cache-python.patch"
     ],
     "variants": {
-      "multi-vision": [
+      "multi-vision-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "multi-vision-drafters": [
+      "multi-vision-drafters-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-079-drafters.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "dspine2": [
+      "dspine2-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-dspine2.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "bf12": [
-        "patches/hyperflare-recipes-bf12-csr.patch",
+      "bf12-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-079-bf12-head.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "native": [
+      "native-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-native.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "hybrid-experts": [
+      "hybrid-experts-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-hybrid-experts.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "agent-merge": [
+      "agent-merge-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-native.patch",
         "model/patches/hyperflare-qwen4-agent-merge.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "sorted-head": [
+      "sorted-head-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-sorted-head.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "compact-verify": [
+      "compact-verify-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-compact-verify.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "replay": [
+      "replay-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-replay.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "hybrid-draft": [
+      "hybrid-draft-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-hybrid-draft.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "adaptive-draft": [
+      "adaptive-draft-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-hybrid-draft.patch",
         "model/patches/hyperflare-qwen4-adaptive-draft.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
       ],
-      "nvfp4-kv": [
+      "nvfp4-kv-r2": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
         "model/patches/hyperflare-qwen4-nvfp4-kv.patch",
         "model/patches/hyperflare-qwen4-transformers-5251.patch"
@@ -145,17 +157,12 @@
       ]
     },
     "recipes": {
-      "pr713": [
+      "preparation-checks": [
         "model/patches/hyperflare-qwen4-079-base.patch",
+        "model/patches/hyperflare-qwen4-gdn-verify.patch",
         "model/patches/hyperflare-qwen4-079-multi-vision.patch",
-        "model/patches/hyperflare-recipes-pr713-overlap-schedules.patch",
-        "model/patches/hyperflare-qwen4-transformers-5251.patch"
-      ],
-      "gb10-l2": [
-        "model/patches/hyperflare-qwen4-079-base.patch",
-        "model/patches/hyperflare-qwen4-079-multi-vision.patch",
-        "model/patches/hyperflare-recipes-gb10-l2.patch",
-        "model/patches/hyperflare-qwen4-transformers-5251.patch"
+        "model/patches/hyperflare-qwen4-transformers-5251.patch",
+        "model/patches/hyperflare-recipes-081-fixtures.patch"
       ]
     }
   },
@@ -163,22 +170,21 @@
     "patches/hyperflare-prepare-deps.patch": "5de2295e7112e37444ba98219e53dead52f3f4cf040871723bf4564738754e1f",
     "patches/hyperflare-no-gpu-kv-codec.patch": "c99075e5a5985d33926823cbe0ff15947971b5c10333541ee093088b0e0b514d",
     "patches/hyperflare-forward-cache-python.patch": "62aa8313acef0142633b0e2a65fbcf154e67a79c469d830b75399ee0e49096c7",
-    "model/patches/hyperflare-qwen4-079-base.patch": "76b924a8ef0589e074a76f9b50902d0cccfd65a14aec9a905fb2c55b71154db9",
-    "model/patches/hyperflare-qwen4-079-multi-vision.patch": "cf317eca110bece151252c3d573ddc132ecd799cc9077ece88086d8eb51d0fbf",
+    "model/patches/hyperflare-qwen4-079-base.patch": "bf2a63e1ae7af60802d1078e6240e68dcd01d933ed79a88b93da26bbe64491a7",
+    "model/patches/hyperflare-qwen4-079-multi-vision.patch": "bd8f682277153ea1ea9018e3605f125a7fda66d5fbd121feb2e6dc50ccab6fb5",
     "model/patches/hyperflare-qwen4-079-drafters.patch": "e31ef4d40b1bc20bd54d7bc83ca452aae942df0b64c51e8beb29f54a2ea254af",
-    "model/patches/hyperflare-qwen4-dspine2.patch": "c00958fc5d18ce0c8586a82236cda6f140f65b9c75345be2a4c635dc9ae9759e",
-    "patches/hyperflare-recipes-bf12-csr.patch": "db8b564ec478d7e41df78afce69168fdb61fc331a84a6ec015a35a50f78b965e",
-    "model/patches/hyperflare-qwen4-079-bf12-head.patch": "3d33e92bc9a533151ec741ff990542bd80f8230e7288eea540c8ad60f7ba6cc8",
-    "model/patches/hyperflare-qwen4-native.patch": "265ea6291ef58135e5a830967ef8600690235356659da403cb2a2631f14890f7",
-    "model/patches/hyperflare-qwen4-hybrid-experts.patch": "8245e3ede0425b02075cc14cb2034948ae4354eeb34a8ef2fc7cb7c8e4d657d6",
+    "model/patches/hyperflare-qwen4-dspine2.patch": "b2b959f221a00815c6558d3353ced07306acb321675fe859487418b29dacb2d5",
+    "model/patches/hyperflare-qwen4-079-bf12-head.patch": "ef141a4c4f2cac12e6e14ac2b72868873c0f14f534370a2c1c20c635eef63052",
+    "model/patches/hyperflare-qwen4-native.patch": "ddd9b61935c32f4b6eeb39c9a84e6092b73283ece3599c9d0b0374192d00e163",
+    "model/patches/hyperflare-qwen4-hybrid-experts.patch": "3b043e088273202be5d7b8ccf14c656fa7d9847a85acfcf6804433caa740a04d",
     "model/patches/hyperflare-qwen4-agent-merge.patch": "7e45a9512005e0e28643aeb5d12423256011417374d596a6b73a2b66c967ac1c",
-    "model/patches/hyperflare-qwen4-sorted-head.patch": "453d75d985e244f0abac358c9bc6b86383ebdafa32105f6b4eaf0dd60be317a2",
+    "model/patches/hyperflare-qwen4-sorted-head.patch": "b09ddba16c4dfbf996a0846fd325f80a3231ad09ec3d736ae6d96eff42021f10",
     "model/patches/hyperflare-qwen4-hybrid-draft.patch": "304279b430b6bcb45c77d1bf68b2f1f4a82fdfef4cda1c04e3c01e3ae2799bd0",
     "model/patches/hyperflare-qwen4-adaptive-draft.patch": "ce3e9adcb7b6640e5e1c54ca0a8bfbea87875e37789a2364e8681919be93d069",
-    "model/patches/hyperflare-qwen4-nvfp4-kv.patch": "a072e0a57a0a2de1a7f999e4179eec5058b908519663d3f982568920bdb0ed13",
-    "model/patches/hyperflare-qwen4-compact-verify.patch": "4d020403b3820d962b895d8ec8233bc0383a1fa7eb16bbc457d270b701fde973",
-    "model/patches/hyperflare-qwen4-replay.patch": "c5feb79f5e4c76fed540920744a93b4678d4532bb0962c41449e19057de11573",
-    "requirements/uv.lock": "81bc39771295167a30efb5d50c0a68529aa81724b65190d1db6c814efa63d8eb",
+    "model/patches/hyperflare-qwen4-nvfp4-kv.patch": "92f7f7a295e62eae7c0373665e68087673f821ff2cb6db9d5cae52079999feba",
+    "model/patches/hyperflare-qwen4-compact-verify.patch": "3f682e6987d863b6afe108a1d7126301b1fe2541e150dc34d460e0f47c6c6d95",
+    "model/patches/hyperflare-qwen4-replay.patch": "6bd90156c82c6cb028799aec43215f7a0cab3accd259fc1484ec7f4e0526aa62",
+    "requirements/uv.lock": "d9b3c4ed43d3036ec1994a2fe26b37a79e561fdd7219cbd87995b49cef905e75",
     "patches/hyperflare-vision-embeddings.patch": "07c7da887c682ec5d643fbe4ecd1d65e139f68a1664dc69044ea63d10171ed94",
     "patches/hyperflare-multi-vision.patch": "33f0a02477c73837d932f6fd3852e29ca571842602909eae44d7bd90a2c503ca",
     "patches/hyperflare-retention.patch": "d0c38f13ab48aa92e9de8cd96411fb475b794a6f39df975a6ef1a23de38324e7",
@@ -190,9 +196,9 @@
     "model/patches/hyperflare-adaptive-draft.patch": "7ea484e3a0c72225a65742cbe16318ed3b593afd724b1920039b1b797ec3bca0",
     "patches/hyperflare-pr1416-speculative-batch-recheck.patch": "8b392225780f738c976ae952cb80af036f90934929094011dcf66bdfcdad33a1",
     "patches/hyperflare-prefix-coalesce.patch": "c937eabf529bf1e680575417a73fabc296778b079a681c1d468ac21573fab0b2",
-    "model/patches/hyperflare-recipes-pr713-overlap-schedules.patch": "de815924170437926ed3b5e74008e0600f5f4c221a5a669318495deff579eba6",
-    "model/patches/hyperflare-recipes-gb10-l2.patch": "bcbc6d59c17ab3259fb8a2c41dc87f51fc396a20b27bc5fd1a1fc2819952dca9",
-    "model/patches/hyperflare-qwen4-transformers-5251.patch": "3396130c020c82ae3a8799f8ddbcb9aa9741cdc35618c012f0efe3c9daf9bbd9"
+    "model/patches/hyperflare-qwen4-transformers-5251.patch": "3396130c020c82ae3a8799f8ddbcb9aa9741cdc35618c012f0efe3c9daf9bbd9",
+    "model/patches/hyperflare-qwen4-gdn-verify.patch": "c6259d74667f64dee5fdb4319060c28bf52a4e99f44d29ab6b672e8efa580bb7",
+    "model/patches/hyperflare-recipes-081-fixtures.patch": "1e5f66c35db70ed7cf417b4366497e2f7e0678cd2962f41d3879322f4735c629"
   },
   "deferred_inputs": [
     "model/patches/hyperflare-qwen4-dspine2.patch"

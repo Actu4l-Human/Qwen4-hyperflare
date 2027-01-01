@@ -1,6 +1,7 @@
+diff --git a/hyperflare_recipes/components/draft_sampling.py b/hyperflare_recipes/components/draft_sampling.py
 --- a/hyperflare_recipes/components/draft_sampling.py
 +++ b/hyperflare_recipes/components/draft_sampling.py
-@@ -330,6 +330,17 @@
+@@ -358,6 +358,17 @@
      tl.store(PackedTopP + row, tl.load(Params + safe * 6 + 1))
  
  
@@ -18,7 +19,7 @@
  @triton.jit(do_not_specialize=["candidate_stride", "score_stride", "id_stride"])
  def _draft_shortlist_score_candidates(
      ShortlistScores, ShortlistIds, Histogram, PrefixIds, Slots, Generations, LiveRows,
-@@ -354,18 +365,13 @@
+@@ -384,18 +395,13 @@
          draft = tl.load(PrefixIds + row * candidate_stride + index)
          prefix_valid &= (draft >= 0) & (draft < V)
  
@@ -43,7 +44,7 @@
      temperature = tl.load(Params + safe * 6)
      repetition = tl.load(Params + safe * 6 + 3)
      presence = tl.load(Params + safe * 6 + 4)
-@@ -373,7 +379,7 @@
+@@ -403,7 +409,7 @@
      neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
          & (frequency.to(tl.int32, bitcast=True) == 0))
      if not neutral:
@@ -52,16 +53,18 @@
          for idx in tl.static_range(PREFIX):
              draft = tl.load(PrefixIds + row * candidate_stride + idx)
              count += ((token == draft) & (draft >= 0) & (draft < V)).to(tl.int32)
-@@ -382,13 +388,12 @@
+@@ -412,14 +418,13 @@
          score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
      score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-     if tl.load(GrammarEnabled + safe) != 0:
--        word = tl.load(GrammarMask + safe * mask_stride + token // 32, is_support & present, other=0)
-+        word = tl.load(GrammarMask + safe * mask_stride + token // 32, present, other=0)
-         score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+     score = _apply_draft_grammar_mask(
+-        score, token, is_support & present, safe, GrammarMask, GrammarEnabled, GrammarMaskCount,
++        score, token, present, safe, GrammarMask, GrammarEnabled, GrammarMaskCount,
+         mask_stride, mask_pos_stride, PREFIX, HAS_3D_GRAMMAR, GRAMMAR_ROWS,
+     )
 -    score = tl.where(is_support, score, -float("inf"))
- 
+-
 -    has_nan = tl.max((is_support & present & (score != score)).to(tl.int32), 0)
++
 +    has_nan = tl.max((present & (score != score)).to(tl.int32), 0)
      maximum = tl.where(has_nan != 0, float("nan"),
 -                       tl.max(tl.where(is_support & present, score, -float("inf")), 0))
@@ -69,7 +72,7 @@
      finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
      tl.store(Maximum + row, maximum)
      tl.store(Valid + row, live & prefix_valid & finite)
-@@ -548,6 +553,8 @@
+@@ -581,6 +586,8 @@
                  or scores.stride(-1) != 1 or ids.shape != scores.shape):
              raise ValueError("draft shortlist scores require matching FP32 scores and Int64 IDs with at most 64 candidates")
          self.proposal.bind_shortlist(ids, self.shortlist_candidates)
@@ -78,18 +81,19 @@
          self.source_shortlist_scores = scores
          self.has_shortlist_scores = True
  
-@@ -613,8 +620,8 @@
-                 self.source_shortlist_scores.stride(0), shortlist_ids.stride(0),
+@@ -653,9 +660,9 @@
+                 gcount, g_pos_stride,
              ), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch, V=vocab,
                  PREFIX=self.prefix_offset, SUPPORT=self.source_shortlist_scores.shape[1],
 -                POOL=4 * DRAFT_CANDIDATES, K=DRAFT_CANDIDATES, RUNNING=RUNNING,
--                num_warps=4, enable_fp_fusion=False)
 +                POOL=DRAFT_CANDIDATES, K=DRAFT_CANDIDATES, RUNNING=RUNNING,
+                 HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
+-                num_warps=4, enable_fp_fusion=False)
 +                num_warps=1, enable_fp_fusion=False)
              self._prepared = True
              self._shortlist_score_kernel()
              self.proposal.prepare(candidates_prepared=True)
-@@ -1047,8 +1054,10 @@
+@@ -1090,8 +1097,10 @@
      for t in range(DEPTH):
          pred_valid = (prev_token >= 0) & (prev_token < PRED_VOCAB)
          safe_pred = tl.minimum(tl.maximum(prev_token, 0), PRED_VOCAB - 1)

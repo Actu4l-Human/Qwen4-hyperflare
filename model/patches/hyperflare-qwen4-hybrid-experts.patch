@@ -103,10 +103,9 @@ index d3416755f3751a4f28f8c663af5a2f9d2ea33ab9..1f17d8691ca18ab59e43c7452f32195f
          shared_replicated = (
              SharedExpertWeights.load_replicated(loader, layer, gate=shared.gate)
 diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
-index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..7671382a4e4644221cc3dd1ae2091be2a0478fb0 100644
 --- a/hyperflare_recipes/recipes/qwen38/weights.py
 +++ b/hyperflare_recipes/recipes/qwen38/weights.py
-@@ -470,6 +470,14 @@ class QwenWeightLoader(DirectWeightLoader):
+@@ -446,6 +446,14 @@
          ids = _expert_ids(layer, expert_ids, geometry=g)
          prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
          fmt, mode = expert_format(self.quantization, prefix)
@@ -118,9 +117,9 @@ index 1399b0d261f69ba6fffdc9af75c233b16cbe4784..7671382a4e4644221cc3dd1ae2091be2
 +                hidden_size=g.hidden_size, intermediate_size=g.moe_intermediate_size,
 +                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
 +            )
-         activation_options = {}
-         use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
-         if self.force_moe_decode_a16:
+         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
+         calibrated_w4a16 = (
+             fmt == "nvfp4"
 diff --git a/tests/components/test_weight_formats_cuda.py b/tests/components/test_weight_formats_cuda.py
 index 23717f5d863295e0f78600ac64d1297738efcce4..01c2427a1865e8c17350c62ae22b4aef37900d21 100644
 --- a/tests/components/test_weight_formats_cuda.py

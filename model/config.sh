@@ -257,9 +257,9 @@ elif [[ -n $variant_suffix && $recipe_variant != dspine2 ]]; then
      ( $DFLASH_DRAFTER == dari || ( $recipe_variant == multi-vision && $extra_drafter == 1 ) ) ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
-# Every record names the release that exported its core, so a core is never
-# served by another release's runtime.
-release_suffix="-$STACK_RELEASE"
+# The new Recipes and FlashInfer pins change the export within the same engine release.
+export_generation=r2
+release_suffix="-$STACK_RELEASE-$export_generation"
 variant_suffix+=$release_suffix
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then variant_suffix+=-bf12; fi
 # The default exporter builds every profile, pinned drafter and FP8- or NVFP4-table
@@ -276,7 +276,7 @@ if [[ $extra_drafter == 1 ]]; then
   [[ $exporter_variant == multi-vision-drafters && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 ]] ||
     die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires Unbound dflash2-mxfp8 without TARGET_HEAD_QUANTIZATION=bf12 or another exporter variant"
 fi
-exporter_component=exporter-$STACK_RELEASE-$exporter_variant
+exporter_component=exporter-$STACK_RELEASE-$exporter_variant-$export_generation
 # Alternate targets and every patch stack beyond the default were qualified with DFlash2 only.
 if [[ $unbound_layout == 0 || $DFLASH_DRAFTER == agent-v[23] || $exporter_variant != multi-vision ]]; then
   [[ $FLARE_PROFILE == dflash2* ]] ||

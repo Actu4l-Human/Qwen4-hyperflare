@@ -1,0 +1,135 @@
+diff --git a/hyperflare_recipes/components/gated_delta.py b/hyperflare_recipes/components/gated_delta.py
+--- a/hyperflare_recipes/components/gated_delta.py
++++ b/hyperflare_recipes/components/gated_delta.py
+@@ -29,7 +29,7 @@
+     prepare_sequence_binding,
+ )
+ from ignition.preparation.scratch import ScratchArena
+-from ignition.preparation.tuning import declare, register_finalizer
++from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+ 
+ from hyperflare_recipes.components import sm103
+ from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
+@@ -359,6 +359,72 @@
+         raise ValueError("Qwen GDN convolution must not have bias")
+ 
+ 
++def _fused_verify_inputs(binding, conv):
++    """Private packed activations, histories and records for a serialized tuning race."""
++    tokens, channels = conv.x.shape
++    sequences, columns = binding.state_indices.shape
++    live = min(tokens, sequences)
++    device = conv.x.device
++    key_heads = binding.keys_cache.shape[1]
++    value_heads = binding.a.shape[1]
++    generator = torch.Generator(device=device).manual_seed(104729)
++
++    # Only slot strides are dynamic. Do not clone the sparse, interleaved continuation pool.
++    recurrence = binding.recurrent_state.new_zeros((live + 1, *binding.recurrent_state.shape[1:]))
++    recurrence[1:].normal_(std=.1, generator=generator)
++    history = conv.conv_state.new_zeros((live + 1, *conv.conv_state.shape[1:]))
++    history[1:].normal_(std=.1, generator=generator)
++    metadata = DeltaMetadata.allocate(sequences, device, verification_columns=columns)
++    metadata.num_tokens.fill_(tokens)
++    metadata.num_seqs.fill_(live)
++    metadata.query_start_loc.fill_(tokens)
++    for row in range(live):
++        metadata.query_start_loc[row] = row * tokens // live
++        metadata.convolution_slots[row] = row + 1
++        metadata.state_indices[row, 0] = row + 1
++    metadata.accepted_tokens.fill_(columns)
++    shared = dict(query_start_loc=metadata.query_start_loc, num_seqs=metadata.num_seqs,
++                  num_tokens=metadata.num_tokens, num_accepted_tokens=metadata.accepted_tokens)
++
++    # Packed QKVZ and optional BA share the projected row, as in GDNScratch.allocate.
++    qkvz_width = channels + 128 * value_heads
++    projection = conv.x.new_empty((tokens, conv.x.stride(0)))
++    activations = [projection]
++    if projection.shape[1] >= qkvz_width + 2 * value_heads and binding.a.stride(0) == projection.stride(0):
++        ba = projection[:, qkvz_width:qkvz_width + 2 * value_heads]
++    else:
++        ba = conv.x.new_empty((tokens, 2 * value_heads))
++        activations.append(ba)
++    sources = tuple((dst, torch.empty_like(dst).normal_(std=.1, generator=generator)) for dst in activations)
++    b, a = ba.chunk(2, dim=-1)
++    z = projection[:, channels:qkvz_width].view_as(binding.z)
++    q_norm = None
++    if value_heads > key_heads:
++        q_norm = binding.keys_cache.new_empty((sequences, *binding.keys_cache.shape[1:]))
++    operands = SimpleNamespace(
++        **shared, a=a, b=b, z=z, A_log=binding.A_log, dt_bias=binding.dt_bias,
++        norm_weight=binding.norm_weight, recurrent_state=recurrence,
++        state_indices=metadata.state_indices.to(dtype=binding.state_indices.dtype),
++        output=torch.empty_like(binding.output), delta_cache=torch.empty_like(binding.delta_cache),
++        keys_cache=torch.empty_like(binding.keys_cache), decay_cache=torch.empty_like(binding.decay_cache),
++        q_norm_scratch=q_norm,
++    )
++    convolution = SimpleNamespace(
++        **shared, x=projection[:, :channels], conv_weight=conv.conv_weight,
++        state_slot_ids=metadata.convolution_slots, state_is_fresh=metadata.fresh,
++        conv_state=torch.empty_like(history),
++    )
++
++    def produce():
++        for dst, src in sources:
++            dst.copy_(src)
++
++    def reset():
++        convolution.conv_state.copy_(history)
++
++    return operands, convolution, produce, reset
++
++
+ class PreparedGDN:
+     """One fixed-capacity decode or prefill pipeline over a canonical GDN module.
+ 
+@@ -749,15 +815,6 @@
+                 round_normalized=True,
+                 record_width=records.delta.shape[2],
+             )
+-            declare(
+-                session,
+-                (
+-                    self.fused_verify_plan.request(
+-                        name=f"{name}.fused_verify",
+-                        prepare_call=lambda _state: PreparedCall(run=lambda: None),
+-                    ),
+-                ),
+-            )
+             self._fused_verify_examples = (
+                 SimpleNamespace(
+                     a=scratch.a,
+@@ -789,6 +846,22 @@
+                     num_tokens=metadata.num_tokens,
+                 ),
+             )
++            examples = self._fused_verify_examples
++
++            def make_call(prepared):
++                operands, convolution, produce, reset = benchmark_resource(
++                    session, ("gdn_fused_verify", name), lambda: _fused_verify_inputs(*examples))
++                verify = gdn_decode.prepare_kda_fused_verify(
++                    operands, convolution, plan=prepared, decay_mode="scalar_gdn", round_normalized=True)
++                return PreparedCall(
++                    run=lambda: gdn_decode.run_kda_fused_verify(
++                        verify, scale=128 ** -.5, eps=module.norm.variance_epsilon),
++                    output=operands.output, reset=reset, produce=produce, restore=reset,
++                    priming_owners=(verify, produce, reset),
++                )
++
++            declare(session, (self.fused_verify_plan.request(
++                name=f"{name}.fused_verify", prepare_call=make_call, benchmark_call=make_call),))
+             self._bound_records = records
+             self.fused_handle = _register_fused_verify(self)
+             register_finalizer(session, self._finalize_fused_verify, workspace=workspace)
+diff --git a/tests/preparation/test_benchmark_contract.py b/tests/preparation/test_benchmark_contract.py
+--- a/tests/preparation/test_benchmark_contract.py
++++ b/tests/preparation/test_benchmark_contract.py
+@@ -135,7 +135,6 @@
+     "components.dense_epilogues": {"PreparedFusedActDown:self.act_plan": 1},
+     "components.embedding": {"PreparedEmbedding": 1},
+     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
+-    "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
+     "components.gdn_prefill_sm103": {"PreparedGdnPrefill:plan": 1},
+     "components.head_exchange": {"PreparedLseReduceScatter": 1},
+     "components.inkling2_router_ops": {"PreparedInkling2SplitKRouter": 1},

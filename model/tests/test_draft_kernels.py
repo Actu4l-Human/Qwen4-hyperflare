@@ -71,7 +71,7 @@ class DraftKernelsTest(unittest.TestCase):
         one = t.ones(1, dtype=t.int32)
         s._draft_shortlist_score_candidates[(1,)](scores, ids, histogram, t.tensor([[35]]),
             t.tensor([0]), one, one, one, one, one, params, mask, one, keys, maximum, valid,
-            t.empty_like(one), t.empty(1), 64, 2, 1, 4, 4, CAPACITY=1, BATCH=1, V=64,
+            t.empty_like(one), t.empty(1), 64, 2, 1, 4, 4, one, 0, CAPACITY=1, BATCH=1, V=64,
             PREFIX=1, SUPPORT=4, POOL=64, K=64, RUNNING=1)
         self.assertTrue(valid.item())
         self.assertEqual(maximum.item(), 2.)
@@ -94,7 +94,7 @@ class DraftKernelsTest(unittest.TestCase):
         mask = t.full((2, 1), -1, dtype=t.int32)
         mask[1, 0] = -1 ^ (1 << 10)
         s._target_scores_kernel[(4, 1)](logits, hist, t.tensor([[4, 1], [5, 2]]), slots, params, mask,
-            t.tensor([0, 1]), t.tensor([2, 1]), slots, slots, slots, mask, scores, maxima,
+            t.tensor([0, 1]), slots, t.tensor([2, 1]), slots, slots, slots, mask, scores, maxima,
             32, 1, 0, 2, 4, CAPACITY=2, WIDTH=3, V=32, PREFIX_OFFSET=0, MAX_PREFIX=2,
             HAS_3D_GRAMMAR=False, HAS_TOKEN_LIMITS=True, HAS_SAMPLE_INDICES=False,
             HAS_ASYNC_GRAMMAR=False, HAS_ROW_OFFSETS=False, MAX_PACKED_ROWS=1,
