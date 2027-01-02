@@ -20,7 +20,7 @@ install -m 600 .env.example .env
 
 The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 393,216-token KV budget is shared by all requests. The signed core uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9), and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
 
-Flare can reuse earlier turns when a client omits prior reasoning. [Upgrading an existing installation?](#upgrade-an-existing-installation)
+Flare can reuse earlier turns when a client omits prior reasoning. [Running several coding agents?](#concurrent-coding-with-occasional-images) · [Upgrading an existing installation?](#upgrade-an-existing-installation)
 
 Run `./start.sh --dry-run` to preview the plan without installing, downloading, or starting anything. The default converts eligible target projections to MXFP8 during preparation. This can change answers. Set `FLARE_PROFILE=dflash2` to preserve dense target projections, or use `FLARE_PROFILE=mtp` with `PARALLEL=1` to reduce memory use. Neither choice changes the [selected release](#hyperflare-release-selection). Shell variables override `.env`, which overrides the built-in defaults.
 
@@ -107,7 +107,7 @@ Both clients accept `--cache-session FILE`. In Python, use `Session().conversati
 
 Keep Unbound + Dari and two image slots as the baseline for concurrent images. Set `DFLASH_DRAFTER` to `kyoko` ([Stage 1](https://huggingface.co/KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2/tree/1713e23628d49b074f8166e4cc693e3bbe422a4a)), `prexon` (v9), `prexon-v10` ([v10](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2/tree/cb57c2e66a0cc67a8f5d843a29c50de777930386)) or `psionic` to use the alternative drafter exporter for Unbound `dflash2-mxfp8`. Each needs its own signed core, with or without the attachment cache. None combines with BF12 or another exporter variant. The [earlier Prexon comparison](BENCHMARKS.md#drafters-hugepages-and-three-upstream-changes) used v9 on patched 0.7.10.
 
-`DFLASH_DRAFTER=dspine2` selects [Tencent DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7) through its own exporter and core. It requires Unbound v1 with `dflash2-mxfp8` and FP8 KV. It reads the target's attention and recurrent state and shares its embedding and head. In the December 27 GB10 comparison, it accepted 10–15% more tokens per step than Dari on a cold mix and 37% more on agent turns. Each step costs more, though. Eight concurrent agent sessions ran 9% faster, the cold mix was 0–4% slower, and single-stream requests were 3–4% slower. See [the comparison](BENCHMARKS.md#dspine2-drafter-on-hyperflare-december-27). Dari stays the default.
+`DFLASH_DRAFTER=dspine2` selects [Tencent DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7) through its own exporter and core. It requires Unbound v1 with `dflash2-mxfp8` and FP8 KV. It reads the target's attention and recurrent state and shares its embedding and head. [The original trial](BENCHMARKS.md#dspine2-drafter-on-hyperflare-december-27) and the [0.8.1 r2 repeats](BENCHMARKS.md#repeating-fixed-and-natural-coding-on-r2) both found a benefit on sustained concurrent coding, not on a cold mix. Dari stays the default.
 
 Keep the existing `STATE_DIR` for rollback. Stop serving and remove explicit core, model-name, and executable overrides. Preview one change at a time. Omit `--dry-run` to prepare and serve. Changing only the scheduler policy reuses the signed core. A different target, embedding precision, drafter, or exporter experiment gets a separate record.
 
@@ -168,7 +168,7 @@ For a custom runtime, install Rust and the upstream build prerequisites. In a cl
 
 Leave `FLARE_VERSION` unset or set it to `0.8.1`. Set the option for your lab build before running `./start.sh --dry-run`. A custom binary must report `flare 0.8.1` or `flare 0.0.0` for a source build. Its `run --help` must list `--scheduler-policy` and must not list `--mtp-adaptive-verification-alpha` or `--mtp-max-verification-token-budget`. To reuse approvals, set `FLARE_TRUST_STORE` to the absolute path of the existing `trust.toml`. If you need to supply a publisher profile, use the **public** one. A custom binary disables automatic attachment-cache selection. To retain the cache with a matching core, set `VISION_MULTI_IMAGE=1` and the matching entry count. Stop the server and unset the overrides to return to the managed runtime.
 
-The 0.8.0 prefix build passed [live checkpoint reuse and concurrent serving checks](BENCHMARKS.md#hyperflare-080-concurrent-coding-with-vision). CPU checks for the other experimental builds cover recipe loading, state layout, draft and verification logic. They do not establish GPU table delivery, expert conversion, four-bit KV execution, live copy acceptance, output parity or serving performance.
+The 0.8.1 r2 prefix build passed [live start, restart, isolation and checkpoint reuse checks](BENCHMARKS.md#real-checkout-and-paired-workload-holdout). CPU checks for the other experimental builds cover recipe loading, state layout, draft and verification logic. They do not establish GPU table delivery, expert conversion, four-bit KV execution, live copy acceptance, output parity or serving performance.
 
 To trace active lanes, set **both** `DFLASH_DRAFT_SCALE` and `FLARE_QWEN4_DRAFT_TRACE`, even for scale `1.00`. Keep the scale fixed through collection, fitting and evaluation. Add `--by-lanes` to the fit command below to derive thresholds for one, two to four, and five or more live rows. The fitted JSON reports the collection scale; use that same value with the returned `model`. The three cutoffs are chosen from calibration, not the final test or timing requests. Use `python3 model/tools/compare_draft_mix.py CONTROL.json CANDIDATE.json` on complete timing receipts. It refuses mismatched prompts, seeds, grade coverage, sampling or cache hits and reports both wall time and time per output token.
 
@@ -381,6 +381,20 @@ FLARE_VISION_PACK_PAIRS=0
 
 The [combined eight-lane results](BENCHMARKS.md#combined-eight-lane-results) used Hyperflare 0.7.5. For the current profile, see the [r2 signed exports and concurrent coding trials](BENCHMARKS.md#fresh-r2-signed-cores). The [earlier 0.8.1 controls](BENCHMARKS.md#hyperflare-081-concurrent-coding-with-vision) used different kernel and recipe pins.
 
+### Concurrent coding with occasional images
+
+For long-running coding sessions on the same trusted project, start with **DSpine2, eight lanes and two vision slots**. The [fixed-work replay](BENCHMARKS.md#fixed-agentperf-coding-traces-with-intermittent-vision-r2) ran fastest with DSpine2 for both seven coding clients plus one image client and six plus two. With one image client, Dari answered the image pairs sooner at p95. Keep Dari for general use, or compare `prexon-v10` for short, unrelated requests.
+
+From the default profile, preview this combination with the server stopped:
+
+```bash
+DFLASH_DRAFTER=dspine2 PREFIX_COALESCE_MS=5000 ./start.sh --dry-run
+```
+
+Remove `--dry-run` to start. DSpine2 needs a separate signed core. If your installation has `PREPARE=0` and that core is missing, prepare it first with `DFLASH_DRAFTER=dspine2 scripts/prepare.sh`. The wait setting changes only the runtime. **Leave waiting off for independent clients.** It helps simultaneous requests that start with the same long message in [one private cache scope](#multiple-answers-to-one-prompt). Never combine users' or projects' scopes to get more hits.
+
+For [small, automatically checked repairs](BENCHMARKS.md#shorter-thinking-budget-in-a-shared-workspace), try `--effort high --thinking-budget 64 --max-tokens 1089` on the plain client. This sets a per-turn reasoning cap, not a recommendation to squeeze general coding work into 64 tokens. Compare 128 with `--max-tokens 1153` to keep the answer allowance unchanged. [Longer answers need more room](BENCHMARKS.md#serial-task-quality-and-answer-headroom-r2).
+
 
 ### Faster follow-ups on long conversations
 
@@ -453,7 +467,7 @@ python3 tools/client.py --choices 4 --temperature 0.8 'Suggest a short title for
 
 This sends chat `n=4`. It does not combine different questions or guarantee four distinct answers. The CLI prints choices in index order and reports total output usage once. Use `--stream` for a single answer instead. No custom server or re-export is needed if a suitable batch core is already available. The [eight-lane comparison](BENCHMARKS.md#one-prompt-or-several) ran on Hyperflare 0.7.5.
 
-For **different** questions over a long, identical system message, enable bounded checkpoint waiting. The [0.8.0 comparison](BENCHMARKS.md#hyperflare-080-concurrent-coding-with-vision) measured reuse with and without calibration. Use one common cache scope **only for agents authorized to share that context**. Keep different users and projects isolated. There was no comparable gain with separate salts.
+For **different** simultaneous questions over a long, identical system message, try bounded checkpoint waiting. Use a common private `--cache-session FILE` **only for agents authorized to share that context**. Keep different users and projects isolated. The [0.8.1 r2 controls](BENCHMARKS.md#real-checkout-and-paired-workload-holdout) found no comparable gain with separate salts. Disk caching is not required.
 
 With an existing signed batch core, preview the dedicated runtime:
 
@@ -697,7 +711,7 @@ for cap in 64 128; do
 done
 # A common synthetic file list, private to each burst. Compare with --workspace isolated.
 python3 model/tools/bench_parallel_repair.py --workspace shared --calibrate \
-  --images 1 --seed 61937 --receipt work/parallel-workspace.json
+  --images 1 --effort high --thinking-budget 64 --seed 61945 --receipt work/parallel-workspace.json
 # Two fixed waves: required calls and history-based edits alongside two questions per image.
 python3 model/tools/bench_coding_vision.py --url http://127.0.0.1:8888 \
   --images 1 --reps 4 --seed 61937 --receipt work/coding-vision.json
