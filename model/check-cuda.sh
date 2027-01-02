@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 umask 077
 release=$(PYTHONPATH=tools python3 -B -c 'import stack; print(stack.get()["latest"])')
-exporter=$PWD/work/tools/exporter-$release-multi-vision-r2
+exporter=$PWD/work/tools/exporter-$release-dspine2-r2
 export PYO3_PYTHON="$exporter/venv/bin/python" CARGO_HOME="$PWD/work/tools/cache/cargo"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda} HF_HUB_OFFLINE=1
 export PATH="$exporter/rust/bin:$CUDA_HOME/bin:$PATH"

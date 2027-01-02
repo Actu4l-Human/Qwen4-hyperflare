@@ -20,7 +20,7 @@ def configure(args, env):
     args.attachments = env.get('VISION_MULTI_IMAGE') == '1'
     # Kernel-only patches have no upstream reproduction flag. A manual path
     # cannot establish which implementation produced it; use its own marker.
-    if args.core and env.get('DFLASH_DRAFTER') == 'dspine2':
+    if args.core and env.get('DFLASH_DRAFTER') == 'dspine2' and env.get('QWEN4_AUTO_DRAFTER') != '1':
         raise LaunchError('DSpine2 requires a managed export; unset FLARE_CORE and omit --core')
     if args.core and env.get('QWEN4_EXPERIMENT', 'stock') != 'stock':
         raise LaunchError('kernel experiments require a separate managed export; unset FLARE_CORE and omit --core')

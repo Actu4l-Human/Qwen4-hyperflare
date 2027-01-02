@@ -1,4 +1,5 @@
 """Exercise the native launcher against a short-lived local HTTP process, without a GPU."""
+import hashlib
 import json
 import os
 import select
@@ -165,10 +166,25 @@ class Lifecycle(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
         return result.stdout
 
-    def configure_prepare(self):
+    def configure_prepare(self, *, managed=False):
         # Standalone preparation tests exercise the real pinned-view verifier. Here
         # substitute that boundary so these cases exercise locking and export intent.
         (self.root / 'model/scripts/qwen4_view.py').write_text('print("Verified fixture checkpoint")\n')
+        if managed:
+            # Pin tiny local files in the fixture checkout so the real draft verification runs offline.
+            draft = (self.root / '.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots'
+                     / '8b1d19b17fe6ca9231eee11a6302c3782d5c97b7')
+            draft.mkdir(parents=True)
+            recipe = self.root / 'model/prepare.sh'
+            source = recipe.read_text()
+            for asset, digest in (
+                ('config.json', 'a14008d3d3c814c53f125e384449ea89c6912ad2a9fe8ec0c444734769bac7ad'),
+                ('model.safetensors', 'a2fce3be9c800aac4d8e429abcf5898e362614666bbd4d1337a045e5ee6b1af2'),
+            ):
+                data = asset.encode()
+                (draft / asset).write_bytes(data)
+                source = source.replace(digest, hashlib.sha256(data).hexdigest())
+            recipe.write_text(source)
         activity = self.root / 'prepare-activity'
         ignition = self.root / 'ignition'
         ignition.write_text('''#!/bin/sh
@@ -534,31 +550,34 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     plan = self.invoke('--dry-run', '--parallel', n)
                     export = shlex.split(next(line[10:] for line in plan.splitlines() if line.startswith('Would run:')))
                     run = shlex.split(plan.splitlines()[-1])
+                    self.assertEqual(export[export.index('--speculative-method') + 1], 'dspine2')
                     if n == '1':
                         self.assertNotIn(flag, export)
                         self.assertNotIn(flag, run)
-                        self.assertIn('core-dflash2-mxfp8-dari-0.8.1-r2.path', run[2])
+                        self.assertIn('core-dflash2-mxfp8-dspine2-0.8.1-r2.path', run[2])
                     else:
                         for cmd in (export, run):
                             self.assertEqual(cmd[cmd.index(flag) + 1], '8')
-                        self.assertIn('dari-multi-vision8-0.8.1-r2-batch-packed-images2.path', run[2])
+                        self.assertIn('dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path', run[2])
                     # One lane drops the image cache, not the release, and the export records what the launch reads.
                     recorded = next(line for line in plan.splitlines() if 'Would record' in line).rsplit(' ', 1)[-1]
                     self.assertEqual(run[2], f'<core recorded in {recorded}>')
-                    self.assertIn('/exporter-0.8.1-multi-vision-r2/venv/bin/ignition', export[0])
+                    self.assertIn('/exporter-0.8.1-dspine2-r2/venv/bin/ignition', export[0])
                     self.assertIn('--no-scheduler-cost-cache', run)
                     self.assertEqual(run[run.index('--scheduler-policy') + 1], 'balanced')
                     self.assertNotIn('--mtp-adaptive-verification-alpha', run)
                     self.assertTrue(run[0].endswith(f'/{RUNTIME_DIR}/flare'))
         self.env['PARALLEL'] = '8'
-        for override in (dict(FLARE_BIN='/manual/flare'), dict(IGNITION_BIN='/manual/ignition'),
-                         dict(VISION_EMBEDDING_CACHE_ENTRIES='0')):
+        for override, drafter in ((dict(FLARE_BIN='/manual/flare'), 'dari'),
+                                  (dict(IGNITION_BIN='/manual/ignition'), 'dari'),
+                                  (dict(VISION_EMBEDDING_CACHE_ENTRIES='0'), 'dspine2')):
             with self.subTest(override=override):
                 plan = self.invoke('--dry-run', **override)
                 self.assertNotIn(flag, plan)
-                self.assertIn('core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path', plan)
+                self.assertIn(f'core-dflash2-mxfp8-{drafter}-0.8.1-r2-batch-packed-images2.path', plan)
         plan = self.invoke('--dry-run', '--core', str(self.core))
         self.assertNotIn(flag, plan)
+        self.assertNotIn('Would run:', plan)
         self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(self.core))
         self.assertFalse(self.state.exists())
 
@@ -583,7 +602,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertEqual(run[run.index('--host') + 1], '0.0.0.0')
         self.assertEqual(run[run.index('--api-key-file') + 1], '/private/key')
         self.assertEqual(run[run.index('--vision-attachment-cache-entries') + 1], '8')
-        self.assertIn('core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path', run[2])
+        self.assertIn('core-dflash2-mxfp8-dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path', run[2])
         self.assertTrue(run[0].endswith(f'/{RUNTIME_DIR}/flare'), run[0])
 
     def test_single_lane_bf12_does_not_reuse_the_mxfp8_head(self):
@@ -607,7 +626,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertIn('FLARE_VISION_PACK_PAIRS=1', batch)
         self.assertIn('--vision-attachment-cache-entries 8', batch)
         single = self.invoke('--parallel', '1', '--dry-run')
-        self.assertIn('core-dflash2-mxfp8-dari-0.8.1-r2.path', single)
+        self.assertIn('core-dflash2-mxfp8-dspine2-0.8.1-r2.path', single)
         self.assertNotIn('vision-attachment-cache', single)
         self.assertNotIn('FLARE_VISION_PACK_PAIRS', single)
         self.invoke('--dry-run', VISION_EMBEDDING_CACHE_ENTRIES='0', ok=False,
@@ -621,6 +640,12 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
             'core-dflash2-mxfp8-dari-multi-vision8-0.8.0-batch-packed-images2.path',
             'core-dflash2-mxfp8-dari-multi-vision8-0.8.1-batch-packed-images2.path',
             'core-dflash2-mxfp8-dari-0.8.1-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dspine2-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dspine2-multi-vision8-0.8.0-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dspine2-0.8.1-batch-packed-images2.path',
+            'core-dflash2-mxfp8-dspine2-multi-vision8-0.8.1-batch-packed-images2.path',
         )
         for name in previous:
             (self.state / name).write_text(str(self.core) + '\n')
@@ -629,16 +654,18 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         # Disabling the attachment cache still requires a record for the current exporter.
         self.invoke('--dry-run', VISION_EMBEDDING_CACHE_ENTRIES='0', ok=False, errors=('no prepared core',))
         tagged = self.root / 'tagged core.safetensors'
-        (self.state / 'core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path').write_text(str(tagged) + '\n')
+        (self.state / 'core-dflash2-mxfp8-dspine2-0.8.1-r2-batch-packed-images2.path').write_text(str(tagged) + '\n')
         plan = self.invoke('--dry-run', VISION_EMBEDDING_CACHE_ENTRIES='0')
         self.assertEqual(shlex.split(plan.splitlines()[-1])[2], str(tagged))
+        dari = self.invoke('--dry-run', DFLASH_DRAFTER='dari', VISION_EMBEDDING_CACHE_ENTRIES='0')
+        self.assertEqual(shlex.split(dari.splitlines()[-1])[2], str(self.core))
         for name in previous:
             self.assertEqual((self.state / name).read_text(), str(self.core) + '\n')
 
     def test_one_release_builds_every_exporter_variant_runtime_and_record(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='', PARALLEL='8')
         cases = (
-            ('multi-vision-r2', {}, 'dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2'),
+            ('multi-vision-r2', dict(DFLASH_DRAFTER='dari'), 'dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2'),
             ('multi-vision-drafters-r2', dict(DFLASH_DRAFTER='prexon'),
              'dflash2-mxfp8-prexon-multi-vision8-0.8.1-r2-batch-packed-images2'),
             ('multi-vision-drafters-r2', dict(DFLASH_DRAFTER='prexon-v10'),
@@ -688,15 +715,16 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
     def test_profiles_and_manual_paths_do_not_change_release(self):
         self.env.update(FLARE_BIN='', FLARE_CORE='')
         cases = (
-            ({}, 'core-dflash2-mxfp8-dari-0.8.1-r2.path'),
+            ({}, 'core-dflash2-mxfp8-dspine2-0.8.1-r2.path'),
+            (dict(DFLASH_DRAFTER='dari'), 'core-dflash2-mxfp8-dari-0.8.1-r2.path'),
             (dict(FLARE_PROFILE='mtp'), 'core-0.8.1-r2.path'),
             (dict(FLARE_PROFILE='dflash2'), 'core-dflash2-0.8.1-r2.path'),
             (dict(FLARE_PROFILE='dflash2-head'), 'core-dflash2-head-0.8.1-r2.path'),
             (dict(FLARE_PROFILE='tether-mxfp8'), 'core-tether-mxfp8-0.8.1-r2.path'),
             (dict(QWEN4_TARGET='nvidia'), 'core-nvidia-fp8-dflash2-mxfp8-dari-0.8.1-r2.path'),
             (dict(DFLASH_DRAFTER='agent-v3'), 'core-dflash2-mxfp8-agent-v3-0.8.1-r2.path'),
-            (dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0'), 'core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path'),
-            (dict(PARALLEL='8'), 'core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path'),
+            (dict(PARALLEL='8', VISION_EMBEDDING_CACHE_ENTRIES='0'), 'core-dflash2-mxfp8-dspine2-0.8.1-r2-batch-packed-images2.path'),
+            (dict(PARALLEL='8'), 'core-dflash2-mxfp8-dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path'),
             (dict(FLARE_CORE=str(self.core)), None),
             (dict(FLARE_BIN='/manual/flare'), 'core-dflash2-mxfp8-dari-0.8.1-r2.path'),
             (dict(IGNITION_BIN='/manual/ignition'), 'core-dflash2-mxfp8-dari-0.8.1-r2.path'),
@@ -720,7 +748,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
                     self.assertNotIn('Would run:', explicit)
                 else:
                     self.assertEqual(run[2], f'<core recorded in {self.state / record}>')
-                    self.assertIn(settings.get('IGNITION_BIN', '/exporter-0.8.1-multi-vision-r2/venv/bin/ignition'), explicit)
+                    variant = 'dspine2' if 'dspine2' in record else 'multi-vision'
+                    self.assertIn(settings.get('IGNITION_BIN', f'/exporter-0.8.1-{variant}-r2/venv/bin/ignition'), explicit)
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / 'work').exists())
 
@@ -734,7 +763,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
             (dict(QWEN4_TARGET='qwen'), 'qwen-bf16-dflash2-0.8.1-r2'),
             (dict(QWEN4_TARGET='qwen', PLE_DTYPE='fp8'), 'qwen-fp8-dflash2-0.8.1-r2'),
             (dict(DFLASH_DRAFTER='dari'), 'dflash2-dari-0.8.1-r2'),
-            (dict(FLARE_PROFILE='dflash2-mxfp8'), 'dflash2-mxfp8-dari-0.8.1-r2'),
+            (dict(FLARE_PROFILE='dflash2-mxfp8'), 'dflash2-mxfp8-dspine2-0.8.1-r2'),
+            (dict(FLARE_PROFILE='dflash2-mxfp8', DFLASH_DRAFTER='dari'), 'dflash2-mxfp8-dari-0.8.1-r2'),
             (dict(FLARE_PROFILE='dflash2-mxfp8', QWEN4_EXPERIMENT='sorted-head'), 'dflash2-mxfp8-dari-sorted-head-0.8.1-r2'),
             (dict(PARALLEL='4'), 'dflash2-0.8.1-r2-batch'),
             (dict(PARALLEL='4', PACKED_PREFILL='1'), 'dflash2-0.8.1-r2-batch-packed'),
@@ -825,9 +855,8 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
         self.assertFalse((self.root / 'work').exists())
 
     def test_uncached_newest_release_exports_and_serves_with_its_own_tools(self):
-        # Substitute the network/build step only. With the image cache off, the release
-        # still builds the exporter, the runtime and the kernel cache of the launch.
-        self.configure_prepare()
+        # Turning off the image cache must not change the selected exporter or runtime.
+        self.configure_prepare(managed=True)
         Path(self.env['IGNITION_BIN']).write_text('''#!/bin/sh
 set -eu
 printf 'export\\n' >> "$ACTIVITY"
@@ -843,7 +872,7 @@ printf 'Exported cache entry: %s\\n' "$ENTRY"
 from pathlib import Path
 tools = Path(os.environ["STACK_TOOLS"])
 source, target = {"runtime-0.8.1-vision": ("flare", tools / "flare-0.8.1-vision/flare"),
-                  "exporter-0.8.1-multi-vision-r2": ("ignition", tools / "exporter-0.8.1-multi-vision-r2/venv/bin/ignition"),
+                  "exporter-0.8.1-dspine2-r2": ("ignition", tools / "exporter-0.8.1-dspine2-r2/venv/bin/ignition"),
                   }[sys.argv[1]]
 if not target.exists():
     target.parent.mkdir(parents=True)
@@ -860,7 +889,7 @@ if not target.exists():
         self.assertIn('Hyperflare ready', started)
         self.assertIn('Hyperflare 0.8.1: exporter and runtime (FLARE_VERSION unset)\n', started)
         command = json.loads(self.record.read_text())['command']
-        marker = self.state / 'core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path'
+        marker = self.state / 'core-dflash2-mxfp8-dspine2-0.8.1-r2-batch-packed-images2.path'
         self.assertEqual(command[2], marker.read_text().strip())
         self.assertEqual(command[0], str(self.root / stack.get()['tools_dir'] / RUNTIME_DIR / 'flare'))
         self.assertEqual(command[command.index('--max-concurrency') + 1], '8')
@@ -926,8 +955,8 @@ if not target.exists():
         self.assertEqual(self.record.read_text(), original)
 
     def test_clean_clone_installs_once_and_stops_from_another_shell(self):
-        # Substitute the network/build step only, not the scripts or the serving process.
-        self.configure_prepare()
+        # Use the local checkpoint fixture and toolchain, but run the launcher and serving process.
+        self.configure_prepare(managed=True)
         (self.root / 'tools/toolchain.py').write_text('''import os, shutil, sys
 from pathlib import Path
 assert "HF_TOKEN" not in os.environ
@@ -935,7 +964,7 @@ tools = Path(os.environ["STACK_TOOLS"])
 if sys.argv[1] == "runtime-0.8.1-vision":
     source, target = "flare", tools / "RUNTIME_DIR/flare"
 else:
-    assert sys.argv[1] == "exporter-0.8.1-multi-vision-r2"
+    assert sys.argv[1] == "exporter-0.8.1-dspine2-r2"
     source, target = "ignition", tools / sys.argv[1] / "venv/bin/ignition"
 if not target.exists():
     target.parent.mkdir(parents=True)
@@ -958,7 +987,7 @@ if not target.exists():
         self.addCleanup(self.invoke, stop=True)
         self.assertIn('Hyperflare ready', self.invoke())
         process = self.record.read_bytes()
-        marker = self.state / 'core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path'
+        marker = self.state / 'core-dflash2-mxfp8-dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path'
         command = json.loads(process)['command']
         self.assertEqual(command[2], marker.read_text().strip())
         self.assertEqual(command[command.index('--max-concurrency') + 1], '8')
@@ -1164,7 +1193,7 @@ if not target.exists():
         default_export, default = plan('0')
         wait_export, wait = plan('5000')
         self.assertEqual(default_export, wait_export)
-        self.assertIn('dari-multi-vision8-0.8.1-r2-batch-packed-images2.path', wait[2])
+        self.assertIn('dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path', wait[2])
         self.assertEqual(wait[wait.index('--vision-attachment-cache-entries') + 1], '8')
         self.assertNotEqual(wait[0], default[0])
         self.assertTrue(wait[0].endswith(f"/{stack.runtime('0.8.1', coalesce=True).directory}/flare"))

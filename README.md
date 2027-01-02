@@ -18,17 +18,17 @@ install -m 600 .env.example .env
 ./start.sh
 ```
 
-The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 393,216-token KV budget is shared by all requests. The signed core uses Unbound `dflash2-mxfp8`, the pinned [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9), and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
+The default serves **eight concurrent requests, including up to two image-bearing requests at once**, on `127.0.0.1:8888`. The 393,216-token KV budget is shared by all requests. The signed core uses Unbound v1.4 `dflash2-mxfp8`, the pinned [Tencent DSpine2 drafter](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7), and packed short-text prefill. Use a private cache session to reuse [up to eight image embeddings](#reuse-images-in-a-private-session). [Why two vision slots?](#concurrent-media)
 
 Flare can reuse earlier turns when a client omits prior reasoning. [Running several coding agents?](#concurrent-coding-with-occasional-images) · [Upgrading an existing installation?](#upgrade-an-existing-installation)
 
 Run `./start.sh --dry-run` to preview the plan without installing, downloading, or starting anything. The default converts eligible target projections to MXFP8 during preparation. This can change answers. Set `FLARE_PROFILE=dflash2` to preserve dense target projections, or use `FLARE_PROFILE=mtp` with `PARALLEL=1` to reduce memory use. Neither choice changes the [selected release](#hyperflare-release-selection). Shell variables override `.env`, which overrides the built-in defaults.
 
-**Upgrading?** [Generation r2](BENCHMARKS.md#updated-recipes-and-flashinfer-on-081-r2) changes Recipes and FlashInfer while retaining Hyperflare 0.8.1. Export a new core even if you already use 0.8.1. Keep the previous tools, signed files and trust store together for rollback. Do not rename an old record.
+**Upgrading?** DSpine2 uses a separate signed core. Set `DFLASH_DRAFTER=dari` to keep using a matching Dari core. If you are coming from before [generation r2](BENCHMARKS.md#updated-recipes-and-flashinfer-on-081-r2), re-export even if you already use 0.8.1. Keep the previous tools, signed files and trust store together for rollback. Do not rename an old record.
 
 **What to expect on first use:**
 
-1. The launcher builds `exporter-0.8.1-multi-vision-r2` and `runtime-0.8.1-vision` from the same [Hyperflare 0.8.1 revision, `457614a`](https://github.com/NVIDIA/hyperflare-inference/tree/457614a194095dfdf84c45a8c4ce35e99d798cc6). It applies the [seven runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/tools/flare-0.8.1-vision-<patch set>/flare`. The directory name ends in a digest of the patch set, so a changed set builds a new runtime instead of reusing an older one; you can delete an older `flare-0.8.1-vision*` directory once the new server runs. A stock 0.8.1 binary is not a substitute. Hyperflare now lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
+1. The launcher builds `exporter-0.8.1-dspine2-r2` and `runtime-0.8.1-vision` from the same [Hyperflare 0.8.1 revision, `457614a`](https://github.com/NVIDIA/hyperflare-inference/tree/457614a194095dfdf84c45a8c4ce35e99d798cc6). It applies the [seven runtime patches in the order shown below](#experimental-native-builds) and installs the patched binary at `work/tools/flare-0.8.1-vision-<patch set>/flare`. The directory name ends in a digest of the patch set, so a changed set builds a new runtime instead of reusing an older one; you can delete an older `flare-0.8.1-vision*` directory once the new server runs. A stock 0.8.1 binary is not a substitute. Hyperflare now lets cores exported on a 4 KiB-page host load on a 64 KiB-page kernel such as `7.3.0-*-nvidia-64k`. The [required tool call patch](BENCHMARKS.md#required-qwen-tool-calls-start-at-the-call) makes a reply to `tool_choice: "required"` or a named tool start with the call rather than spend its output budget on prose. If Ubuntu build packages or the CUDA 13 toolkit are missing, the launcher shows the exact APT command. **Nothing runs with sudo unless you say yes in the terminal.** You can decline and have an administrator install the listed packages instead. It uses existing repositories and indexes, not a driver installer. For a nonstandard toolkit, set `CUDA_HOME` in `.env`.
 2. `scripts/prepare.sh` runs automatically. It downloads and verifies the checkpoint and selected drafter, tunes kernels, captures GPU graphs and signs the core. Keep the terminal open. If setup is interrupted, run `./start.sh` again. A failed export does not replace a previous core record.
 3. **Review the fingerprint, publisher and terms in Flare.** Type the displayed namespace only if you agree and trust the key. The launcher never approves it for you. This first run stays attached; a noninteractive launch that needs review stops with instructions instead.
 
@@ -105,9 +105,9 @@ Both clients accept `--cache-session FILE`. In Python, use `Session().conversati
 
 ### Alternative checkpoints and prefill
 
-Keep Unbound + Dari and two image slots as the baseline for concurrent images. Set `DFLASH_DRAFTER` to `kyoko` ([Stage 1](https://huggingface.co/KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2/tree/1713e23628d49b074f8166e4cc693e3bbe422a4a)), `prexon` (v9), `prexon-v10` ([v10](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2/tree/cb57c2e66a0cc67a8f5d843a29c50de777930386)) or `psionic` to use the alternative drafter exporter for Unbound `dflash2-mxfp8`. Each needs its own signed core, with or without the attachment cache. None combines with BF12 or another exporter variant. The [earlier Prexon comparison](BENCHMARKS.md#drafters-hugepages-and-three-upstream-changes) used v9 on patched 0.7.10.
+Leave `DFLASH_DRAFTER` unset for automatic selection. The managed Unbound v1.4 `dflash2-mxfp8` profile with FP8 KV defaults to DSpine2. It reads the target's attention and recurrent state and shares its embedding and head. [The original trial](BENCHMARKS.md#dspine2-drafter-on-hyperflare-december-27) and the [0.8.1 r2 repeats](BENCHMARKS.md#repeating-fixed-and-natural-coding-on-r2) both found a benefit on sustained concurrent coding, not on a cold mix. Set `DFLASH_DRAFTER=dari` for the previous [Dari Agent drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent/tree/3c4b6387b3e90fd0bf0cf4b1fbb0a6ae4d26d8f9).
 
-`DFLASH_DRAFTER=dspine2` selects [Tencent DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/8b1d19b17fe6ca9231eee11a6302c3782d5c97b7) through its own exporter and core. It requires Unbound v1 with `dflash2-mxfp8` and FP8 KV. It reads the target's attention and recurrent state and shares its embedding and head. [The original trial](BENCHMARKS.md#dspine2-drafter-on-hyperflare-december-27) and the [0.8.1 r2 repeats](BENCHMARKS.md#repeating-fixed-and-natural-coding-on-r2) both found a benefit on sustained concurrent coding, not on a cold mix. Dari stays the default.
+Set `DFLASH_DRAFTER` to `kyoko` ([Stage 1](https://huggingface.co/KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2/tree/1713e23628d49b074f8166e4cc693e3bbe422a4a)), `prexon` (v9), `prexon-v10` ([v10](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2/tree/cb57c2e66a0cc67a8f5d843a29c50de777930386)) or `psionic` to use the alternative drafter exporter for Unbound `dflash2-mxfp8`. Each needs its own signed core, with or without the attachment cache. None combines with BF12 or another exporter variant. The [earlier Prexon comparison](BENCHMARKS.md#drafters-hugepages-and-three-upstream-changes) used v9 on patched 0.7.10.
 
 Keep the existing `STATE_DIR` for rollback. Stop serving and remove explicit core, model-name, and executable overrides. Preview one change at a time. Omit `--dry-run` to prepare and serve. Changing only the scheduler policy reuses the signed core. A different target, embedding precision, drafter, or exporter experiment gets a separate record.
 
@@ -115,7 +115,7 @@ Keep the existing `STATE_DIR` for rollback. Stop serving and remove explicit cor
 FLARE_SCHEDULER_POLICY=interactive ./start.sh --dry-run
 DFLASH_DRAFTER=agent-v3 ./start.sh --dry-run
 DFLASH_DRAFTER=prexon ./start.sh --dry-run
-DFLASH_DRAFTER=dspine2 ./start.sh --dry-run
+DFLASH_DRAFTER=dari ./start.sh --dry-run
 QWEN4_TARGET=chiseled ./start.sh --dry-run
 QWEN4_TARGET=swift PLE_DTYPE=fp8 ./start.sh --dry-run
 QWEN4_TARGET=mako-pro PLE_DTYPE=fp8 ./start.sh --dry-run
@@ -199,6 +199,7 @@ The [installer](tools/toolchain.py) builds Ignition and the managed Flare runtim
 - [Qwen4 base](model/patches/hyperflare-qwen4-079-base.patch) and [multi-vision](model/patches/hyperflare-qwen4-079-multi-vision.patch): add Qwen4 scale handling, packed short-text prefill, pinned drafter selection, and the per-attachment vision cache graph. The `multi-vision` exporter also builds uncached cores.
 - [GDN verification](model/patches/hyperflare-qwen4-gdn-verify.patch): supplies real activation and private history buffers for the new FlashInfer tuning choices. Without this change, a cold export can stop at `multi-candidate preparation requires a representative benchmark`. [Qualification fixtures](model/patches/hyperflare-recipes-081-fixtures.patch) apply only to a temporary copy during `model/check-cuda.sh`, never to installed inference code.
 - [BF12+CSR target head](model/patches/hyperflare-qwen4-079-bf12-head.patch): connects `--target-head-quantization bf12` to the [shared implementation in Recipes](https://github.com/local-inference-lab/hyperflare-blackwell-recipes/pull/552). The exporter is `exporter-0.8.1-bf12-r2`.
+- [DSpine2](model/patches/hyperflare-qwen4-dspine2.patch): adds the shared-head drafter to the multi-vision stack for `exporter-0.8.1-dspine2-r2`.
 - [Kyoko, Prexon and Psionic drafters](model/patches/hyperflare-qwen4-079-drafters.patch): pins the alternative weights for `exporter-0.8.1-multi-vision-drafters-r2`. Dari uses `exporter-0.8.1-multi-vision-r2`.
 - [BF16 layout](model/patches/hyperflare-qwen4-native.patch) (fused BF16 routed experts and BF16 n-gram tables), [Eidonix hybrid experts](model/patches/hyperflare-qwen4-hybrid-experts.patch), and [Agent-Merge](model/patches/hyperflare-qwen4-agent-merge.patch) select the `native`, `hybrid-experts`, and `agent-merge` exporters, respectively. The `agent-merge` stack includes the BF16 layout patch.
 - [Four-bit target KV](model/patches/hyperflare-qwen4-nvfp4-kv.patch), [GDN replay](model/patches/hyperflare-qwen4-replay.patch), [sorted head](model/patches/hyperflare-qwen4-sorted-head.patch), [compact verification](model/patches/hyperflare-qwen4-compact-verify.patch), and [hybrid](model/patches/hyperflare-qwen4-hybrid-draft.patch) or [adaptive draft](model/patches/hyperflare-qwen4-adaptive-draft.patch) each use a separate exporter stack. The adaptive stack includes the hybrid patch.
@@ -215,6 +216,8 @@ Set `FLARE_CORE` in `.env` to the absolute primary `.safetensors` path of a sing
 
 **Re-export once for generation `r2`, even from an earlier 0.8.1 installation.** The new Recipes and FlashInfer pins affect the compiled graph, not the runtime version. `./start.sh --dry-run` shows the new exporter under `work/tools/` and the new core record. The launcher does not adopt an older record or reuse its tuning directory. Keep the old tools and signed files together for rollback. Don’t rename a record or move a virtual environment; its paths are absolute.
 
+**Already on r2?** A matching DSpine2 core is reused. If you have only a Dari core, set `DFLASH_DRAFTER=dari` to keep it or leave the drafter unset to switch. With `PREPARE=0`, run `scripts/prepare.sh` once with the server stopped to create the missing DSpine2 core. An explicit drafter in the shell or `.env` still takes precedence over the default.
+
 `requirements/uv.lock` pins patched Transformers, Hugging Face Hub and Tokenizers releases. Preparation compares the Transformers version of the Python interpreter beside Ignition, including a custom `IGNITION_BIN`, with that lock. It stops on any mismatch, such as the vulnerable 5.23.0, before downloading or converting model files. If the dependency lock or installed version is stale, stop the server, move the affected `exporter-…` symlink aside and retry `scripts/prepare.sh` with downloads enabled. [Qualify new exports on the GPU](#manual-gb10-gate-for-pin-changes) before replacing a working deployment.
 
 ## Images, video and PDFs
@@ -226,7 +229,7 @@ On Linux with `libseccomp.so.2` (Ubuntu: `libseccomp2`), install the pinned CPU 
 With Flare running:
 
 ```bash
-uv=work/tools/exporter-0.8.1-multi-vision-r2/uv/uv
+uv=work/tools/exporter-0.8.1-dspine2-r2/uv/uv
 "$uv" venv --python 3.12 work/media
 "$uv" pip install --python work/media/bin/python --only-binary :all: --require-hashes -r requirements/media.txt
 py=work/media/bin/python
@@ -331,7 +334,7 @@ scripts/prepare.sh
 ./start.sh --foreground
 ```
 
-`dflash2` and `dflash2-head` use [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) by default. `dflash2-mxfp8` uses Dari Agent with FP8 KV. Managed preparation downloads the drafter into `$HF_CACHE/hub`. A custom `IGNITION_BIN` uses its own `paths.hub_cache`. DFlash2 profiles use seven draft positions, MXFP8 draft projections, and an NVFP4 draft head. Flare schedules speculative verification. `dflash2-head` converts only the **target** vocabulary projection to MXFP8. `dflash2-mxfp8` converts all eligible target projections, including that head. The source checkpoint stays unchanged, but target conversion can change answers.
+`dflash2` and `dflash2-head` use [RadixArk DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) by default. Managed Unbound v1.4 `dflash2-mxfp8` uses DSpine2 with FP8 KV, including on one lane. Both methods use seven draft positions. DSpine2 shares the target head; DFlash2 uses MXFP8 draft projections and a separate NVFP4 draft head. Managed preparation downloads the drafter into `$HF_CACHE/hub`. A custom `IGNITION_BIN` uses its own `paths.hub_cache`. `dflash2-head` converts only the **target** vocabulary projection to MXFP8. `dflash2-mxfp8` converts all eligible target projections, including that head. The source checkpoint stays unchanged, but target conversion can change answers.
 
 To test an alternative, stop the server and change **one** export setting in `.env`, then run `./start.sh --dry-run` to see the planned core and `./start.sh` to prepare it. Leave `FLARE_CORE` unset. Changing the drafter, target profile, chunk size or deterministic reduction mode selects a separate core. Restore the previous settings to select the previous core. A custom exporter must already include the patches for the chosen options. Every export passes `--no-gpu-kv-codec`, so a custom `IGNITION_BIN` also needs the [GPU KV codec switch](patches/hyperflare-no-gpu-kv-codec.patch). Check [measured results and model terms](BENCHMARKS.md#gb10-optimization-trials) before switching.
 
@@ -359,7 +362,7 @@ scripts/prepare.sh
 
 You can serve fewer active lanes than the prepared batch capacity, for example `./start.sh --parallel 4`. To increase capacity beyond that export, stop and prepare again with the larger `PARALLEL` value.
 
-The default record is `$STATE_DIR/core-dflash2-mxfp8-dari-multi-vision8-0.8.1-r2-batch-packed-images2.path`. With `VISION_EMBEDDING_CACHE_ENTRIES=0` the batch record is `$STATE_DIR/core-dflash2-mxfp8-dari-0.8.1-r2-batch-packed-images2.path`. `--parallel 1` selects `$STATE_DIR/core-dflash2-mxfp8-dari-0.8.1-r2.path` without the automatic attachment cache, packed prefill, or a batch vision buffer. Every record includes the release and exporter generation. The default exporter tunes kernels in `$STATE_DIR/kernels-081-multi-vision-r2`, with or without the attachment cache. Set `PREPARE=0` to fail rather than export a missing core automatically.
+The default record is `$STATE_DIR/core-dflash2-mxfp8-dspine2-multi-vision8-0.8.1-r2-batch-packed-images2.path`. With `VISION_EMBEDDING_CACHE_ENTRIES=0` the batch record is `$STATE_DIR/core-dflash2-mxfp8-dspine2-0.8.1-r2-batch-packed-images2.path`. `--parallel 1` selects `$STATE_DIR/core-dflash2-mxfp8-dspine2-0.8.1-r2.path` without the automatic attachment cache, packed prefill, or a batch vision buffer. Every record includes the release and exporter generation. The default exporter tunes kernels in `$STATE_DIR/kernels-081-multi-vision-r2`, with or without the attachment cache. Set `PREPARE=0` to fail rather than export a missing core automatically.
 
 For independent short text requests, set `PACKED_PREFILL=1` when preparing a batch core. The [0.7.5 packed-prefill trials](BENCHMARKS.md#packed-short-text) cover the queueing, quality, and latency tradeoffs. An explicit `PACKED_PREFILL=1` requires at least two lanes.
 
@@ -372,7 +375,7 @@ SCHEDULER_COST_CACHE=0
 FLARE_PROFILE=dflash2-mxfp8
 PARALLEL=8
 DFLASH_IMAGE_SLOTS=2
-DFLASH_DRAFTER=dari
+DFLASH_DRAFTER=dspine2
 PACKED_PREFILL=1
 VISION_MULTI_IMAGE=1
 VISION_EMBEDDING_CACHE_ENTRIES=8
@@ -383,17 +386,19 @@ The [combined eight-lane results](BENCHMARKS.md#combined-eight-lane-results) use
 
 ### Concurrent coding with occasional images
 
-For long-running coding sessions on the same trusted project, start with **DSpine2, eight lanes and two vision slots**. The [fixed-work replay](BENCHMARKS.md#fixed-agentperf-coding-traces-with-intermittent-vision-r2) ran fastest with DSpine2 for both seven coding clients plus one image client and six plus two. With one image client, Dari answered the image pairs sooner at p95. Keep Dari for general use, or compare `prexon-v10` for short, unrelated requests.
+The default is **DSpine2, eight lanes and two vision slots**. The [fixed-work replay](BENCHMARKS.md#fixed-agentperf-coding-traces-with-intermittent-vision-r2) ran fastest with DSpine2 for both seven coding clients plus one image client and six plus two. With one image client, Dari answered the image pairs sooner at p95. For short, unrelated requests, compare `dari` and `prexon-v10`.
 
-From the default profile, preview this combination with the server stopped:
+If simultaneous requests start with the same long message in [one private cache scope](#multiple-answers-to-one-prompt), try prefix waiting. Preview it with the server stopped:
 
 ```bash
-DFLASH_DRAFTER=dspine2 PREFIX_COALESCE_MS=5000 ./start.sh --dry-run
+PREFIX_COALESCE_MS=5000 ./start.sh --dry-run
 ```
 
-Remove `--dry-run` to start. DSpine2 needs a separate signed core. If your installation has `PREPARE=0` and that core is missing, prepare it first with `DFLASH_DRAFTER=dspine2 scripts/prepare.sh`. The wait setting changes only the runtime. **Leave waiting off for independent clients.** It helps simultaneous requests that start with the same long message in [one private cache scope](#multiple-answers-to-one-prompt). Never combine users' or projects' scopes to get more hits.
+Remove `--dry-run` to start. The wait setting changes only the runtime. **Leave waiting off for independent clients.** Never combine users' or projects' scopes to get more hits.
 
 For [small, automatically checked repairs](BENCHMARKS.md#shorter-thinking-budget-in-a-shared-workspace), try `--effort high --thinking-budget 64 --max-tokens 1089` on the plain client. This sets a per-turn reasoning cap, not a recommendation to squeeze general coding work into 64 tokens. Compare 128 with `--max-tokens 1153` to keep the answer allowance unchanged. [Longer answers need more room](BENCHMARKS.md#serial-task-quality-and-answer-headroom-r2).
+
+Keep `FLARE_SCHEDULER_POLICY=balanced` for multiple active agents. `interactive` can get the first token to a new caller sooner, but [the other streams paused more often](BENCHMARKS.md#cold-requests-arriving-while-four-clients-stream). Use the 4,096-token prefill chunk unless long reads dominate. At [8,192](BENCHMARKS.md#4096-versus-8192-prefill-matched-eight-lanes), explicitly set `VISION_MULTI_IMAGE=1 VISION_EMBEDDING_CACHE_ENTRIES=8` for both export and serving to retain the scoped cache.
 
 
 ### Faster follow-ups on long conversations
@@ -507,7 +512,7 @@ For edits that reproduce most of a block, put the **current source excerpt** clo
 
 A vision slot is one **request** containing images, not one frame or page. The default reserves two slots, so additional image-bearing requests queue. The [0.7.5 two-slot comparison](BENCHMARKS.md#two-vision-slots-matched-to-the-previous-mixed-release-run) predates the automatic attachment cache. The [slot trials](BENCHMARKS.md#replication-and-capacity-choice) found that more slots did not reliably improve mixed workloads.
 
-For mostly text traffic, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a different batch export; use the same settings for preparation and launch. The slot count does not speed up a single request with multiple pictures.
+If only one image request should run at a time, set `DFLASH_IMAGE_SLOTS=1`. Changing slots requires a different batch export; use the same settings for preparation and launch. More slots do not speed up a single request with multiple pictures. The [concurrent coding tests](#concurrent-coding-with-occasional-images) kept two slots even when only one client sent images.
 
 ## Benchmarks: Hyperflare vs TensorFold
 
@@ -669,7 +674,7 @@ Flags override exported variables, which override literal `.env` entries. Paths 
 | `FLARE_PUBLISHER_KEYS` | Optional public publisher profile for `flare inspect` and `flare run`. |
 | `FLARE_TRUST_STORE` | Defaults to `$STATE_DIR/trust.toml` for the managed runtime, Flare's account default for a custom `FLARE_BIN`. Does not grant new approvals. |
 | `FLARE_PROFILE` | `dflash2-mxfp8` (default, all eligible target projections), `mtp` (lower memory), `dflash2` (original target precision), `dflash2-head` (MXFP8 target head only), or `tether-mxfp8` (experimental Tether). |
-| `DFLASH_DRAFTER` | `dari` for `dflash2-mxfp8` with FP8 KV, `radixark` otherwise. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy`, and `incoai`. `kyoko`, `prexon`, `prexon-v10` and `psionic` require Unbound `dflash2-mxfp8` and their own exporter variant. They support the attachment cache but not BF12. `dspine2` requires Unbound v1 `dflash2-mxfp8` with FP8 KV and its own exporter. Changing drafters requires a separate export. |
+| `DFLASH_DRAFTER` | `dspine2` for standard managed Unbound v1.4 `dflash2-mxfp8` with FP8 KV. Other targets and incompatible exporter variants keep `dari` on that profile with FP8 KV. Other DFlash2 profiles and four-bit KV default to `radixark`. Alternatives: `agent-v1`, `agent-v2`, `agent-v3`, `agent-merge`, `quant-mind`, `blackwellboy`, and `incoai`. `kyoko`, `prexon`, `prexon-v10` and `psionic` require Unbound `dflash2-mxfp8` and their own exporter variant. They support the attachment cache but not BF12. Changing drafters requires a separate export. |
 | `DFLASH_HYBRID`, `DFLASH_CUTOFF_MODEL` | `off`, `copy`, `learned` or `both`. The last two require calibrated numeric coefficients. Each fit and mode selects its own signed export. |
 | `FLARE_QWEN4_DRAFT_TRACE` | Unset by default. Use a unique 1–64 character run ID (letters, digits, `.`, `-`, `_`) on a private calibration process. Requires the [hybrid runtime](#experimental-native-builds) and a dedicated trace export. |
 | `FLARE_QWEN4_GDN_REPLAY` | `0` by default. `1` selects the [experimental deferred-update graph](BENCHMARKS.md#recurrent-state-isolated-gpu-comparison). |
@@ -811,7 +816,7 @@ python3 -m pip install --target work/test-deps --only-binary=:all: 'pytest==9.2.
 PYTHONPATH="$PWD/work/test-deps" model/check-cuda.sh
 ```
 
-For the optional DSpine2 exporter, use the pinned `--draft-checkpoint` directory from `DFLASH_DRAFTER=dspine2 ./start.sh --dry-run`. Set `FLARE_DSPINE2_SNAPSHOT` for this test only. Without it, the three checkpoint tests skip. The interpreter exercises CPU tensors; the separate compiler test lowers the proposal and endpoint writes for SM121. Neither replaces serving the signed core.
+For the DSpine2 tests, use the pinned `--draft-checkpoint` directory from `DRY_RUN=1 scripts/prepare.sh` with the default profile. Set `FLARE_DSPINE2_SNAPSHOT` for this test only. Without it, the three checkpoint tests skip. The interpreter exercises CPU tensors; the separate compiler test lowers the proposal and endpoint writes for SM121. Neither replaces serving the signed core.
 
 ```bash
 dsp="$PWD/work/tools/exporter-0.8.1-dspine2-r2"

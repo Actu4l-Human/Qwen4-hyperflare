@@ -8,7 +8,9 @@ Sections recorded on Hyperflare 0.7.5 through 0.7.10 keep their original command
 
 Use **0.8.1 r2**: [Flare and Ignition `457614a1`, Recipes `4e9beaa9`, FlashInfer `2aedcc95`](#updated-recipes-and-flashinfer-on-081-r2). The [original release table](#release-and-cpu-gates) below describes **before** the two dependency updates. Old 0.8.1 records are not r2 records. The [managed launcher check](#managed-launcher-verification-three-retained-r2-cores) used the actual checkout, runtime and signed cores, not just dry runs.
 
-For sustained coding with occasional pictures, use Unbound v1.4, `dflash2-mxfp8`, **DSpine2**, eight concurrent requests, two image slots, eight scoped attachment entries, 4,096-token prefill, FP8 KV and balanced scheduling. Leave pair packing off for individual images. Keep Dari as the general default: DSpine2 led [sustained fixed coding under both image loads](#fixed-agentperf-coding-traces-with-intermittent-vision-r2), not every correctness or latency test. The [cold-mix and natural-stop repeats](#repeating-fixed-and-natural-coding-on-r2) and [controlled 7+1 repairs](#graded-71-workspace-comparison-r2) show where Prexon v10 is competitive.
+The default is now Unbound v1.4, `dflash2-mxfp8`, **DSpine2**, eight concurrent requests, two image slots, eight scoped attachment entries, 4,096-token prefill, FP8 KV and balanced scheduling. Leave pair packing off for individual images. DSpine2 led [sustained fixed coding under both image loads](#fixed-agentperf-coding-traces-with-intermittent-vision-r2), not every correctness or latency test. The [cold-mix and natural-stop repeats](#repeating-fixed-and-natural-coding-on-r2) and [controlled 7+1 repairs](#graded-71-workspace-comparison-r2) show where Prexon v10 is competitive.
+
+The runs below predate the default change. Set `DFLASH_DRAFTER=dari` to reproduce the previous Unbound r2 baseline.
 
 With an existing approved r2 core, use a **trusted loopback server** to reproduce the shared-workspace setup:
 
@@ -997,7 +999,7 @@ The fixed-rate **paired** changes for eviction off were +5.76%, +2.86%, −4.92%
 
 **Repeated failure panel.** Replayed seed 61937 twice per arm, same 84 short no-thinking repairs plus 24 image replies. Including each first visit, six arms, no failed requests or meter errors. Do not add these repeated seeds to the different-seed grade panel.
 
-| Arm | Solves out of 84 by visit | Correct/min [range] | Images / 72 | Non-incorrect limits or invalid calls |
+| Arm | Solves out of 84 by visit | Correct/min [range] | Images / 72 | Limits or invalid calls |
 |---|---|---:|---:|---|
 | Full fixed control | 59, 57, 59 | 106.67 [102.63–114.83] | 72 | None |
 | Excluded shifted gate | 57, 60, 60 | 94.68 [83.75–107.87] | 72 | One original truncation |
@@ -1007,6 +1009,24 @@ The fixed-rate **paired** changes for eviction off were +5.76%, +2.86%, −4.92%
 | QSA #240 | 63, 58, 61 | 107.55 [101.72–116.69] | 72 | None |
 
 The identical rotate job passed on both reruns of both gate versions and on all three full-control visits. The original color miss on the corrected gate did not recur. The second eviction rerun missed one color. The selector's separate 61938 truncation was checked on another matched pair: both solved 60/84 with 24 incorrect and 24/24 image replies (control 107.79/min, candidate 95.66/min), no truncations.
+
+**Graded opt-out comparison.** Three matched seeds per setting, one image client, seven short repair loops per wave. 252 jobs per cell. Across 324 waves no transport, dispatch or meter errors. One invalid tool call (corrected gate off, reported above), all other unsolved jobs incorrect. No truncations in these three qualified arms. All four image misses were on the second question. The earlier same-seed stress includes the first off sample, so do not add it to these denominators.
+
+| Variant / effort | Solved | Correct/min [range] | Repair / image pair p95 s | Image replies / 72 | Gains / losses vs control |
+|---|---:|---:|---:|---:|---:|
+| Control off | 181 | 106.86 [98.34–114.83] | 3.00 / 2.30 | 72 | — |
+| Eviction off / off | 175 | 105.02 [95.80–115.76] | 2.99 / 2.50 | 72 | 26 / 32 |
+| Fused / off | 173 | 104.42 [97.24–113.49] | 2.92 / 2.30 | 71 | 29 / 37 |
+| Control 64 | 229 | 88.17 [86.09–90.32] | 4.68 / 2.09 | 72 | — |
+| Eviction off / 64 | 234 | 90.43 [87.11–95.35] | 4.61 / 2.24 | 72 | 18 / 13 |
+| Fused / 64 | 226 | 85.66 [82.73–88.47] | 4.75 / 2.21 | 71 | 16 / 19 |
+| Control 128 | 227 | 77.11 [73.39–82.95] | 5.31 / 3.35 | 71 | — |
+| Eviction off / 128 | 231 | 76.79 [76.33–77.31] | 5.43 / 3.82 | 71 | 23 / 19 |
+| Fused / 128 | 237 | 78.55 [75.32–82.25] | 5.63 / 3.72 | 72 | 22 / 12 |
+
+Neither opt-out improved pooled correct/min consistently. A slower component can still see faster end-to-end samples as answers change, and the clearest fused component gain did not carry through the high/64 workload. Leave both upstream defaults in place.
+
+**Remaining color rechecks in the gate study.** Replayed all 84 jobs and 24 image answers per affected seed/setting, matching request identities, sampling, signed path, runtime and startup flags. The high/64 61939 gate and control solved 79 and 74, with 22 and 24 exact images. At high/128 61939 the eviction opt-out and control solved 76 and 73 with both 24/24 images. At high/128 61938, control, eviction opt-out and gate solved 78, 75 and 78 with 23, 24 and 24 exact images. No original image miss recurred on the identical input. Three other color misses occurred. No transport, dispatch, meter, limit or invalid-call failures. These repeats were not used to raise the initial grades.
 
 #### Managed launcher verification, three retained r2 cores
 
@@ -1063,6 +1083,30 @@ For the mixed fixed traces, the launcher used the actual FP4 model ID. Compared 
 **Same-day short-loop control, graded over the three different seeds.** Fresh Unbound 4K vs FP4: off 179 → 174 solves, 106.70 [102.58–108.81] → 71.77/min, slower on FP4 in all three visits. Unbound had 71 wrong, two tool limits (both round-away), no token or turn limits, and 16,043 output tokens vs FP4's 25,037. At high/64 FP4 ran 1.6% faster on pooled correct/min, gaining 18 but losing 28 cases. At high/128 both spent about 181 s but FP4 gained 12 and lost 21. Each arm had 216/216 exact image replies. Compared with this independently tuned control, FP4 again solved fewer tasks at all three settings.
 
 **The limit pattern persisted at both other seeds.** Replayed the full 61938 and 61939 off jobs once on FP4 and the same-day 4K Unbound control. Checked exact commands and job identities against the first trials. 61938: FP4 58/84 (78.10/min), 19 wrong, five turn and two tool limits; Unbound 56/84 (85.39/min), 27 wrong and one tool limit. 61939: FP4 61/84 (91.85/min), 19 wrong, one turn and three tool limits; Unbound 62/84 (98.55/min), 22 wrong. All 96 image answers exact, no request, dispatch or meter errors. Four FP4 jobs repeated the identical original limit type; across both rechecks **11 FP4 limits vs one Unbound limit**. Kept the caps and did not retry within any measured visit.
+
+**Final model comparison, three visits per arm.** The two targets and the two chunk sizes used the same January 1 export cohort. The replays continued into January 2. Used actual served model IDs and matched the eight tasks, trace revision, 168 prompt lengths and exact requested and completed output counts per seed. Verified 90/90 cold input fingerprints per visit, identical sampling metadata, and every required/automatic call and edit input hash. No skipped turns, HTTP errors or meter failures. No returned tools were executed.
+
+| Metric, medians [range] unless counted | 4K Unbound | 8K Unbound | FP4-Local |
+|---|---:|---:|---:|
+| Eight fixed clients, coding tok/s | 208.03 [184.54–212.95] | 200.40 [186.44–212.80] | 221.99 [201.74–222.34] |
+| Eight fixed, visible p95 s | 5.71 | 5.86 | 6.00 |
+| Longest natural stream s | 94.61 [94.33–95.17] | 95.57 [95.07–96.37] | 87.48 [82.69–90.87] |
+| Natural output tokens | 13,633 | 13,653 | 13,377 |
+| Repeated cold mix tok/s | 263.64 [261.48–264.94] | 261.05 [253.93–263.55] | 306.47 [302.60–307.27] |
+| Cold exact / 180 | 145 | 143 | 139 |
+| Initial tools required / auto, each of 48 | 48 / 47 | 48 / 48 | 48 / 48 |
+| Edit replays required / auto, each of 48 | 20 / 17 | 15 / 12 | **8 / 8** |
+
+The fresh 4K arm missed the automatic tool choice on case 11 of visit three. The initial +15.31% fixed coding gain from 8K reversed on the other two seeds (−5.90%, −10.38%). Relative to 4K, FP4's fixed coding rate changed +20.49%, −5.26%, +6.71%. All three arms did the same work on the fixed trace, **not** in the natural or cold panels.
+
+**With actual image sessions**, three visits for each target at each load. Every visit kept the same 30,883 coding tokens and 168 turns; active client intersection at least 11.86 s. Median coding rate [range] counts all elapsed client time. Each image pair received a real encode and an in-scope replay.
+
+| Coding + image clients | 4K Unbound tok/s | FP4-Local tok/s | Unbound → FP4 images | Visible / pair p95, s, Unbound → FP4 |
+|---|---:|---:|---:|---:|
+| 7+1 | 186.37 [184.23–201.75] | 207.62 [201.13–211.07] | 71 → 72 / 72 | 5.66 / 4.80 → 5.60 / 4.65 |
+| 6+2 | 188.35 [182.47–193.43] | 200.59 [198.29–208.37] | 140 → 144 / 144 | 4.85 / 4.70 → 5.37 / 4.56 |
+
+For the shared high/128 7+1 **graded** panel with waiting, FP4 solved 231/252 at 66.58/min [65.83–67.82] vs the fresh Unbound's 235/252 at 61.26 [59.04–64.83], both with 72/72 images. It gained 12 solves, lost 16 and was faster all three visits (+8.68%, paired whole-visit range 2.00–12.68%). No limits or request errors. Faster long outputs and smaller files are real advantages, but FP4 changed the target, missed many more exact edits, and repeatedly exhausted tool budgets. **Do not replace Unbound or add FP4-Local as a managed optimization.**
 
 #### 4,096 versus 8,192 prefill, matched eight lanes
 
@@ -1230,6 +1274,35 @@ Do not infer that every generated answer is preserved from isolated kernel bit m
 | Same-day Unbound → FP4-Local | 11 | 82 | 45 | 0.05880 / 0.09791 | 1.337 |
 
 The default's same-core repeat measured 0.720 nats in the last column. FP4's different checkpoint, table and target preparation all change the distribution. Do not label its fast decode a bit-preserving substitution. The other two signed drafters use the same target as Dari but different execution graphs and their own tuning.
+
+#### Final managed check and storage
+
+After retiring nonselected builds, re-ran the recommended managed profile on loopback with no manual core or executable paths. The checkout's 0.8.1 runtime `ec214ab0871b…` loaded the approved DSpine2 r2 marker. The GB10 was idle at launch (0% utilization, 45.68 °C, driver 620.73.04). Passed streamed arithmetic, image colors and image token usage. Restart replaced the old PID, and the new server stayed alive through all 12 waves of `proof-post-cleanup-best`.
+
+To repeat **with the signed core and runtime already installed**, use a dedicated idle machine with the normal server stopped. Run this in a separate shell so the loopback-only benchmark settings do not persist. The harness does not send credentials. Never expose this test listener to the network. Match the same private `STATE_DIR` on launch and shutdown and use a new receipt filename for each trial.
+
+```bash
+export HOST=127.0.0.1 PORT=8888 FLARE_VERSION=0.8.1 PREPARE=0 HF_HUB_OFFLINE=1
+export FLARE_PROFILE=dflash2-mxfp8 DFLASH_DRAFTER=dspine2 PARALLEL=8 DFLASH_IMAGE_SLOTS=2
+export FLARE_SCHEDULER_POLICY=balanced SCHEDULER_COST_CACHE=0 PREFIX_COALESCE_MS=5000
+export VISION_MULTI_IMAGE=1 VISION_EMBEDDING_CACHE_ENTRIES=8 FLARE_VISION_PACK_PAIRS=0
+export PREFIX_CACHE_DISK_GIB=0 API_URL=http://127.0.0.1:8888
+export FLARE_API_KEY_FILE='' FLARE_BIN='' IGNITION_BIN='' FLARE_CORE=''
+unset API_KEY
+./start.sh --dry-run
+./start.sh
+python3 -B tools/client.py --stream --max-tokens 128 'What is 27 times 31?'
+work/media/bin/python -B tools/visioncheck.py
+work/media/bin/python -B tools/visioncheck.py --tokens
+./start.sh restart
+python3 -B model/tools/bench_parallel_repair.py --workspace shared --calibrate \
+  --images 1 --seed 61964 --effort high --thinking-budget 64 --receipt work/verify-shared-61964.json
+./stop.sh
+```
+
+Fresh seed 61964: **75/84 correct repairs in 70.05 s (64.24 correct/min)**, nine wrong, 24/24 exact image replies. No transport, dispatch, meter, tool/turn limit or truncation errors. Repair / image-pair p95 6.31 / 2.97 s, 161,659 physical prefill tokens. All eight clients overlapped for at least 2.60 s each wave. Calibration 6.88 s excluded. Stopped cleanly; no listener or GPU process remained. This is a post-cleanup check, not another independent tuning selection. At the time, the operator's original settings still previewed the protected Dari default.
+
+**Storage.** The r2 trial workspace retired 16 temporary signed exports, including single-lane validation artifacts, unselected alternative targets, duplicate controls and rejected experiments. Measured +721,773,383,680 bytes over their individual cleanup intervals. Removed private generated forwards, compiler caches and duplicate runtime copies after checking the approved binaries. Preserved 21 preparation ledgers across retired arms, benchmark records, private experiment deltas, the old rollback artifacts and all three approved r2 serving profiles. No raw Hub snapshots or operator credentials were edited. Approximately **960 GiB free** after the final launch; do not treat the sum of separate recovery intervals as a net change over the entire study.
 
 ## Hyperflare 0.8.0: concurrent coding with vision
 
