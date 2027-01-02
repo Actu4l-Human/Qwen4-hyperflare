@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Prompt lengths around the engine's chunk edges: every length is answered, with and without drafts.
 
-Usage: tools/lengthcheck.py [--edges 64,128,256,2052,3072,8192,16384] [--width 1]
-API_URL / PORT / MODEL / API_KEY as in client.py. Greedy, thinking off, a reply of a few tokens.
+Usage: tools/lengthcheck.py [--native] [--edges 64,128,256,2052,3072,8192,16384] [--width 1]
+API_URL / PORT / MODEL / API_KEY as in client.py. Thinking off, a reply of a few tokens.
+On native Flare, --native requires exactly OK in both JSON and streaming replies with correct uncached prompt counts.
+It does not compare token hashes or draft modes. Use --edges to select the deployed core's actual boundaries.
 
 For each edge E and each prompt length from E-width to E+width (exact token counts, measured with the server's
 /tokenize), the prompt "Reply with exactly OK and nothing else." padded with a repeated word is sent twice: as the
@@ -23,6 +25,7 @@ Another recipe's prefill bug answered junk only for prompts of 145 to 191 tokens
 Exit 0 all pass, 1 any fails, 2 could not run, 3 nothing failed but drafting on and off was not confirmed everywhere.
 """
 import argparse
+import secrets
 import sys
 
 sys.dont_write_bytecode = True
@@ -53,11 +56,15 @@ def ask(text: str, **extra):
         return None, str(exc)
 
 
-def judge(n: int, text: str):
-    """(code, why) for prompt length n: PASS; FAIL with why; or UNCHECKED with why when both replies are fine and
-    agree but the server did not show that one ran with drafts and the other without, or gave no token hashes."""
+def judge(n: int, text: str, *, native=False):
+    """Check both native response formats or, on servers exposing token hashes, paired draft modes."""
+    variants = (("drafted", {}), ("draft-off", {"draft": False}))
+    if native:
+        sampling = dict(temperature=0.7, top_p=0.95, top_k=20, seed=4321)
+        variants = (("JSON", dict(sampling, cache_salt=secrets.token_hex(16))),
+                    ("SSE", dict(sampling, stream=True, cache_salt=secrets.token_hex(16))))
     replies = {}
-    for label, extra in (("drafted", {}), ("draft-off", {"draft": False})):
+    for label, extra in variants:
         r, why = ask(text, **extra)
         if why:
             return client.FAIL, f"{label}: {why}"
@@ -70,7 +77,15 @@ def judge(n: int, text: str):
             return client.FAIL, f"{label}: one piece of text repeated: {body[:40]!r}"
         if r.finish_reason != "stop":
             return client.FAIL, f"{label}: finish {r.finish_reason!r}, not 'stop': {body[:40]!r}"
+        if native and (body != "OK" or r.tool_calls or r.reasoning.strip()):
+            return client.FAIL, f"{label}: expected only OK"
+        if native and r.cached_tokens is not None and r.cached_tokens != 0:
+            return client.FAIL, f"{label}: expected an uncached prompt, got {r.cached_tokens} cached tokens"
         replies[label] = r
+    if native:
+        if any(r.cached_tokens is None for r in replies.values()):
+            return client.UNCHECKED, "missing cached-token count"
+        return client.PASS, None
     a, b = replies["drafted"], replies["draft-off"]
     if a.content != b.content or (a.token_sha and b.token_sha and a.token_sha != b.token_sha):
         return client.FAIL, (f"the drafted reply {a.content.strip()[:30]!r} differs from the draft-off reply "
@@ -92,6 +107,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--edges", default=",".join(map(str, EDGES)), help="prompt lengths to straddle, in tokens")
     p.add_argument("--width", type=int, default=1, help="lengths checked on each side of an edge (default 1)")
+    p.add_argument("--native", action="store_true", help="require OK in both JSON and SSE instead of draft-mode parity")
     a = p.parse_args()
     try:
         edges = sorted({int(e) for e in a.edges.split(",")})
@@ -110,7 +126,7 @@ def main() -> int:
         text = ASK + PAD * (n - base)
         if count(text) != n:
             raise client.ApiError(f"could not build a prompt of exactly {n} tokens")
-        code, why = judge(n, text)
+        code, why = judge(n, text, native=a.native)
         if code == client.FAIL:
             failed += 1
             print(f"FAIL {n} prompt tokens: {why}", flush=True)
@@ -124,8 +140,8 @@ def main() -> int:
     if unchecked:
         print(f"lengthcheck: UNCHECKED: insufficient evidence at {unchecked} of {len(lengths)} prompt lengths", flush=True)
         return client.UNCHECKED
-    print(f"lengthcheck: PASS: {len(lengths)} prompt lengths around {', '.join(map(str, edges))}, drafted and draft-off",
-          flush=True)
+    modes = "uncached JSON and SSE" if a.native else "drafted and draft-off"
+    print(f"lengthcheck: PASS: {len(lengths)} prompt lengths around {', '.join(map(str, edges))}, {modes}", flush=True)
     return client.PASS
 
 

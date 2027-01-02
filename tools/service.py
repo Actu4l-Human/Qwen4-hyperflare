@@ -32,7 +32,6 @@ from stack import LaunchError
 
 _COST_CACHE_FLAG = '--no-scheduler-cost-cache'
 _POLICY_FLAG = '--scheduler-policy'
-_COALESCE_FLAG = '--scheduler-prefix-coalesce-max-wait-ms'
 # Serving flags that Flare dropped in 0.7.7. A binary that still lists them is older than any pinned release.
 _RETIRED_FLAGS = (b'--mtp-adaptive-verification-alpha', b'--mtp-max-verification-token-budget')
 
@@ -93,11 +92,13 @@ def options():
     args.coalesce = env.get('PREFIX_COALESCE_MS', '0')
     if args.coalesce != '0':
         number(args.coalesce, 'PREFIX_COALESCE_MS', 15000)
-        if args.managed or args.parallel == 1:
-            raise LaunchError('PREFIX_COALESCE_MS requires a coalescing-capable FLARE_BIN and PARALLEL >= 2')
-    # The patched source build of the selected release.
-    args.runtime_component = stack.runtime_component(args.version)
-    args.binary = env.get('FLARE_BIN') or str(Path(env['STACK_TOOLS']) / stack.runtime_dir(args.version) / 'flare')
+        if args.parallel == 1:
+            raise LaunchError('PREFIX_COALESCE_MS requires PARALLEL >= 2')
+    if args.managed:
+        args.runtime = stack.runtime(args.version, coalesce=args.coalesce != '0')
+        args.binary = str(Path(env['STACK_TOOLS']) / args.runtime.directory / 'flare')
+    else:
+        args.binary = env['FLARE_BIN']
     args.release_line = None
     if args.managed and not env.get('IGNITION_BIN'):
         parts = 'runtime (FLARE_CORE supplies the core)' if args.core else 'exporter and runtime'
@@ -191,7 +192,7 @@ def check_runtime(args, env):
         for suffix in ('disk', 'disk-limit', 'memory', 'max-age'):
             required['--prefix-cache-' + suffix] = 'PREFIX_CACHE_DISK_GIB'
     if args.coalesce != '0':
-        required[_COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
+        required[stack.COALESCE_FLAG] = 'PREFIX_COALESCE_MS; use a patched runtime or set it to 0'
     help_text = subprocess.check_output([args.binary, 'run', '--help'], env=env,
                                         stdin=subprocess.DEVNULL, timeout=args.inspect_timeout)
     flags = set(re.findall(rb'^\s*(?:-[a-zA-Z],\s+)?(--[a-z][a-z0-9-]*)(?=\s|$)', help_text, re.MULTILINE))
@@ -264,7 +265,7 @@ def commands(args, core):
     if args.no_cost_cache:
         run.append(_COST_CACHE_FLAG)
     if args.coalesce != '0':
-        run.extend([_COALESCE_FLAG, args.coalesce])
+        run.extend([stack.COALESCE_FLAG, args.coalesce])
     if os.environ['HF_HUB_OFFLINE'] == '1':
         run.append('--offline')
     if args.key_file:
@@ -523,7 +524,7 @@ def start(args, state, record, active, lock_fd):
         raise LaunchError('different serving settings; use ./start.sh restart')
     if args.managed and not reuse:
         setup_env = {k: os.environ[k] for k in ('STACK_TOOLS', 'HF_HUB_OFFLINE', 'CUDA_HOME') if k in os.environ}
-        subprocess.run([sys.executable, '-EBs', 'tools/toolchain.py', args.runtime_component],
+        subprocess.run([sys.executable, '-EBs', 'tools/toolchain.py', args.runtime.component],
                        check=True, env=setup_env)
     binary = shutil.which(args.binary)
     if not binary:

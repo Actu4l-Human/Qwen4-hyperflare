@@ -29,10 +29,9 @@ index 635bebbcec06260d2e2612531f933e54d54b278a..3e39a86d0e8af22692038b093a8eb436
              caps = gdn_decode.Caps(
                  device=self.device,
 diff --git a/hyperflare_recipes/components/gdn_recovery.py b/hyperflare_recipes/components/gdn_recovery.py
-index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec1a74527f 100644
 --- a/hyperflare_recipes/components/gdn_recovery.py
 +++ b/hyperflare_recipes/components/gdn_recovery.py
-@@ -49,6 +49,9 @@ _CONFIG = triton.Config({}, num_warps=1, num_stages=2)
+@@ -51,6 +51,9 @@
  _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
  _COMMIT_ROWS = 32
  _COMMIT_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
@@ -42,7 +41,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
  
  
  @triton.autotune(configs=[_CONFIG], key=[])
-@@ -91,12 +94,13 @@ def _prepare_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries,
+@@ -93,12 +96,13 @@
  @triton.jit
  def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs, Queries, Keys, Decay, Beta,
                                mixed_stride, a_stride, b_stride, slot_stride,
@@ -57,8 +56,8 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +                              REPLAY_LIMIT: tl.constexpr = 0):
      _speculative_decode_short_conv_kernel(
          Projected, Weight, Starts, ConvSlots, Fresh, Accepted, NumSeqs, NumTokens, ConvState, Mixed,
-         CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, STATE_CAPACITY=STATE_COLUMNS,
-@@ -111,10 +115,15 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
+         CHANNELS=(2 * KEY_HEADS + VALUE_HEADS) * 128, STATE_LENGTH=3, state_capacity=STATE_COLUMNS,
+@@ -113,10 +117,15 @@
          slot = tl.load(Slots + request * slot_stride)
          start = tl.load(Starts + request)
          length = tl.load(Starts + request + 1) - start
@@ -75,7 +74,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
              if head < 2 * KEY_HEADS:
                  channel = tl.arange(0, 128)
                  value = tl.load(Mixed + tokens[:, None] * mixed_stride + head * 128 + channel[None, :],
-@@ -124,8 +133,8 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
+@@ -126,8 +135,8 @@
                      tl.store(Queries + ((request * KEY_HEADS + head) * WINDOW + positions[:, None]) * 128
                               + channel[None, :], normalized * SCALE, live[:, None])
                  else:
@@ -86,15 +85,15 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
              else:
                  value_head = head - 2 * KEY_HEADS
                  a_scale = tl.exp(tl.load(ALog + value_head).to(tl.float32))
-@@ -135,17 +144,85 @@ def _prepare_convolved_inputs(Mixed, A, B, ALog, DtBias, Starts, Slots, NumSeqs,
+@@ -137,17 +146,85 @@
                  decay = tl.exp(-a_scale * softplus)
                  gate = tl.load(B + tokens * b_stride + value_head, live, other=0).to(tl.float32)
                  beta = (1.0 / (1.0 + tl.exp(-gate))).to(tl.bfloat16)
 -                tl.store(Decay + (request * VALUE_HEADS + value_head) * RECORD_WIDTH + positions, decay, live)
 +                tl.store(Decay + (record_owner * VALUE_HEADS + value_head) * RECORD_WIDTH + record_positions, decay, live)
                  tl.store(Beta + (request * VALUE_HEADS + value_head) * WINDOW + positions, beta, live)
- 
- 
++
++
 +@triton.jit
 +def _replay_prefix(state, Delta, Keys, Decay, k_base, d_base, origin, buffered, rows, keys,
 +                   RING: tl.constexpr):
@@ -159,8 +158,8 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +                state = _replay_prefix(state, Delta, Keys, Decay, (owner * KEY_HEADS + key_head) * RING,
 +                    (owner * VALUE_HEADS + head) * RING, cursor >> 8, buffered, rows, keys, RING)
 +                tl.store(ptrs, state)
-+
-+
+ 
+ 
  @triton.autotune(configs=[_CONFIG], key=[])
  @triton.jit
  def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, Delta, Keys, Decay, Queries, Beta,
@@ -176,7 +175,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
      tile, request_head = tl.program_id(0), tl.program_id(1)
      request = request_head // VALUE_HEADS
      head = request_head % VALUE_HEADS
-@@ -163,29 +240,47 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
+@@ -165,29 +242,47 @@
                      token = (start + position).to(tl.int64)
                      tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows,
                               tl.zeros((ROWS,), tl.bfloat16))
@@ -227,7 +226,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
                              eviction_policy="evict_last",
                          )
                          beta = tl.load(
-@@ -209,13 +304,12 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
+@@ -211,13 +306,12 @@
                      output = tl.sum(state * q[None, :], 1)
                      tl.store(Output + token * (VALUE_HEADS * 128) + head * 128 + rows, output.to(tl.bfloat16))
                      if not IN_PLACE:
@@ -244,7 +243,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
              if IN_PLACE:
                  tl.store(State + offsets, state)
  
-@@ -372,6 +466,82 @@ torch.utils._pytree.register_pytree_node(GDNLayerRecords,
+@@ -375,6 +469,88 @@
          for name, tensor in (("delta", records.delta), ("keys", records.keys), ("decay", records.decay))], records.layers))
  
  
@@ -262,7 +261,7 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +        self.capacity = capacity
 +        self.key_heads, self.value_heads = key_heads, value_heads
 +        layers = tuple(states)
-+        device = backing.device
++        device, _ = same_operand_device(backing, *states.values(), op_name="PreparedGDNReplay")
 +        shape = (len(layers), capacity)
 +        self.records = GDNLayerRecords(layers,
 +            persistent_empty((*shape, value_heads, _REPLAY_WIDTH, 128), torch.float32, device),
@@ -286,11 +285,12 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +        errors = counts  # StateTransferMetadata.errors is int32, unlike its int64 slots.
 +        advance = self._advance_operands(slots, starts, counts, live)
 +        materialize = self._materialize_operands(slots, live)
-+        self._launches = tuple(warmup_triton(kernel, args, grid, num_warps=warps, **options)
-+            for kernel, args, grid, options, warps in (
-+                (_advance_replay_cursor, *advance, 1), (_materialize_replay, *materialize, 4),
-+                (_clear_replay_cursor, (self.cursor, slots, live, None), (slots.numel(), 1, 1), {}, 1),
-+                (_clear_replay_cursor, (self.cursor, slots, live, errors), (slots.numel(), 1, 1), {}, 1)))
++        with cuda_device_context(self.state.device, tensor=self.state):
++            self._launches = tuple(warmup_triton(kernel, args, grid, num_warps=warps, **options)
++                for kernel, args, grid, options, warps in (
++                    (_advance_replay_cursor, *advance, 1), (_materialize_replay, *materialize, 4),
++                    (_clear_replay_cursor, (self.cursor, slots, live, None), (slots.numel(), 1, 1), {}, 1),
++                    (_clear_replay_cursor, (self.cursor, slots, live, errors), (slots.numel(), 1, 1), {}, 1)))
 +
 +    def _advance_operands(self, slots, starts, counts, live):
 +        return ((self.cursor, slots, starts, counts, live), (slots.numel(), 1, 1),
@@ -304,18 +304,23 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +                 "KEY_HEADS": self.key_heads, "VALUE_HEADS": self.value_heads,
 +                 "RING": _REPLAY_WIDTH, "ROWS": _COMMIT_ROWS})
 +
++    def _launch(self, kernel, compiled, args, grid, **options):
++        target_device, first_tensor = same_operand_device(*args, op_name="PreparedGDNReplay")
++        with cuda_device_context(target_device, tensor=first_tensor):
++            launch_triton(kernel, compiled, args, grid, **options)
++
 +    def advance(self, slots, starts, counts, live):
 +        args, grid, options = self._advance_operands(slots, starts, counts, live)
-+        launch_triton(_advance_replay_cursor, self._launches[0], args, grid, num_warps=1, **options)
++        self._launch(_advance_replay_cursor, self._launches[0], args, grid, num_warps=1, **options)
 +
 +    def clear(self, slots, live, errors=None):
-+        launch_triton(_clear_replay_cursor, self._launches[2 if errors is None else 3],
++        self._launch(_clear_replay_cursor, self._launches[2 if errors is None else 3],
 +            (self.cursor, slots, live, errors), (slots.numel(), 1, 1), num_warps=1)
 +
 +    def flush(self, slots, live):
 +        """Make the selected live backing rows canonical before a snapshot or eager forward."""
 +        args, grid, options = self._materialize_operands(slots, live)
-+        launch_triton(_materialize_replay, self._launches[1], args, grid, num_warps=4, **options)
++        self._launch(_materialize_replay, self._launches[1], args, grid, num_warps=4, **options)
 +        self.clear(slots, live)
 +
 +    def zero_ranges(self):
@@ -324,19 +329,22 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +        return tuple((t.data_ptr(), t.nbytes) for t in (r.delta, r.keys, r.decay, self.cursor))
 +
 +
- class PreparedRecoveredRecurrence:
-     """One layer's verification over packed requests, recording instead of checkpointing.
+ _PREPARE_BASE_ARITY = 16
  
-@@ -385,7 +555,7 @@ class PreparedRecoveredRecurrence:
+ 
+@@ -390,8 +566,10 @@
+     single-token round has no drafts, so its token is accepted whenever it is emitted.
      """
  
++    replay_cursor: torch.Tensor | None = None
++
      def __init__(self, *, mixed_qkv, a, b, A_log, dt_bias, state, metadata, output, records: GDNRecords | None,
 -                 key_heads: int, value_heads: int, convolution=None, buffers=None):
 +                 key_heads: int, value_heads: int, convolution=None, buffers=None, replay_cursor=None):
          sequences = metadata.query_start_loc.numel() - 1
          width = metadata.state_indices.shape[1]
          record_width = width if records is None else records.delta.shape[2]
-@@ -399,7 +569,11 @@ class PreparedRecoveredRecurrence:
+@@ -405,6 +583,9 @@
                  or mixed_qkv.stride(1) != 1 or a.stride(1) != 1 or b.stride(1) != 1):
              raise ValueError("recovered GDN verification requires packed FP32 state slots, contiguous BF16 "
                               "output and per-request records for its head geometry")
@@ -344,63 +352,81 @@ index 67880c9f599218efbcdeec365cf2405bd603d474..e15a8c26f16b7210ae87edeeb3d2d3ec
 +                or width > _REPLAY_LIMIT or (width > 1 and convolution is None)):
 +            raise ValueError("delayed GDN replay requires a correction ring and fused multi-token preparation")
          slots = metadata.state_indices[:, 0]
-+        self.replay_cursor = replay_cursor
          # In place, the record operands are never stored through; the state stands in for them.
          delta, keys, decay = (state, state, state) if records is None else (records.delta, records.keys, records.decay)
-         precomputed = records is not None and width > 1
-@@ -446,7 +620,10 @@ class PreparedRecoveredRecurrence:
+@@ -441,6 +622,7 @@
+             delta,
+             keys,
+             decay,
++            replay_cursor,
+             *conv_tensors,
+             op_name="PreparedRecoveredRecurrence",
+         )
+@@ -485,10 +667,12 @@
                      STATE_COLUMNS=history.shape[2], MAX_SEQS=sequences, MAX_TOKENS=projected.shape[0],
                      BLOCK_T=triton.next_power_of_2(width))
                  self.prepare_grid = (sequences + 1, 2 * key_heads + value_heads, 1)
--            self.prepare_compiled = warmup_triton(prepare_kernel.fn, self.prepare_args, self.prepare_grid,
 +                if replay_cursor is not None:
 +                    self.prepare_options["REPLAY_LIMIT"] = _REPLAY_LIMIT
-+            prepare_args = self.prepare_args + ((replay_cursor,) if self.fused_convolution else ())
-+            self.prepare_compiled = warmup_triton(prepare_kernel.fn, prepare_args, self.prepare_grid,
-                                                 num_warps=prepare_config.num_warps, num_stages=prepare_config.num_stages,
-                                                 **self.prepare_options)
-         self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
-@@ -462,8 +639,10 @@ class PreparedRecoveredRecurrence:
+             with cuda_device_context(target_device, tensor=first_tensor):
+                 self.prepare_compiled = warmup_triton(
+                     prepare_kernel.fn,
+-                    self.prepare_args,
++                    self.prepare_args + (replay_cursor,) if self.fused_convolution else self.prepare_args,
+                     self.prepare_grid,
+                     num_warps=prepare_config.num_warps,
+                     num_stages=prepare_config.num_stages,
+@@ -507,11 +691,14 @@
          self.options = {"KEY_HEADS": key_heads, "VALUE_HEADS": value_heads, "SCALE": 1.0 / math.sqrt(128),
                          "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
                          "IN_PLACE": records is None, "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state}
 +        if replay_cursor is not None:
++            self.replay_cursor = replay_cursor
 +            self.options["REPLAY_LIMIT"] = _REPLAY_LIMIT
          self.grid = (128 // verify_rows, sequences * value_heads, 1)
--        self.compiled = warmup_triton(_verify.fn, self.args, self.grid,
-+        self.compiled = warmup_triton(_verify.fn, self.args + (() if replay_cursor is None else (replay_cursor,)), self.grid,
-                                       num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
-                                       **self.options)
- 
-@@ -533,11 +712,13 @@ class PreparedRecoveredRecurrence:
+         with cuda_device_context(target_device, tensor=first_tensor):
+             self.compiled = warmup_triton(
+                 _verify.fn,
+-                self.args,
++                self.args if replay_cursor is None else self.args + (replay_cursor,),
+                 self.grid,
+                 num_warps=_CONFIG.num_warps,
+                 num_stages=_CONFIG.num_stages,
+@@ -586,17 +773,20 @@
              raise ValueError("runtime GDN correction records require functional recovery")
-         if prepare_args is not None:
-             if self.fused_convolution:
--                launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args,
-+                launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args + (self.replay_cursor,),
-                               self.prepare_grid, **self.prepare_options)
-             else:
-                 launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
-                               self.prepare_grid, **self.prepare_options)
-+        if self.replay_cursor is not None:
-+            args += (self.replay_cursor,)
-         launch_triton(_verify, self.compiled, args, self.grid, **self.options)
+         target_device, first_tensor = same_operand_device(
+             *args[:15],
++            self.replay_cursor,
+             *(prepare_args[_PREPARE_BASE_ARITY:] if prepare_args is not None else ()),
+             op_name="PreparedRecoveredRecurrence",
+         )
+         with cuda_device_context(target_device, tensor=first_tensor):
+             if prepare_args is not None:
+                 if self.fused_convolution:
+-                    launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args,
++                    launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args + (self.replay_cursor,),
+                                   self.prepare_grid, **self.prepare_options)
+                 else:
+                     launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
+                                   self.prepare_grid, **self.prepare_options)
++            if self.replay_cursor is not None:
++                args += (self.replay_cursor,)
+             launch_triton(_verify, self.compiled, args, self.grid, **self.options)
          return output
  
 diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0adb5117783 100644
 --- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
 +++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
-@@ -403,7 +403,7 @@ def _tether_identity(config, draft_config):
+@@ -404,7 +404,7 @@
  
  
  def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None,
 -              tether_identity=None):
 +              tether_identity=None, gdn_replay=False):
-     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in sorted(Path(__file__).parent.glob("*.py"))}
-     components = Path(__file__).parents[2] / "components"
-@@ -446,6 +446,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
+     """Namespace in-memory and persistent Helios/Selene prefix caches; bump `"contract"` if a recipe or
+     component change alters KV or continuation-state semantics under unchanged checkpoint and config inputs."""
+     geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
+@@ -446,6 +446,8 @@
              elif draft_config is not None:
                  spec = draft_spec(geometry, getattr(config.parameters, "dflash2_drafter", None))
                  value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
@@ -409,7 +435,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
      return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
  
  
-@@ -833,6 +835,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -854,6 +856,11 @@
      has_mtp = config.mtp and config.speculative_method == "mtp"
      has_tether = config.mtp and config.speculative_method == "tether"
      has_parallel_draft = has_tether or (config.mtp and config.speculative_method == "dflash2")
@@ -421,7 +447,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
      target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
      mtp_weights = None
      draft_config = draft_weights = draft_head = draft_embedding = None
-@@ -1043,7 +1050,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1064,7 +1071,7 @@
                     **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                     **({} if config.target_head_quantization is None else {
                         "target_head_quantization": config.target_head_quantization})},
@@ -430,7 +456,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
          headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
      session.__enter__()
      graphs = {}
-@@ -1065,9 +1072,24 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1086,9 +1093,24 @@
                  backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                  maximum_rows=state_maximum,
                  draft_config=draft_config, geometry=g)
@@ -456,7 +482,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
              )
              requests = DeviceRequestState.allocate(device, capacity=slots)
              sampling_workspace = None
-@@ -1160,6 +1182,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1198,6 +1220,8 @@
                                           logprob_runtime=logprob_gather_collective)
                      if has_tether:
                          draft_options.update(tether_ple_channel=tether_channel, valid_vocabulary=g.valid_vocab_size)
@@ -465,7 +491,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
                  else:
                      from .speculative_model import SpeculativePreparation
                      draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
-@@ -1239,7 +1263,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1276,7 +1300,7 @@
                  capacity = rows if mode == "decode" else (packed or signature.token_capacity)
                  metadata = PreparedDecoderState(inputs, requests, state, tokens=capacity, rows=rows, mode=mode,
                      maintain_draft_state=enabled and (has_mtp or has_tether),
@@ -474,7 +500,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
                  s = scratch.rows(capacity, rows)
                  injection = None
                  if mode == "prefill" and has_vision and not packed:
-@@ -1353,7 +1377,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1390,7 +1414,7 @@
                          maintenance = PreparedMaintenance(mode, requests, state, transfer, completion, frame, sequence,
                              admission_buffers=admission, forward_inputs=inputs,
                              qsa_states=tuple(value for index, value in cache.items() if index < g.mtp_layer_idx), capacity=capacity,
@@ -483,7 +509,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
                          maintenance.prepare()
                          snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
                          fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
-@@ -1430,6 +1454,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1476,6 +1500,8 @@
                  state.memory_capacity[1] = page_capacity
  
          capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
@@ -492,7 +518,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
          tiered_export = tiered.export_kwargs(
              stream=stream, graph_pool=graph_pool, core_storage=core_storage,
              serving_graph_names=tuple(graphs.keys()),
-@@ -1459,6 +1485,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1505,6 +1531,10 @@
              "target_head_quantization": config.target_head_quantization}
          if scoring is not None:
              memory.update(scoring.memory_report())
@@ -503,7 +529,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
          if speculation is not None:
              memory.update(mtp_weights_bytes=0 if mtp_weights is None else mtp_weights.allocated_bytes,
                  speculative_widths=config.speculative_widths,
-@@ -1480,7 +1510,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1526,7 +1556,7 @@
          video_spec = QWEN_VIDEO_SPEC if has_vision else None
          server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
              "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex,
@@ -512,7 +538,7 @@ index e96e80f60c7a14b9a67324560b25d18501c60259..f43aa3012cf30fdfff39f05460e1d0ad
              "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
              "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
              "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_spec=image_spec, video_spec=video_spec),
-@@ -1508,6 +1538,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+@@ -1554,6 +1584,8 @@
          from .export import disposable_ranges
  
          export_zero_ranges = disposable_ranges(cache=final_cache)

@@ -80,8 +80,13 @@ def main() -> int:
             checkout(rec_origin, recipes, args.recipes, "recipes")
             cases = [("ignition", hf_origin, hyperflare, exporter["engine_patches"]),
                      ("runtime", hf_origin, hyperflare, runtime)]
+            if 'coalesce_patch' in manifest['runtime']:
+                prefix = stack.runtime(release, coalesce=True)
+                cases.append(("runtime + prefix-coalesce", hf_origin, hyperflare, [p for p, _ in prefix.patches]))
             cases += [(f"runtime + {name}", hf_origin, hyperflare, runtime + patches)
                       for name, patches in lab.get("runtime", {}).items()]
+            cases += [(f"ignition + {name}", hf_origin, hyperflare, exporter["engine_patches"] + patches)
+                      for name, patches in lab.get("ignition", {}).items()]
             cases += [(f"exporter {variant}", rec_origin, recipes, patches)
                       for variant, patches in exporter["variants"].items()]
             cases += [(f"recipe lab {name}", rec_origin, recipes, patches)

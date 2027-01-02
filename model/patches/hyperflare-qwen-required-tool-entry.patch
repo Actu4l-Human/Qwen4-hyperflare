@@ -31,3 +31,68 @@ index 9549321..ff1c0fd 100644
                      (format!("Plan.{call}"), true),
                      ("Plan.\x03Hello.".to_owned(), !require_call),
                      (
+diff --git a/helios/src/grammar.rs b/helios/src/grammar.rs
+--- a/helios/src/grammar.rs
++++ b/helios/src/grammar.rs
+@@ -2026,11 +2026,12 @@
+         let delimiters = [(think, "<think>".into()), (end, "</think>".into())];
+         let compiler = GrammarCompiler::new(&tokenizer, 248320, &[eos], &delimiters).unwrap();
+         let encode = |text: &str| tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+-        // Spells reasoning delimiters in ordinary pieces.
++        // A reserved control ID is not a JSON string byte. Its spelling still is.
++        let added = tokenizer.get_added_vocabulary();
+         let spelled = |text: &str| -> Vec<u32> {
+             let mut ids = Vec::new();
+             let mut rest = text;
+-            while let Some(at) = ["<think>", "</think>"]
++            while let Some(at) = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+                 .iter()
+                 .filter_map(|delimiter| rest.find(delimiter))
+                 .min()
+@@ -2079,22 +2080,31 @@
+             for token in [prefix(&spelled), encode(r#"{"literal":""#)].concat() {
+                 grammar.advance(token).unwrap();
+             }
+-            assert!(grammar.allows(think) && grammar.allows(end));
+-            for text in [
+-                literal,
+-                "<tool_call><function=lookup><parameter=query>東京</parameter></function></tool_call>",
++            assert_eq!(grammar.allows(think), !added.is_special_token("<think>"));
++            assert_eq!(grammar.allows(end), !added.is_special_token("</think>"));
++            let body = "<function=lookup><parameter=query>東京</parameter></function>";
++            let tool = format!("<tool_call>{body}</tool_call>");
++            let text_ids = ["<think>", "</think>", "<tool_call>", "</tool_call>"]
++                .iter()
++                .all(|tag| !added.is_special_token(tag));
++            let plain_tool = !added.is_special_token("<tool_call>")
++                && !added.is_special_token("</tool_call>");
++            let split_tool = [encode("<tool_call>"), per_char(body), encode("</tool_call>")].concat();
++            for (case, head, answer, expected) in [
++                ("literal", prefix(&spelled), spelled(literal), true),
++                ("fragmented literal", prefix(&per_char), per_char(literal), true),
++                ("encoded literal", prefix(&spelled), encode(literal), text_ids),
++                ("encoded call", prefix(&spelled), encode(&tool), true),
++                ("fragmented body", prefix(&per_char), split_tool, true),
++                ("fragmented call", prefix(&per_char), per_char(&tool), plain_tool),
+             ] {
+-                let canonical = [prefix(&spelled), spelled(text)].concat();
+-                let fragmented = [prefix(&per_char), per_char(text)].concat();
+-                let delimiter_tokens = [prefix(&spelled), encode(text)].concat();
+-                for tokens in [canonical, fragmented, delimiter_tokens] {
+-                    let mut grammar = compiler
+-                        .compile_json_schema_in(&schema, Some(&envelope))
+-                        .unwrap();
+-                    for &token in &tokens {
+-                        grammar.advance(token).unwrap();
+-                    }
+-                    grammar.advance(eos).unwrap();
++                let mut grammar = compiler.compile_json_schema_in(&schema, Some(&envelope)).unwrap();
++                for token in head {
++                    grammar.advance(token).unwrap();
++                }
++                let accepted = answer.into_iter().chain([eos]).all(|id| grammar.advance(id).is_ok());
++                assert_eq!(accepted, expected, "{case}, reasoning={reasoning}");
++                if accepted {
+                     assert!(grammar.is_stopped());
+                 }
+             }

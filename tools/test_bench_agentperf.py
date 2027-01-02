@@ -213,6 +213,14 @@ class AgentPerfTest(unittest.TestCase):
         self.assertEqual(json.loads(out)['engine_version'], '0.7.7')
         self.assertEqual(len(requests), 1)
 
+    def test_release_comparison_does_not_record_server_build_identifiers(self):
+        for version in ('0.7.11', '0.8.0', '0.8.1'):
+            port, _ = self.serve([self.stream(4)], version=f'v{version}+private-build')
+            status, out, _ = self.run_cli('--port', str(port), '--smoke')
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(out)['engine_version'], version)
+            self.assertNotIn('private-build', out)
+
     def test_recorded_checks_naturally_terminated_tool_arguments(self):
         def replay(arguments):
             chunks = [

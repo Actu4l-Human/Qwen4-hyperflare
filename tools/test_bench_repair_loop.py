@@ -37,6 +37,26 @@ class RepairLoopTests(unittest.TestCase):
                                   reasoning=client.wire_reasoning(effort, budget), max_tokens=3072, timeout=5)
         return result, post.call_args_list
 
+    def test_workspace_is_scoped_across_tool_turns_and_not_in_receipts(self):
+        case = bench_tasks.repair_cases()['window-overlap']
+        with patch.object(client, 'post_json', side_effect=[
+            reply('tool_calls', None, calls=[call('read_spec')]), reply(), reply(), reply()
+        ]) as post:
+            opts = dict(model='model', seed=831, reasoning=client.wire_reasoning('off'),
+                        max_tokens=1024, timeout=5)
+            result = loop.attempt('window-overlap', case, system='private workspace',
+                                  cache_salt='private-scope', **opts)
+            for _ in range(2):
+                loop.attempt('window-overlap', case, **opts)
+        self.assertTrue(result['success'])
+        self.assertNotIn('private', json.dumps(result))
+        first, follow, isolated, other = [request.args[1] for request in post.call_args_list]
+        for body in (first, follow):
+            self.assertEqual(body['messages'][0], {'role': 'system', 'content': 'private workspace'})
+            self.assertEqual(body['cache_salt'], 'private-scope')
+        self.assertEqual(isolated['messages'][0]['content'], loop.SYSTEM)
+        self.assertEqual(len({body['cache_salt'] for body in (first, isolated, other)}), 3)
+
     def test_multiturn_reads_only_requested_material_and_sums_usage(self):
         result, requests = self.run_attempt(
             reply('tool_calls', 'do not replay', calls=[call('read_diagnostic', ' { } '),
@@ -137,6 +157,16 @@ class RepairLoopTests(unittest.TestCase):
         self.assertEqual(stats['total_tokens_observed'], 272)
         self.assertIsNone(stats['total_tokens_per_success'])
         self.assertEqual(stats['tool_calls_per_success'], 1)
+
+    def test_turn_over_the_requested_cap_cannot_earn_throughput(self):
+        at_limit, _ = self.run_attempt(reply(completion=3072, total=4096))
+        self.assertEqual(at_limit['completion_tokens'], 3072)
+        over, _ = self.run_attempt(reply('tool_calls', calls=[call('read_spec')], completion=3073, total=4096),
+                                   reply(completion=19))
+        self.assertTrue(over['success'])
+        self.assertIsNone(over['completion_tokens'])
+        self.assertEqual(over['completion_tokens_observed'], 19)
+        self.assertIsNone(loop.summarize([at_limit, over])['completion_tokens_per_success'])
 
     def test_cost_per_success_charges_wrong_and_truncated_attempts(self):
         clock = SimpleNamespace(monotonic=iter([0., 3., 4., 9., 10., 12.]).__next__)

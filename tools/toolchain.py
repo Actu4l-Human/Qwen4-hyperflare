@@ -20,10 +20,6 @@ from spark_prereqs import ensure_prerequisites
 PROJECT = stack.ROOT
 
 
-def _runtimes():
-    return {stack.runtime_component(release): release for release in stack.releases()}
-
-
 def check_host():
     if os.geteuid() == 0:
         raise RuntimeError('Run the Spark setup as your normal user, not root.')
@@ -43,7 +39,8 @@ def _build_environment(stage):
                 CUDA_HOME=os.environ.get('CUDA_HOME') or '/usr/local/cuda')
 
 
-def build_runtime(stage, lock_fd, release):
+def build_runtime(stage, lock_fd, runtime: stack.Runtime):
+    release = runtime.release
     print('[setup] Downloading and verifying the Rust build tools...', flush=True)
     install_rust(stage)
     env = _build_environment(stage)
@@ -61,10 +58,10 @@ def build_runtime(stage, lock_fd, release):
     run('git', '-C', source, 'fetch', '--no-tags', '--depth=1',
         f'https://github.com/{repo}.git', revision)
     run('git', '-C', source, 'checkout', '-q', '--detach', revision)
-    for path, _ in stack.runtime_patches():
+    for path, _ in runtime.patches:
         run('git', '-C', source, 'apply', stage / Path(path).name)
     note = stack.get()['runtime']['build_note']
-    print(f'[setup] Building Flare {release} {note}', flush=True)
+    print(f'[setup] Building Flare {release} ({runtime.label}) {note}', flush=True)
     run(stage / 'rust/bin/cargo', 'build', '--locked', '--release', '--manifest-path',
         'flare-cli/Cargo.toml', '--bin', 'flare', cwd=source)
     return stage / 'target/release/flare'
@@ -136,7 +133,8 @@ def _reclaim_interrupted(root, lock_fd):
             shutil.rmtree(stage)
 
 
-def _verify_runtime(binary, home, lock_fd, release):
+def _verify_runtime(binary, home, lock_fd, runtime: stack.Runtime):
+    release = runtime.release
     if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError('missing regular Flare executable')
     env = dict(HOME=str(home), PATH='/usr/bin:/bin', LC_ALL='C.UTF-8')
@@ -152,7 +150,7 @@ def _verify_runtime(binary, home, lock_fd, release):
                                probe('run', '--help'), re.MULTILINE))
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError('cannot inspect the Flare executable') from exc
-    for flag in stack.get()['runtime']['required_flags']:
+    for flag in runtime.required_flags:
         if flag.encode() not in flags:
             raise RuntimeError(f'Flare does not support {flag}')
     legacy_flags = {b'--mtp-adaptive-verification-alpha', b'--mtp-max-verification-token-budget'}
@@ -166,13 +164,13 @@ def _verify_runtime(binary, home, lock_fd, release):
             raise RuntimeError('Flare does not support --no-scheduler-cost-cache') from exc
 
 
-def _install_runtime(root, lock, target, release):
+def _install_runtime(root, lock, target, runtime: stack.Runtime):
     fd = lock.fileno()
     _reclaim_interrupted(root, fd)
     stage = Path(tempfile.mkdtemp(dir=root, prefix='build-'))
     try:
         os.link(lock.name, stage / '.installing')
-        for name, digest in stack.runtime_patches():
+        for name, digest in runtime.patches:
             patch = PROJECT / name
             data = patch.read_bytes()
             if hashlib.sha256(data).hexdigest() != digest:
@@ -180,8 +178,8 @@ def _install_runtime(root, lock, target, release):
             with (stage / patch.name).open('xb') as staged:
                 staged.write(data)
         ensure_prerequisites()
-        binary = build_runtime(stage, fd, release)
-        _verify_runtime(binary, stage, fd, release)
+        binary = build_runtime(stage, fd, runtime)
+        _verify_runtime(binary, stage, fd, runtime)
         publish = stage / 'runtime'
         publish.mkdir(mode=0o700)
         binary.rename(publish / 'flare')
@@ -226,8 +224,8 @@ def _install_exporter(root, lock, component):
 
 
 def ensure(root, component, *, offline):
-    runtime_release = _runtimes().get(component)
-    if runtime_release is None:
+    runtime = stack.runtimes().get(component)
+    if runtime is None:
         exporters = stack.exporters()
         if component not in exporters:
             raise ValueError('unknown setup component')
@@ -250,13 +248,13 @@ def ensure(root, component, *, offline):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Spark tool setup is already running in this checkout') from None
-        target = root / (stack.runtime_dir(runtime_release) if runtime_release is not None else component)
+        target = root / (runtime.directory if runtime else component)
         if target.exists() or target.is_symlink():
-            if runtime_release is not None:
+            if runtime:
                 try:
                     if target.is_symlink():
                         raise RuntimeError('expected a local Flare installation, not a symlink')
-                    _verify_runtime(target / 'flare', target, lock.fileno(), runtime_release)
+                    _verify_runtime(target / 'flare', target, lock.fileno(), runtime)
                 except RuntimeError as exc:
                     raise RuntimeError(f'{exc}; move {target} aside and retry') from exc
                 _reclaim_interrupted(root, lock.fileno())
@@ -273,15 +271,15 @@ def ensure(root, component, *, offline):
         if offline:
             raise RuntimeError(f'{component} is not installed; unset HF_HUB_OFFLINE to install it')
         check_host()
-        if runtime_release is None:
-            _install_exporter(root, lock, component)
+        if runtime:
+            _install_runtime(root, lock, target, runtime)
         else:
-            _install_runtime(root, lock, target, runtime_release)
+            _install_exporter(root, lock, component)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('component', choices=(*_runtimes(), *stack.exporters()))
+    parser.add_argument('component', choices=(*stack.runtimes(), *stack.exporters()))
     args = parser.parse_args()
     os.umask(0o077)
     try:

@@ -69,7 +69,7 @@ case $QWEN4_TARGET in
     esac ;;
   *) die 'unsupported QWEN4_TARGET; see .env.example' ;;
 esac
-# Both Unbound NVFP4 releases share one ModelOpt layout, so they share recipes and the managed exporter.
+# Both Unbound NVFP4 releases share one ModelOpt layout.
 unbound_layout=0
 if [[ $QWEN4_TARGET == unbound || $QWEN4_TARGET == unbound-v2 ]]; then unbound_layout=1; fi
 # Views converted from BF16 sources keep fused BF16 routed experts at any table precision.
@@ -88,33 +88,10 @@ export KV_CACHE_FORMAT=${KV_CACHE_FORMAT:-fp8}
 batch_packed=${PACKED_PREFILL:-0}
 if [[ $FLARE_PROFILE == dflash2-mxfp8 ]]; then
   : "${PARALLEL:=8}" "${DFLASH_IMAGE_SLOTS:=2}"
-  if [[ $KV_CACHE_FORMAT == fp8 ]]; then
-    : "${DFLASH_DRAFTER:=dari}"
-    batch_packed=${PACKED_PREFILL:-1}
-  fi
+  if [[ $KV_CACHE_FORMAT == fp8 ]]; then batch_packed=${PACKED_PREFILL:-1}; fi
 fi
 export PARALLEL=${PARALLEL:-1}
-export DFLASH_DRAFTER=${DFLASH_DRAFTER:-radixark}
 export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=${B12X_DYNAMIC_DETERMINISTIC_OUTPUT:-0}
-case $DFLASH_DRAFTER in
-  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai|dspine2) extra_drafter=0 ;;
-  # Pinned by one more recipe patch, in their own exporter.
-  prexon|psionic) extra_drafter=1 ;;
-  *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
-esac
-if [[ $DFLASH_DRAFTER == dspine2 ]]; then
-  [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 ]] ||
-    die 'DFLASH_DRAFTER=dspine2 requires Unbound v1 with FLARE_PROFILE=dflash2-mxfp8'
-  [[ $KV_CACHE_FORMAT == fp8 ]] || die 'DFLASH_DRAFTER=dspine2 requires FP8 KV_CACHE_FORMAT'
-  [[ -z $TARGET_HEAD_QUANTIZATION && -z ${DRAFT_HEAD_QUANTIZATION:-} ]] ||
-    die 'DFLASH_DRAFTER=dspine2 does not support TARGET_HEAD_QUANTIZATION or DRAFT_HEAD_QUANTIZATION overrides'
-  [[ -z ${ONLINE_MXFP8:-}${ONLINE_MXFP8_SCOPE:-} ]] ||
-    die 'DFLASH_DRAFTER=dspine2 fixes online MXFP8 packing; unset ONLINE_MXFP8 and ONLINE_MXFP8_SCOPE'
-  [[ ${MIXED_PREFILL:-0} == 0 ]] || die 'DFLASH_DRAFTER=dspine2 does not support MIXED_PREFILL'
-  [[ ${TENSOR_PARALLEL:-1} == 1 ]] || die 'DFLASH_DRAFTER=dspine2 requires TENSOR_PARALLEL=1'
-  [[ ${MTP_DRAFT_TOKENS:-7} == 7 ]] || die 'DFLASH_DRAFTER=dspine2 requires MTP_DRAFT_TOKENS=7'
-  [[ -z ${IGNITION_BIN:-} ]] || die 'DFLASH_DRAFTER=dspine2 requires its managed exporter; unset IGNITION_BIN'
-fi
 case $PREFILL_CHUNK_SIZE in
   4096|8192) ;;
   512)
@@ -124,13 +101,7 @@ case $PREFILL_CHUNK_SIZE in
 esac
 [[ $B12X_DYNAMIC_DETERMINISTIC_OUTPUT =~ ^[01]$ ]] || die 'B12X_DYNAMIC_DETERMINISTIC_OUTPUT must be 0 or 1'
 [[ $batch_packed =~ ^[01]$ ]] || die 'PACKED_PREFILL must be 0 or 1'
-case $KV_CACHE_FORMAT in
-  fp8) ;;
-  nvfp4_4o6kv)
-    [[ $DFLASH_DRAFTER == radixark && $batch_packed == 0 ]] ||
-      die 'KV_CACHE_FORMAT=nvfp4_4o6kv requires the RadixArk drafter without PACKED_PREFILL' ;;
-  *) die 'KV_CACHE_FORMAT must be fp8 or nvfp4_4o6kv' ;;
-esac
+
 # One exporter per recipe patch stack; see exporter.variants in model/stack.json. Each
 # stack is qualified on its own, so a launch selects at most one beyond the default.
 recipe_variant=
@@ -141,8 +112,6 @@ select_variant() {
   recipe_variant=$1
   variant_suffix=${2:-}
 }
-if [[ $DFLASH_DRAFTER == dspine2 ]]; then select_variant dspine2; fi
-if [[ $KV_CACHE_FORMAT != fp8 ]]; then select_variant nvfp4-kv; fi
 export QWEN4_EXPERIMENT=${QWEN4_EXPERIMENT:-stock}
 case $QWEN4_EXPERIMENT in
   stock) ;;
@@ -153,7 +122,7 @@ case $QWEN4_EXPERIMENT in
 esac
 # Fused BF16 experts and a BF16 n-gram table need the BF16 layout recipe patch. The
 # Agent-Merge stack includes it, so that drafter exports for those targets too.
-if [[ $DFLASH_DRAFTER == agent-merge ]]; then
+if [[ ${DFLASH_DRAFTER:-} == agent-merge ]]; then
   select_variant agent-merge
 elif [[ $bf16_experts == 1 || $PLE_DTYPE == bf16 ]]; then
   select_variant native
@@ -204,6 +173,50 @@ if [[ -v DFLASH_DRAFT_SCALE || ${DFLASH_CUTOFF_MODEL:-} == v2:* ]]; then
 elif [[ -n $draft_suffix ]]; then
   select_variant hybrid-draft "$draft_suffix"
 fi
+
+# DSpine2 has its own exporter. Resolve the default after independent recipe
+# choices, but before vision, which both DSpine2 and Dari support.
+export QWEN4_AUTO_DRAFTER=0
+if [[ -z ${DFLASH_DRAFTER:-} ]]; then
+  if [[ $FLARE_PROFILE != dflash2-mxfp8 || $KV_CACHE_FORMAT != fp8 ]]; then
+    DFLASH_DRAFTER=radixark
+  elif [[ $QWEN4_TARGET == unbound && -z $recipe_variant && -z $TARGET_HEAD_QUANTIZATION &&
+          -z ${FLARE_BIN:-} && -z ${IGNITION_BIN:-} && -z ${FLARE_CORE:-} ]]; then
+    DFLASH_DRAFTER=dspine2
+    QWEN4_AUTO_DRAFTER=1
+  else
+    DFLASH_DRAFTER=dari
+  fi
+fi
+export DFLASH_DRAFTER
+case $DFLASH_DRAFTER in
+  radixark|dari|agent-v1|agent-v2|agent-v3|agent-merge|quant-mind|blackwellboy|incoai|dspine2) extra_drafter=0 ;;
+  # Pinned by one more recipe patch, in their own exporter.
+  kyoko|prexon|prexon-v10|psionic) extra_drafter=1 ;;
+  *) die 'unsupported DFLASH_DRAFTER; see .env.example' ;;
+esac
+if [[ $DFLASH_DRAFTER == dspine2 ]]; then
+  [[ $QWEN4_TARGET == unbound && $FLARE_PROFILE == dflash2-mxfp8 ]] ||
+    die 'DFLASH_DRAFTER=dspine2 requires Unbound v1 with FLARE_PROFILE=dflash2-mxfp8'
+  [[ $KV_CACHE_FORMAT == fp8 ]] || die 'DFLASH_DRAFTER=dspine2 requires FP8 KV_CACHE_FORMAT'
+  [[ -z $TARGET_HEAD_QUANTIZATION && -z ${DRAFT_HEAD_QUANTIZATION:-} ]] ||
+    die 'DFLASH_DRAFTER=dspine2 does not support TARGET_HEAD_QUANTIZATION or DRAFT_HEAD_QUANTIZATION overrides'
+  [[ -z ${ONLINE_MXFP8:-}${ONLINE_MXFP8_SCOPE:-} ]] ||
+    die 'DFLASH_DRAFTER=dspine2 fixes online MXFP8 packing; unset ONLINE_MXFP8 and ONLINE_MXFP8_SCOPE'
+  [[ ${MIXED_PREFILL:-0} == 0 ]] || die 'DFLASH_DRAFTER=dspine2 does not support MIXED_PREFILL'
+  [[ ${TENSOR_PARALLEL:-1} == 1 ]] || die 'DFLASH_DRAFTER=dspine2 requires TENSOR_PARALLEL=1'
+  [[ ${MTP_DRAFT_TOKENS:-7} == 7 ]] || die 'DFLASH_DRAFTER=dspine2 requires MTP_DRAFT_TOKENS=7'
+  [[ -z ${IGNITION_BIN:-} ]] || die 'DFLASH_DRAFTER=dspine2 requires its managed exporter; unset IGNITION_BIN'
+  select_variant dspine2
+fi
+case $KV_CACHE_FORMAT in
+  fp8) ;;
+  nvfp4_4o6kv)
+    [[ $DFLASH_DRAFTER == radixark && $batch_packed == 0 ]] ||
+      die 'KV_CACHE_FORMAT=nvfp4_4o6kv requires the RadixArk drafter without PACKED_PREFILL'
+    select_variant nvfp4-kv ;;
+  *) die 'KV_CACHE_FORMAT must be fp8 or nvfp4_4o6kv' ;;
+esac
 
 # The bind address never selects the profile. start.sh resolves --parallel
 # and --core later, so keep the singleton marker intact.
@@ -257,13 +270,12 @@ elif [[ -n $variant_suffix && $recipe_variant != dspine2 ]]; then
      ( $DFLASH_DRAFTER == dari || ( $recipe_variant == multi-vision && $extra_drafter == 1 ) ) ]] ||
     die "$recipe_variant requires Unbound with dflash2-mxfp8 and Dari"
 fi
-# Every record names the release that exported its core, so a core is never
-# served by another release's runtime.
-release_suffix="-$STACK_RELEASE"
+# The new Recipes and FlashInfer pins change the export within the same engine release.
+export_generation=r2
+release_suffix="-$STACK_RELEASE-$export_generation"
 variant_suffix+=$release_suffix
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then variant_suffix+=-bf12; fi
-# The default exporter builds every profile, pinned drafter and FP8- or NVFP4-table
-# target, with or without the attachment cache.
+# Use the multi-vision exporter for profiles without a dedicated patch stack.
 exporter_variant=multi-vision
 if [[ $TARGET_HEAD_QUANTIZATION == bf12 ]]; then
   exporter_variant=bf12
@@ -276,7 +288,7 @@ if [[ $extra_drafter == 1 ]]; then
   [[ $exporter_variant == multi-vision-drafters && $unbound_layout == 1 && $FLARE_PROFILE == dflash2-mxfp8 ]] ||
     die "DFLASH_DRAFTER=$DFLASH_DRAFTER requires Unbound dflash2-mxfp8 without TARGET_HEAD_QUANTIZATION=bf12 or another exporter variant"
 fi
-exporter_component=exporter-$STACK_RELEASE-$exporter_variant
+exporter_component=exporter-$STACK_RELEASE-$exporter_variant-$export_generation
 # Alternate targets and every patch stack beyond the default were qualified with DFlash2 only.
 if [[ $unbound_layout == 0 || $DFLASH_DRAFTER == agent-v[23] || $exporter_variant != multi-vision ]]; then
   [[ $FLARE_PROFILE == dflash2* ]] ||

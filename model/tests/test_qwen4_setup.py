@@ -12,12 +12,12 @@ from unittest.mock import patch
 import stack
 import toolchain as setup
 
-DEFAULT_EXPORTER = 'exporter-0.7.11-multi-vision'
-DRAFTER_EXPORTER = 'exporter-0.7.11-multi-vision-drafters'
-DSPINE2_EXPORTER = 'exporter-0.7.11-dspine2'
+DEFAULT_EXPORTER = 'exporter-0.8.1-multi-vision-r2'
+DRAFTER_EXPORTER = 'exporter-0.8.1-multi-vision-drafters-r2'
+DSPINE2_EXPORTER = 'exporter-0.8.1-dspine2-r2'
 DSPINE2_PATCH = 'model/patches/hyperflare-qwen4-dspine2.patch'
-RUNTIME = 'runtime-0.7.11-vision'
-RUNTIME_DIR = stack.runtime_dir('0.7.11')
+RUNTIME = 'runtime-0.8.1-vision'
+RUNTIME_DIR = stack.runtime('0.8.1').directory
 
 
 class SetupTest(unittest.TestCase):
@@ -31,8 +31,7 @@ class SetupTest(unittest.TestCase):
                                                    side_effect=AssertionError('unexpected Rust download')))
 
     def test_offline_missing_tools_never_prompt_or_download(self):
-        runtimes = [stack.runtime_component(release) for release in stack.releases()]
-        for component in (*runtimes, *stack.exporters()):
+        for component in (*stack.runtimes(), *stack.exporters()):
             with self.subTest(component=component), self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
                 setup.ensure(self.root, component, offline=True)
         self.prereqs.assert_not_called()
@@ -174,11 +173,11 @@ esac
         return binary
 
     def test_vision_runtime_can_be_reused_offline_without_build_tools(self):
-        def build(stage, lock_fd, release):
+        def build(stage, lock_fd, runtime):
             (stage / 'scratch').touch()
-            return self.provide_vision_runtime(stage / 'flare', version=release)
+            return self.provide_vision_runtime(stage / 'flare', version=runtime.release)
 
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.1-vision'
         with patch.object(setup, 'build_runtime', side_effect=build):
             setup.ensure(self.root, component, offline=False)
         target = self.root / RUNTIME_DIR
@@ -195,6 +194,8 @@ esac
         target = self.root / RUNTIME_DIR / 'flare'
         cases = (
             {'version': '0.7.5'},
+            {'version': '0.7.11'},
+            {'version': '0.8.0'},
             {'vision': '--vision-attachment-cache-entries-extra'},
             {'scheduler': '--mtp-adaptive-verification-alpha'},
             {'cost': False},
@@ -207,7 +208,7 @@ esac
                     target.write_bytes(b'truncated executable')
                 before = target.read_bytes()
                 with self.assertRaisesRegex(RuntimeError, f'move .*{RUNTIME_DIR} aside'):
-                    setup.ensure(self.root, 'runtime-0.7.11-vision', offline=True)
+                    setup.ensure(self.root, 'runtime-0.8.1-vision', offline=True)
                 self.assertEqual(target.read_bytes(), before)
         self.prereqs.assert_not_called()
         self.rust.assert_not_called()
@@ -217,10 +218,10 @@ esac
         previous = self.provide_vision_runtime(self.root / 'flare/flare', version='0.7.5')
         unmanaged = self.provide_vision_runtime(self.root / 'flare-0.7.9/flare', version='0.7.9')
         before = (previous.read_bytes(), unmanaged.read_bytes())
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.1-vision'
         target = self.root / RUNTIME_DIR
 
-        def build(stage, lock_fd, release):
+        def build(stage, lock_fd, runtime):
             binary = self.provide_vision_runtime(stage / 'flare', vision='--vision-embedding-cache-entries')
             if command_fails:
                 raise subprocess.CalledProcessError(1, ['cargo', 'build'])
@@ -272,25 +273,55 @@ esac
                                          GITHUB_TOKEN='not-forwarded', HTTPS_PROXY='not-forwarded',
                                          RUSTFLAGS='not-forwarded')),
               patch.object(setup.subprocess, 'run', side_effect=command) as commands):
-            setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
+            setup.ensure(self.root, 'runtime-0.8.1-vision', offline=False)
         git = [args[0] for args, _ in commands.call_args_list if args[0][0] == 'git']
-        revision = 'bf94837e48acaba844eea1718be6f32c2115d4c2'
+        revision = '457614a194095dfdf84c45a8c4ce35e99d798cc6'
         fetch, = (args for args in git if 'fetch' in args)
         self.assertEqual(fetch[-2:], ('https://github.com/NVIDIA/hyperflare-inference.git', revision))
         checkout, = (args for args in git if 'checkout' in args)
         self.assertEqual(checkout[-2:], ('--detach', revision))
         self.assertEqual([Path(args[-1]).name for args in git if 'apply' in args],
                          ['hyperflare-vision-embeddings.patch', 'hyperflare-multi-vision.patch',
-                          'hyperflare-retention.patch', 'hyperflare-pr1266-shared-snapshot-pages.patch',
+                          'hyperflare-retention.patch',
                           'hyperflare-pr1288-speculative-occupancy-costs.patch',
-                          'hyperflare-pr1320-vision-slot-release.patch',
                           'hyperflare-pr1270-divergence-checkpoints.patch',
-                      'hyperflare-pr1377-host-page-size.patch',
-                      'hyperflare-qwen-required-tool-entry.patch',
-                      'hyperflare-pr1352-chunk-end-checkpoints.patch'])
+                          'hyperflare-qwen-required-tool-entry.patch',
+                          'hyperflare-pr1352-chunk-end-checkpoints.patch'])
+
+    def test_prefix_installation_is_separate_verified_and_offline_reusable(self):
+        prefix = stack.runtime('0.8.1', coalesce=True)
+        ordinary = self.provide_vision_runtime(self.root / RUNTIME_DIR / 'flare')
+        self.root.chmod(0o700)
+        original = ordinary.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'HF_HUB_OFFLINE'):
+            setup.ensure(self.root, prefix.component, offline=True)
+
+        def build(stage, lock_fd, runtime):
+            self.assertEqual(runtime.patches[:-1], stack.runtime('0.8.1').patches)
+            self.assertEqual((stage / 'hyperflare-prefix-coalesce.patch').read_bytes(),
+                             (setup.PROJECT / 'patches/hyperflare-prefix-coalesce.patch').read_bytes())
+            return self.provide_vision_runtime(stage / 'flare', scheduler=flags)
+
+        with patch.object(setup, 'build_runtime', side_effect=build):
+            flags = '--scheduler-policy'
+            with self.assertRaisesRegex(RuntimeError, 'scheduler-prefix-coalesce'):
+                setup.ensure(self.root, prefix.component, offline=False)
+            self.assertFalse((self.root / prefix.directory).exists())
+            flags += ' <MODE>\n      --scheduler-prefix-coalesce-max-wait-ms'
+            setup.ensure(self.root, prefix.component, offline=False)
+        setup.ensure(self.root, prefix.component, offline=True)
+        self.assertTrue((self.root / prefix.directory / 'flare').is_file())
+        self.assertEqual(ordinary.read_bytes(), original)
+        self.provide_vision_runtime(self.root / prefix.directory / 'flare')
+        with self.assertRaisesRegex(RuntimeError, 'scheduler-prefix-coalesce'):
+            setup.ensure(self.root, prefix.component, offline=True)
 
     def test_vision_runtime_refuses_modified_patches_before_native_setup(self):
-        vision_patches = [path for path, _ in stack.runtime_patches()]
+        for runtime in stack.runtimes().values():
+            self.check_modified_patch(runtime)
+
+    def check_modified_patch(self, runtime):
+        vision_patches = [path for path, _ in runtime.patches]
         for name in vision_patches:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 project = Path(root)
@@ -300,13 +331,13 @@ esac
                     (project / path).write_bytes(payload)
                 with patch.object(setup, 'PROJECT', project):
                     with self.assertRaisesRegex(RuntimeError, f'{name}: SHA-256 mismatch'):
-                        setup.ensure(self.root, 'runtime-0.7.11-vision', offline=False)
+                        setup.ensure(self.root, runtime.component, offline=False)
         self.prereqs.assert_not_called()
 
     def test_vision_runtime_retry_reclaims_an_interrupted_build(self):
-        component = 'runtime-0.7.11-vision'
+        component = 'runtime-0.8.1-vision'
 
-        def interrupt(stage, lock_fd, release):
+        def interrupt(stage, lock_fd, runtime):
             (stage / 'partial').touch()
             raise KeyboardInterrupt
 
@@ -318,7 +349,7 @@ esac
         unrelated = self.root / 'build-external'
         unrelated.mkdir()
         with patch.object(setup, 'build_runtime',
-                          side_effect=lambda stage, fd, release: self.provide_vision_runtime(stage / 'flare', version=release)):
+                          side_effect=lambda stage, fd, runtime: self.provide_vision_runtime(stage / 'flare', version=runtime.release)):
             setup.ensure(self.root, component, offline=False)
         self.assertFalse(stage.exists())
         self.assertTrue(unrelated.is_dir())
@@ -381,6 +412,7 @@ class ReleaseSetupTest(unittest.TestCase):
              'bash', str(config)], cwd=self.checkout, env={'HOME': str(self.checkout), 'PATH': os.defpath}, text=True,
         ).splitlines()
         latest, *pinned = releases
+        self.assertEqual(pinned, ['0.8.1'])
         self.assertEqual(latest, stack.get()['latest'])
         self.assertCountEqual(pinned, stack.releases())
 
@@ -402,9 +434,12 @@ class ReleaseSetupTest(unittest.TestCase):
                 SetupTest.provide_exporter(cwd, None, None)
 
         for release, (runtime_rev, recipes_rev) in stack.releases().items():
+            self.assertEqual(recipes_rev, '4e9beaa91ce0af0892a8ff8f0794dcf947c8d864')
             for variant, recipe_patches in stack.get()['exporter']['variants'].items():
                 with self.subTest(release=release, variant=variant):
                     component = f'exporter-{release}-{variant}'
+                    with self.assertRaises(ValueError):
+                        setup.ensure(self.root, component.removesuffix('-r2'), offline=True)
                     with patch.object(setup.subprocess, 'run', side_effect=build_command) as run:
                         setup.ensure(self.root, component, offline=False)
                         commands = [args[0] for args, _ in run.call_args_list]

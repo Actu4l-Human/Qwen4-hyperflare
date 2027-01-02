@@ -20,7 +20,9 @@ class StackTests(unittest.TestCase):
             ('default_context', 0), ('default_context', 1048577),
             ('inputs', {'patches/bad': 'not a digest'}),
             ('runtime', dict(base['runtime'], patches=['patches/not-pinned.patch'])),
+            ('runtime', dict(base['runtime'], coalesce_patch='patches/not-pinned.patch')),
             ('exporter', dict(base['exporter'], lock='requirements/unpinned')),
+            ('lab', {'ignition': {'tuning': ['patches/not-pinned.patch']}}),
         ]:
             with self.subTest(key=key, value=value):
                 self.reject(base | {key: value}, key)
@@ -43,10 +45,16 @@ class StackTests(unittest.TestCase):
 
     def test_runtime_identity(self):
         def identity(*rows):
-            with patch.object(stack, 'runtime_patches', return_value=rows):
-                return stack.patch_set()
+            return stack.Runtime('0.8.0', 'local', rows, ()).directory
         a = ('patches/a.patch', 'a' * 64)
         b = ('patches/b.patch', 'b' * 64)
         self.assertEqual(identity(a, b), identity(('model/' + a[0], a[1]), b))
         self.assertNotEqual(identity(a, b), identity(b, a))
         self.assertNotEqual(identity(a, b), identity((a[0], b[1]), b))
+
+    def test_prefix_wait_cannot_fall_back_to_an_unpatched_runtime(self):
+        data = copy.deepcopy(stack.get())
+        data['runtime'].pop('coalesce_patch', None)
+        with patch.object(stack, 'get', return_value=data):
+            with self.assertRaisesRegex(stack.LaunchError, 'PREFIX_COALESCE_MS'):
+                stack.runtime(data['latest'], coalesce=True)

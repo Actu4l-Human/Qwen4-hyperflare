@@ -3,7 +3,10 @@ revision = 5
 requires-python = "==3.12.*"
 
 [manifest]
-overrides = [{ name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = "==13.11.0.59" }]
+overrides = [
+    { name = "nvidia-cublas", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')", specifier = "==13.11.0.59" },
+    { name = "nvidia-nvjitlink", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = "==13.5.79" },
+]
 build-constraints = [
     { name = "apache-tvm-ffi", specifier = "==0.1.16", hashes = ["sha256:911e1626fc37193f5cb0e1b56d17f69aca146a7b5ccf0e93793565cdb52a970e"] },
     { name = "maturin", specifier = "==1.16.0", hashes = ["sha256:e285ec9eb10243d45d10417178cb2eb76e0cbb184d0aa4378b503489fa12ee78"] },
@@ -401,7 +404,7 @@ source = { directory = "heliopause" }
 [[package]]
 name = "flashinfer-python"
 version = "0.7.3"
-source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#040a51d9bb548dd7915d08aea68c5d5463596f05" }
+source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#2aedcc95d37a518792762a38cb3b4ab0b090b892" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "click" },
@@ -592,6 +595,7 @@ prepare = [
 ]
 test = [
     { name = "pytest" },
+    { name = "pyyaml" },
     { name = "tiktoken" },
 ]
 
@@ -610,6 +614,7 @@ requires-dist = [
     { name = "protobuf", marker = "extra == 'prepare'", specifier = ">=7.36.2,<8" },
     { name = "pytest", marker = "extra == 'api-test'", specifier = ">=9,<10" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=9,<10" },
+    { name = "pyyaml", marker = "extra == 'test'", specifier = ">=6,<7" },
     { name = "rich", marker = "extra == 'prepare'", specifier = ">=13" },
     { name = "safetensors", marker = "extra == 'prepare'", specifier = "==0.8.0" },
     { name = "tiktoken", marker = "extra == 'test'", specifier = ">=0.12,<1" },

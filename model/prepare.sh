@@ -183,14 +183,13 @@ print(next(p["version"] for p in tomllib.load(open(sys.argv[1], "rb"))["package"
 }
 
 model_kernel_cache() {
-  "$launcher_python" -I - "${STACK_RELEASE//./}" <<'PY'
+  "$launcher_python" -I - "${STACK_RELEASE//./}" "$export_generation" <<'PY'
 import os, sys
 release = sys.argv[1]
 kernels = 'kernels'
 if os.environ['QWEN4_EXPERIMENT'] != 'stock':
     kernels += '-' + os.environ['QWEN4_EXPERIMENT']
-# Each release tunes its own kernels. Its exporters share one source tree.
-kernels += f'-{release}-multi-vision'
+kernels += f'-{release}-multi-vision-{sys.argv[2]}'
 if os.environ.get('TARGET_HEAD_QUANTIZATION') == 'bf12':
     kernels += '-bf12'
 if 'DFLASH_DRAFT_SCALE' in os.environ:

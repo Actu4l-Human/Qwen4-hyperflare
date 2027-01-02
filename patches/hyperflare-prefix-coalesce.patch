@@ -1,8 +1,7 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index ac41b4c0..94b03072 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
-@@ -1338,6 +1338,30 @@ pub struct SchedulerOptions {
+@@ -1549,6 +1549,30 @@
      /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
      #[arg(long, hide = true, help_heading = "Scheduler options")]
      pub no_scheduler_cost_cache: bool,
@@ -33,7 +32,7 @@ index ac41b4c0..94b03072 100644
  }
  
  impl SchedulerOptions {
-@@ -1347,8 +1371,29 @@ impl SchedulerOptions {
+@@ -1558,7 +1582,28 @@
          if self.no_scheduler_cost_cache {
              flags.push("--no-scheduler-cost-cache".into());
          }
@@ -47,7 +46,7 @@ index ac41b4c0..94b03072 100644
 +            flags.extend(["--scheduler-prefix-coalesce-max-wait-ms".into(), value.to_string()]);
 +        }
          flags
-     }
++    }
 +
 +    pub fn apply_prefix_coalesce(&self, config: &mut serde_json::Value) {
 +        if let Some(value) = self.scheduler_prefix_coalesce_wait_fraction {
@@ -59,14 +58,14 @@ index ac41b4c0..94b03072 100644
 +        if let Some(value) = self.scheduler_prefix_coalesce_max_wait_ms {
 +            config["scheduler_prefix_coalesce_max_wait_ms"] = value.into();
 +        }
-+    }
+     }
  }
  
- /// CLI selector for auxiliary embedding table storage (`auto`, `disk`, or `ram`).
-@@ -2018,6 +2063,39 @@ mod tests {
+@@ -2329,6 +2374,39 @@
+ mod tests {
      use super::*;
      use std::path::Path;
- 
++
 +    #[test]
 +    fn prefix_policy_rank_zero_flags_override_only_explicit_native_settings() {
 +        let cli = Cli::try_parse_from([
@@ -99,15 +98,13 @@ index ac41b4c0..94b03072 100644
 +            assert!(Cli::try_parse_from(["flare", "run", "model", flag, value]).is_err());
 +        }
 +    }
-+
+ 
      #[test]
      fn parse_expected_envelope_accepts_valid_sha256_and_rejects_malformed() {
-         let parsed = parse_expected_envelope(&format!("  {}  ", "aB".repeat(32))).unwrap();
 diff --git a/flare-cli/src/main.rs b/flare-cli/src/main.rs
-index 1413fce1..bc08a73f 100644
 --- a/flare-cli/src/main.rs
 +++ b/flare-cli/src/main.rs
-@@ -509,6 +509,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+@@ -726,6 +726,7 @@
      if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
          config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
      }
@@ -116,13 +113,13 @@ index 1413fce1..bc08a73f 100644
          config["sleep_on_idle_seconds"] = idle.as_secs().into();
          if args.server.sleep_on_idle_from_config {
 diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
-index 239d3676..3335e99f 100644
 --- a/helios/src/scheduler.rs
 +++ b/helios/src/scheduler.rs
-@@ -907,6 +907,20 @@ pub struct InboundRequest {
-     pub pages: usize,
+@@ -997,6 +997,20 @@
+     /// suppressing background host-store publication.
+     pub ephemeral: bool,
  }
- 
++
 +/// Active in-flight request currently prefilling a shared prefix boundary that
 +/// a newly arriving follower can wait for and attach to zero-copy.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,11 +133,10 @@ index 239d3676..3335e99f 100644
 +/// checkpoint re-evaluation across unchanged spin iterations.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(crate) struct PrefixCoalesceStamp(u64, u64);
-+
+ 
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct Admitted {
-     pub handle: RequestHandle,
-@@ -1017,6 +1031,7 @@ pub struct RequestScheduler {
+@@ -1152,6 +1166,7 @@
      ttft_interleave: u32,
      /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
      ttft_owe_oldest: bool,
@@ -148,7 +144,7 @@ index 239d3676..3335e99f 100644
  }
  
  fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
-@@ -1135,6 +1150,7 @@ impl RequestScheduler {
+@@ -1278,6 +1293,7 @@
              admissions: 0,
              ttft_interleave: 0,
              ttft_owe_oldest: false,
@@ -156,7 +152,7 @@ index 239d3676..3335e99f 100644
          })
      }
  
-@@ -1171,6 +1187,7 @@ impl RequestScheduler {
+@@ -1314,6 +1330,7 @@
          }
          self.prefill_catalog = catalog;
          self.recompute_terminal_prefill_window();
@@ -164,7 +160,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1186,6 +1203,7 @@ impl RequestScheduler {
+@@ -1329,6 +1346,7 @@
              return Err("scored prefill capacities must cover the chunk size".into());
          }
          self.scored_prefill_catalog = catalog;
@@ -172,7 +168,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1206,6 +1224,7 @@ impl RequestScheduler {
+@@ -1349,6 +1367,7 @@
          }
          self.terminal_prefill_catalog = catalog;
          self.recompute_terminal_prefill_window();
@@ -180,7 +176,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1237,6 +1256,7 @@ impl RequestScheduler {
+@@ -1380,6 +1399,7 @@
              );
          }
          self.packed_prefill_catalog = catalog;
@@ -188,7 +184,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1482,6 +1502,7 @@ impl RequestScheduler {
+@@ -1625,6 +1645,7 @@
              catalog.iter().map(|&(batch, width, prefill)| (prefill, batch, width)).collect();
          self.mixed_prefill_catalog.sort_unstable();
          self.mixed_catalog = catalog;
@@ -196,7 +192,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1500,6 +1521,7 @@ impl RequestScheduler {
+@@ -1651,6 +1672,7 @@
              .unwrap_or_else(|| widths.last().copied().unwrap_or(1)))?;
          self.speculative_widths = widths.to_vec();
          self.refresh_speculative_catalog();
@@ -204,7 +200,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
      pub fn fixed_speculative_width(&mut self, width: Option<usize>) -> Result<()> {
-@@ -1514,6 +1536,7 @@ impl RequestScheduler {
+@@ -1665,6 +1687,7 @@
          }
          self.speculative_fixed_width = width;
          self.refresh_speculative_catalog();
@@ -212,7 +208,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
      pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
-@@ -1560,6 +1583,7 @@ impl RequestScheduler {
+@@ -1711,6 +1734,7 @@
              return Err("missing speculative graph for a runtime batch capacity".into());
          }
          self.speculative_catalog = catalog.into_iter().collect();
@@ -220,7 +216,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1575,6 +1599,7 @@ impl RequestScheduler {
+@@ -1726,6 +1750,7 @@
          if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
              self.refresh_speculative_catalog();
          }
@@ -228,7 +224,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -1606,6 +1631,7 @@ impl RequestScheduler {
+@@ -1757,6 +1782,7 @@
          timing: crate::execution::ExecutionTiming,
      ) {
          self.costs.observe(step, timing);
@@ -236,7 +232,7 @@ index 239d3676..3335e99f 100644
      }
  
      pub fn submitted_timing(&self, fence: Fence) -> Result<SubmittedTiming> {
-@@ -1663,6 +1689,7 @@ impl RequestScheduler {
+@@ -1814,6 +1840,7 @@
          self.stats.snapshot_evictions += report.retired.len() as u64;
          let update = self.cache.advance_completed(self.completed)?;
          self.apply_completion(update);
@@ -244,68 +240,74 @@ index 239d3676..3335e99f 100644
          let stats = self.cache.stats();
          Ok(crate::execution::CacheEvictionReport {
              evicted_checkpoints: report.retired.len(),
-@@ -2084,6 +2111,7 @@ impl RequestScheduler {
-         } else {
-             self.free_pages.range(..PageId(self.device_pages)).count()
-         };
-+        self.bump_planning_revision();
+@@ -2282,12 +2309,18 @@
+         self.recompute_free_device_pages();
      }
-     pub fn device_page_capacity(&self) -> u32 {
-         self.device_pages
-@@ -2095,10 +2123,18 @@ impl RequestScheduler {
-             self.free_device_pages
-         }
-     }
-+    #[inline]
+     #[inline]
 +    pub(super) fn bump_planning_revision(&mut self) {
 +        self.planning_revision = self.planning_revision.wrapping_add(1);
 +    }
 +
-     pub(super) fn insert_free_page(&mut self, page: PageId) -> bool {
-         let inserted = self.free_pages.insert(page);
--        if inserted && page.0 < self.device_pages {
--            self.free_device_pages += 1;
-+        if inserted {
-+            if page.0 < self.device_pages {
-+                self.free_device_pages += 1;
-+            }
-+            self.bump_planning_revision();
-         }
-         inserted
++    #[inline]
+     fn recompute_free_device_pages(&mut self) {
+         self.free_device_pages = self
+             .free_pages
+             .range(..PageId(self.device_pages))
+             .filter(|&&p| !self.is_ballooned_page(p))
+             .count();
++        self.bump_planning_revision();
      }
-@@ -2109,8 +2145,11 @@ impl RequestScheduler {
+     /// Current active mapped device VRAM page count (`<= max_device_page_capacity()`).
+     pub fn device_page_capacity(&self) -> u32 {
+@@ -2383,6 +2416,7 @@
+         let inserted = self.free_pages.insert(page);
+         if inserted {
+             self.balloon_dest_epoch = self.balloon_dest_epoch.wrapping_add(1);
++            self.bump_planning_revision();
+             if self.is_active_device_page(page) {
+                 self.free_device_pages += 1;
+             }
+@@ -2396,8 +2430,11 @@
      }
      pub(super) fn remove_free_page(&mut self, page: PageId) -> bool {
          let removed = self.free_pages.remove(&page);
--        if removed && page.0 < self.device_pages {
+-        if removed && self.is_active_device_page(page) {
 -            self.free_device_pages -= 1;
 +        if removed {
-+            if page.0 < self.device_pages {
++            if self.is_active_device_page(page) {
 +                self.free_device_pages -= 1;
 +            }
 +            self.bump_planning_revision();
          }
          removed
      }
-@@ -2121,6 +2160,9 @@ impl RequestScheduler {
-         let previous_limit = self.writable_page_limit();
+@@ -2408,6 +2445,9 @@
+         let previous_limit = self.writable_page_id_end();
          self.shared_host_kv = enabled;
          self.refresh_shared_pages(previous_limit);
-+        if previous_limit != self.writable_page_limit() {
++        if previous_limit != self.writable_page_id_end() {
 +            self.bump_planning_revision();
 +        }
      }
  
      fn refresh_shared_pages(&mut self, previous_limit: usize) {
-@@ -2162,6 +2204,7 @@ impl RequestScheduler {
-         if page.0 < self.device_pages {
+@@ -2464,6 +2504,7 @@
+         if self.is_active_device_page(page) {
              self.free_device_pages -= 1;
          }
 +        self.bump_planning_revision();
          Some(page)
      }
  
-@@ -2678,8 +2721,9 @@ impl RequestScheduler {
+@@ -2546,6 +2587,7 @@
+     pub(crate) fn commit_balloon_shrink(&mut self) -> Result<()> {
+         self.balloon_shrinking = false;
+         self.balloon_pre_shrink_hole_pages = 0;
++        self.bump_planning_revision();
+         self.refill_reservations()
+     }
+ 
+@@ -3845,8 +3887,9 @@
      /// excluded from fan-out leader election in `runtime.rs`).
      pub fn require_prompt_endpoint_checkpoint(&mut self, handle: RequestHandle) -> Result<()> {
          let request = self.request_mut(handle)?;
@@ -316,7 +318,7 @@ index 239d3676..3335e99f 100644
          }
          Ok(())
      }
-@@ -2687,7 +2731,11 @@ impl RequestScheduler {
+@@ -3854,7 +3897,11 @@
      /// Marks an observed ephemeral-tail anchor as deferrable on cached continuations when
      /// splitting costs strictly more than the newly added prefix's marginal prefill duration.
      pub fn set_defer_uneconomical_anchor(&mut self, handle: RequestHandle) -> Result<()> {
@@ -329,7 +331,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -3022,6 +3070,7 @@ impl RequestScheduler {
+@@ -4202,6 +4249,7 @@
      /// returns its unused reservation and retains its state in a terminal checkpoint when
      /// KV backing allows; a preempted request is readmitted by the runtime.
      fn finish_early(&mut self, handle: RequestHandle, preempted: bool) -> Result<()> {
@@ -337,7 +339,7 @@ index 239d3676..3335e99f 100644
          let now_ns = self.now_ns;
          let request = self.request_mut(handle)?;
          request.preempted = preempted;
-@@ -3104,7 +3153,7 @@ impl RequestScheduler {
+@@ -4284,7 +4332,7 @@
      /// scheduler's declared core parameters, builds its salted prefix history,
      /// and looks up the GPU cache without reserving anything.
      pub fn plan_admission_with_core_parameters(
@@ -346,7 +348,7 @@ index 239d3676..3335e99f 100644
          spec: &RequestSpec,
          core_parameters: &crate::model::CoreParameters,
      ) -> Result<AdmissionPlan> {
-@@ -3114,7 +3163,7 @@ impl RequestScheduler {
+@@ -4294,7 +4342,7 @@
      /// Like [`Self::plan_admission_with_core_parameters`], isolating prefix-cache
      /// identity under an optional request-provided `cache_salt`.
      pub fn plan_admission_with_core_parameters_and_salt(
@@ -355,8 +357,8 @@ index 239d3676..3335e99f 100644
          spec: &RequestSpec,
          core_parameters: &crate::model::CoreParameters,
          cache_salt: Option<&str>,
-@@ -3172,9 +3221,204 @@ impl RequestScheduler {
-         })
+@@ -4439,9 +4487,204 @@
+             .find_compacted_map(history, resident_tokens, before, accept)
      }
  
 +    pub(crate) fn policy(&self) -> &PolicyConfig {
@@ -561,7 +563,7 @@ index 239d3676..3335e99f 100644
          plan.lookup = self.cache.lookup(&plan.history)?;
          Ok(())
      }
-@@ -3505,6 +3749,7 @@ impl RequestScheduler {
+@@ -4811,6 +5054,7 @@
          if prefix.is_some() || inbound.is_some() {
              self.bump_prefix_topology();
          }
@@ -569,23 +571,23 @@ index 239d3676..3335e99f 100644
          Ok(Admitted { handle, ticket })
      }
  
-@@ -3527,6 +3772,7 @@ impl RequestScheduler {
+@@ -4833,6 +5077,7 @@
          if !success {
              return self.fail_ticket(ticket);
          }
 +        self.bump_planning_revision();
-         let proposal = Publication {
-             parent: ticket.parent,
-             consumed_tokens: key.consumed_tokens,
-@@ -3608,6 +3854,7 @@ impl RequestScheduler {
+         // If all waiters on an ephemeral handoff restore cancelled or failed
+         // admission before `StoreEvent::Fetched` arrived, reclaim the pages and
+         // snapshot without publishing an unowned checkpoint into the GPU cache.
+@@ -4967,6 +5212,7 @@
  
      fn fail_ticket(&mut self, ticket: Ticket) -> Result<Vec<RequestHandle>> {
          self.bump_prefix_topology();
 +        self.bump_planning_revision();
+         let pinned = ticket.pinned_checkpoint();
          self.extend_free_pages(ticket.pages);
          self.release_snapshot(ticket.snapshot);
-         if let Some(parent) = ticket.parent {
-@@ -3751,12 +3998,15 @@ impl RequestScheduler {
+@@ -5165,12 +5411,15 @@
      /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
      /// compaction skip it until `unpin_checkpoint`.
      pub fn pin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
@@ -602,13 +604,15 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -3764,11 +4014,13 @@ impl RequestScheduler {
+@@ -5178,6 +5427,7 @@
      /// so VRAM eviction prices already-offloaded checkpoints by restore cost.
      pub fn mark_checkpoint_host_resident(&mut self, id: CheckpointId, restore_ns: Option<u64>) {
          self.cache.set_host_restore_ns(id, restore_ns);
 +        self.bump_planning_revision();
      }
  
+     /// Mark or clear confirmed host-store residency for a resident GPU checkpoint,
+@@ -5190,6 +5440,7 @@
      /// Clear all host-resident restore latency hints after host-store eviction or expiry.
      pub fn clear_host_restore_hints(&mut self) {
          self.cache.clear_host_restore_hints();
@@ -616,7 +620,7 @@ index 239d3676..3335e99f 100644
      }
  
      pub(crate) fn has_pinned_checkpoints(&self) -> bool {
-@@ -3806,6 +4058,7 @@ impl RequestScheduler {
+@@ -5228,6 +5479,7 @@
              return Err("invalid atomic prefill spans or prefix boundary".into());
          }
          request.prefill_spans.extend_from_slice(spans);
@@ -624,7 +628,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -3818,6 +4071,7 @@ impl RequestScheduler {
+@@ -5240,6 +5492,7 @@
          let request = self.request_mut(handle)?;
          request.conditioned_inputs_ready = ready;
          request.epoch += 1;
@@ -632,7 +636,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -3854,6 +4108,7 @@ impl RequestScheduler {
+@@ -5280,6 +5533,7 @@
              return Err("invalid conditioned feature execution ranges".into());
          }
          request.conditioned_features = Some(ranges.to_vec());
@@ -640,7 +644,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -4043,6 +4298,7 @@ impl RequestScheduler {
+@@ -5469,6 +5723,7 @@
          request.conditioned_inputs_ready = inputs.is_empty();
          request.checkpoints.retain_window_ends(windows.iter().map(|window| window.prefill_end));
          request.conditioned_windows = windows;
@@ -648,7 +652,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -4082,6 +4338,7 @@ impl RequestScheduler {
+@@ -5508,6 +5763,7 @@
          request.window_snapshot_ready = false;
          request.window_restore = true;
          request.phase = RequestPhase::Restore;
@@ -656,7 +660,7 @@ index 239d3676..3335e99f 100644
          Ok(next_handle)
      }
  
-@@ -4114,6 +4371,7 @@ impl RequestScheduler {
+@@ -5540,6 +5796,7 @@
          let request = self.request_mut(handle)?;
          request.image_slot = Some(slot);
          request.vision_patches.extend(patches.iter().copied());
@@ -664,7 +668,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -4643,6 +4901,7 @@ impl RequestScheduler {
+@@ -6069,6 +6326,7 @@
                  participants,
              },
          );
@@ -672,7 +676,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -5247,6 +5506,7 @@ impl RequestScheduler {
+@@ -6673,6 +6931,7 @@
          }
          self.observe_service(fence, &participants, &useful_tokens, timing);
          self.refill_reservations()?;
@@ -680,7 +684,7 @@ index 239d3676..3335e99f 100644
          Ok(generated)
      }
  
-@@ -5368,6 +5628,7 @@ impl RequestScheduler {
+@@ -6794,6 +7053,7 @@
      }
  
      pub(super) fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
@@ -688,7 +692,7 @@ index 239d3676..3335e99f 100644
          let update = self.cache.advance_completed(fence)?;
          self.apply_completion(update);
          self.completed = fence;
-@@ -5452,6 +5713,7 @@ impl RequestScheduler {
+@@ -6878,6 +7138,7 @@
              "grammar constraint mode requires a live request with no pending GPU work",
          )?;
          self.request_mut(handle)?.grammar_constrained = constrained;
@@ -696,7 +700,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -5467,6 +5729,7 @@ impl RequestScheduler {
+@@ -6893,6 +7154,7 @@
              "grammar delivery mode requires a live request with no pending GPU work",
          )?;
          self.request_mut(handle)?.async_grammar = async_enabled;
@@ -704,7 +708,7 @@ index 239d3676..3335e99f 100644
          Ok(())
      }
  
-@@ -5508,6 +5771,7 @@ impl RequestScheduler {
+@@ -6934,6 +7196,7 @@
                  let request = self.request_mut(handle)?;
                  request.boundary_capture.as_mut().unwrap().resume = RequestPhase::Finishing;
                  request.accounting.terminal_since_ns.get_or_insert(now_ns);
@@ -712,7 +716,7 @@ index 239d3676..3335e99f 100644
                  Ok(())
              }
              RequestPhase::Snapshot if has_terminal => Ok(()),
-@@ -5582,6 +5846,7 @@ impl RequestScheduler {
+@@ -7008,6 +7271,7 @@
      }
  
      fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
@@ -721,26 +725,25 @@ index 239d3676..3335e99f 100644
              self.snapshot_discovery = None;
          }
 diff --git a/helios/src/scheduler/cache_memory.rs b/helios/src/scheduler/cache_memory.rs
-index 42aa8fd1..9775dd57 100644
 --- a/helios/src/scheduler/cache_memory.rs
 +++ b/helios/src/scheduler/cache_memory.rs
-@@ -921,6 +921,7 @@ impl RequestScheduler {
-             );
+@@ -1000,6 +1000,7 @@
          }
          self.snapshot_pages = ranges.to_vec();
+         self.rebalance_ballooned_snapshots();
 +        self.bump_planning_revision();
          Ok(())
      }
  
-@@ -940,6 +941,7 @@ impl RequestScheduler {
+@@ -1019,6 +1020,7 @@
  
      pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
          assert!(self.free_snapshots.remove(&id));
 +        self.bump_planning_revision();
-         let limit = self.writable_page_limit();
+         let limit = self.writable_page_id_end();
          if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
              for page in range.clone() {
-@@ -1056,8 +1058,6 @@ impl RequestScheduler {
+@@ -1136,8 +1138,6 @@
          protected_token_budget: Option<u64>,
          allowed: Option<&BTreeSet<SnapshotId>>,
      ) -> Option<SnapshotQuote> {
@@ -749,7 +752,7 @@ index 42aa8fd1..9775dd57 100644
          let keep_pages = keep_pages.max(self.decode_growth_pages());
          let backing = self.free_backing();
          let available_pages = self.free_writable_page_count();
-@@ -1088,6 +1088,16 @@ impl RequestScheduler {
+@@ -1168,6 +1168,16 @@
                  protected_token_budget,
              });
          }
@@ -766,8 +769,8 @@ index 42aa8fd1..9775dd57 100644
          let pool = SnapshotQuotePool {
              scheduler: self,
              cache: self.cache.clone(),
-@@ -1096,16 +1106,7 @@ impl RequestScheduler {
-             free_snapshots: self.free_snapshots.clone(),
+@@ -1177,16 +1187,7 @@
+             parked_snapshots: self.ballooned_snapshots.len(),
              refs: self.page_snapshot_refs.clone(),
          };
 -        #[cfg(test)]
@@ -784,17 +787,17 @@ index 42aa8fd1..9775dd57 100644
      }
  
      /// Whether every planned row of `quote` still fits in free storage. Comparing a quote with a
-@@ -1712,6 +1713,7 @@ impl RequestScheduler {
- 
-     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
-         assert!(self.free_snapshots.insert(id), "snapshot released twice");
+@@ -1826,6 +1827,7 @@
+             !self.ballooned_snapshots.contains(&id) && self.free_snapshots.insert(id)
+         };
+         assert!(released, "snapshot released twice");
 +        self.bump_planning_revision();
-         let limit = self.writable_page_limit();
+         let limit = self.writable_page_id_end();
          if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
              for page in range.clone() {
-@@ -4952,4 +4954,94 @@ mod tests {
-             s.free_pages.extend(held);
-         }
+@@ -5458,4 +5460,94 @@
+         );
+         assert!(s.cache.checkpoint(host_cold).is_ok());
      }
 +
 +    #[test]
@@ -888,10 +891,9 @@ index 42aa8fd1..9775dd57 100644
 +    }
  }
 diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
-index 631f7860..96e9b973 100644
 --- a/helios/src/scheduler/checkpoints.rs
 +++ b/helios/src/scheduler/checkpoints.rs
-@@ -10,7 +10,7 @@ use super::*;
+@@ -10,7 +10,7 @@
  
  pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
  
@@ -900,10 +902,11 @@ index 631f7860..96e9b973 100644
  
  impl Drop for PlanningScope<'_> {
      fn drop(&mut self) {
-@@ -64,6 +64,14 @@ impl CheckpointAccounting {
+@@ -63,6 +63,14 @@
+ 
      pub(super) fn refund_copy(&mut self, cost: u64) {
          self.reserved_ns = self.reserved_ns.saturating_sub(cost);
-     }
++    }
 +
 +    pub(super) fn cut_endpoints(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
 +        self.cuts.iter().map(|cut| cut.endpoint)
@@ -911,11 +914,10 @@ index 631f7860..96e9b973 100644
 +
 +    fn has_cut(&self, endpoint: usize) -> bool {
 +        self.cuts.iter().any(|cut| cut.endpoint == endpoint)
-+    }
+     }
  }
  
- #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -850,7 +858,12 @@ impl LiveRequest {
+@@ -850,7 +858,12 @@
  }
  
  impl RequestScheduler {
@@ -929,10 +931,12 @@ index 631f7860..96e9b973 100644
          *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
          PlanningScope(&self.checkpoint_selections)
      }
-@@ -1105,6 +1118,20 @@ impl RequestScheduler {
-         self.checkpoint_selection_cached(request, true)
-     }
+@@ -1103,6 +1116,20 @@
  
+     fn checkpoint_selection(&self, request: &LiveRequest) -> (CheckpointAccounting, bool, bool) {
+         self.checkpoint_selection_cached(request, true)
++    }
++
 +    pub(super) fn with_planned_checkpoints<T>(
 +        &self, request: &LiveRequest, inspect: impl FnOnce(&CheckpointAccounting) -> T,
 +    ) -> T {
@@ -945,16 +949,13 @@ index 631f7860..96e9b973 100644
 +
 +    pub(super) fn plans_checkpoint_cut(&self, request: &LiveRequest, endpoint: usize) -> bool {
 +        self.with_planned_checkpoints(request, |accounting| accounting.has_cut(endpoint))
-+    }
-+
+     }
+ 
      fn checkpoint_selection_cached(
-         &self,
-         request: &LiveRequest,
 diff --git a/helios/src/scheduler/diffusion.rs b/helios/src/scheduler/diffusion.rs
-index 703bb4fd..e624c744 100644
 --- a/helios/src/scheduler/diffusion.rs
 +++ b/helios/src/scheduler/diffusion.rs
-@@ -946,6 +946,7 @@ impl RequestScheduler {
+@@ -1104,6 +1104,7 @@
              admissions: 0,
              ttft_interleave: 0,
              ttft_owe_oldest: false,
@@ -962,7 +963,7 @@ index 703bb4fd..e624c744 100644
          })
      }
  
-@@ -1138,6 +1139,7 @@ impl RequestScheduler {
+@@ -1296,6 +1297,7 @@
              admission_order,
              service,
          });
@@ -970,7 +971,7 @@ index 703bb4fd..e624c744 100644
          Ok(handle)
      }
  
-@@ -1792,6 +1794,7 @@ impl RequestScheduler {
+@@ -1950,6 +1952,7 @@
                  participants,
              },
          );
@@ -978,7 +979,7 @@ index 703bb4fd..e624c744 100644
          Ok(())
      }
  
-@@ -2056,6 +2059,7 @@ impl RequestScheduler {
+@@ -2222,6 +2225,7 @@
          if self.text_enabled {
              self.refill_reservations()?;
          }
@@ -986,7 +987,7 @@ index 703bb4fd..e624c744 100644
  
          Ok(events)
      }
-@@ -2104,6 +2108,7 @@ impl RequestScheduler {
+@@ -2270,6 +2274,7 @@
          if !image_slot_in_flight && let Some(img_slot) = image_slot {
              self.free_image_slots.insert(img_slot);
          }
@@ -995,10 +996,9 @@ index 703bb4fd..e624c744 100644
      }
  
 diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
-index b9a09d3c..e69e52cf 100644
 --- a/helios/src/scheduler/policy.rs
 +++ b/helios/src/scheduler/policy.rs
-@@ -81,6 +81,12 @@ pub struct PolicyConfig {
+@@ -82,6 +82,12 @@
      /// running as its own prefill graph; zero (default) keeps one graph per message piece.
      pub prefill_merge_min_rows: usize,
      pub coalescing_horizon_tokens: f64,
@@ -1011,7 +1011,7 @@ index b9a09d3c..e69e52cf 100644
  }
  
  impl Default for PolicyConfig {
-@@ -105,11 +111,32 @@ impl Default for PolicyConfig {
+@@ -106,11 +112,32 @@
              prefill_tail_balance: false,
              prefill_merge_min_rows: 0,
              coalescing_horizon_tokens: 64.0,
@@ -1044,7 +1044,7 @@ index b9a09d3c..e69e52cf 100644
      /// Prefer token throughput with token-service fairness, without pricing
      /// the frequency of output bursts or their age separately.
      pub fn throughput() -> Self {
-@@ -117,6 +144,7 @@ impl PolicyConfig {
+@@ -118,6 +145,7 @@
      }
  
      pub fn validate(&self) -> Result<()> {
@@ -1052,7 +1052,7 @@ index b9a09d3c..e69e52cf 100644
          if !self.checkpoint_extra_work_fraction.is_finite()
              || !(0.0..=1.0).contains(&self.checkpoint_extra_work_fraction)
          {
-@@ -1274,6 +1302,7 @@ impl RequestScheduler {
+@@ -1275,6 +1303,7 @@
          policy.validate()?;
          self.policy = policy;
          self.costs.advance_to(self.now_ns, self.policy.estimate_ttl_ns);
@@ -1061,13 +1061,14 @@ index b9a09d3c..e69e52cf 100644
      }
  
 diff --git a/helios/src/scheduler/policy_tests.rs b/helios/src/scheduler/policy_tests.rs
-index 9118bd9c..76fd1f90 100644
 --- a/helios/src/scheduler/policy_tests.rs
 +++ b/helios/src/scheduler/policy_tests.rs
-@@ -2071,6 +2071,30 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
+@@ -2069,6 +2069,30 @@
+     assert_eq!(plan.kind, GraphKind::Snapshot);
+     assert_eq!(plan.batch_capacity, 1);
      assert_eq!(plan.lanes[0].request, decode);
- }
- 
++}
++
 +#[test]
 +fn prefix_policy_rejects_invalid_values_without_replacing_the_active_policy() {
 +    let mut scheduler = engine(1, false);
@@ -1090,26 +1091,21 @@ index 9118bd9c..76fd1f90 100644
 +    let policy = scheduler.policy();
 +    assert_eq!(policy.prefix_coalesce_wait_fraction, accepted.prefix_coalesce_wait_fraction);
 +    assert_eq!((policy.prefix_coalesce_min_wait_ms, policy.prefix_coalesce_max_wait_ms), (10, 10));
-+}
-+
+ }
+ 
  #[test]
- fn invalid_utility_configuration_is_rejected_before_admission() {
-     for fraction in [-0.1, 1.1, f64::INFINITY, f64::NAN] {
 diff --git a/helios/src/scheduler/tests.rs b/helios/src/scheduler/tests.rs
-index 1b05a92d..41971334 100644
 --- a/helios/src/scheduler/tests.rs
 +++ b/helios/src/scheduler/tests.rs
-@@ -6610,3 +6610,140 @@ fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
-     );
-     s.cancel(exact).unwrap();
+@@ -9337,6 +9337,137 @@
  }
-+
-+#[test]
+ 
+ #[test]
 +fn inflight_prefix_leader_detects_shared_prompt_and_message_boundaries_and_clears_on_publish() {
 +    let mut s = scheduler(4, 32, 16);
 +    // Allow extra-work budget with an interior message boundary (64) on a non-open-reasoning
 +    // prompt so both 64 and prompt end (128) are genuine planned cuts in CheckpointAccounting.
-+    s.policy.checkpoint_extra_work_fraction = 2.0;
++    permissive_checkpoint_costs(&mut s, 4, Some(STANDARD_PREFILL_CAPACITIES));
 +    let mut leader_spec = spec(128, 8);
 +    leader_spec.message_boundaries = vec![64];
 +    let leader = s.admit(leader_spec.clone()).unwrap();
@@ -1199,7 +1195,7 @@ index 1b05a92d..41971334 100644
 +#[test]
 +fn inflight_prefix_leader_stays_active_across_intermediate_boundary_snapshot() {
 +    let mut s = scheduler(4, 32, 16);
-+    s.policy.checkpoint_extra_work_fraction = 2.0;
++    permissive_checkpoint_costs(&mut s, 4, Some(STANDARD_PREFILL_CAPACITIES));
 +    let mut leader_spec = spec(128, 8);
 +    leader_spec.message_boundaries = vec![64];
 +    let leader = s.admit(leader_spec.clone()).unwrap();
@@ -1211,22 +1207,16 @@ index 1b05a92d..41971334 100644
 +        .expect("follower should find deeper planned cut");
 +    assert_eq!(found.matched_tokens, 128);
 +
-+    // Simulate leader pausing in RequestPhase::Snapshot for the intermediate cut at 64
-+    // with resume = RequestPhase::Prefill (will continue to 128 after publishing 64).
-+    let snap = s.free_snapshots.pop_first().unwrap();
-+    {
-+        let req = s.request_mut(leader).unwrap();
-+        req.consumed_tokens = 64;
-+        req.phase = RequestPhase::Snapshot;
-+        req.boundary_capture = Some(BoundaryCapture {
-+            kind: BoundaryKind::Message,
-+            snapshot: snap,
-+            consumed_tokens: 64,
-+            resume: RequestPhase::Prefill,
-+            role: RetentionRole::Anchor,
-+            repaid: false,
-+        });
-+    }
++    init(&mut s, 1);
++    let prefill = s.plan().unwrap();
++    assert_eq!((prefill.kind, prefill.lanes[0].tokens), (GraphKind::Prefill, 64));
++    s.commit(&prefill, Fence(2)).unwrap();
++    s.complete(Fence(2), &records(leader, 2, 64, 0, -1, 1), Default::default())
++        .unwrap();
++    let request = s.request(leader).unwrap();
++    assert_eq!(request.phase, RequestPhase::Snapshot);
++    let capture = request.boundary_capture.unwrap();
++    assert_eq!((capture.consumed_tokens, capture.resume), (64, RequestPhase::Prefill));
 +    assert!(
 +        s.is_prefix_leader_active(found),
 +        "intermediate boundary snapshot resuming prefill must keep deeper-cut follower waiting"
@@ -1240,17 +1230,21 @@ index 1b05a92d..41971334 100644
 +    s.request_mut(leader).unwrap().boundary_capture.as_mut().unwrap().resume = RequestPhase::Decode;
 +    assert!(!s.is_prefix_leader_active(found));
 +}
++
++#[test]
+ fn migration_reservation_releases_prior_pins_when_a_later_checkpoint_is_not_ready() {
+     let mut s = scheduler(4, 16, 4);
+     s.set_device_pages(8);
 diff --git a/helios/src/server/config.rs b/helios/src/server/config.rs
-index fa20ad0e..0eb2b2cd 100644
 --- a/helios/src/server/config.rs
 +++ b/helios/src/server/config.rs
-@@ -555,6 +555,24 @@ impl Bootstrap {
+@@ -555,6 +555,24 @@
              scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
                  .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
          }
 +        if let Some(value) = object.get("scheduler_prefix_coalesce_wait_fraction") {
-+            reject_for_diffusion(
-+                model.contract.is_diffusion_only(),
++            reject_for_zero_kv(
++                model.contract.is_zero_kv(),
 +                "scheduler_prefix_coalesce_wait_fraction",
 +            )?;
 +            scheduling_policy.prefix_coalesce_wait_fraction = value.as_f64()
@@ -1261,15 +1255,15 @@ index fa20ad0e..0eb2b2cd 100644
 +            ("scheduler_prefix_coalesce_max_wait_ms", &mut scheduling_policy.prefix_coalesce_max_wait_ms),
 +        ] {
 +            if let Some(value) = object.get(name) {
-+                reject_for_diffusion(model.contract.is_diffusion_only(), name)?;
++                reject_for_zero_kv(model.contract.is_zero_kv(), name)?;
 +                *field = value.as_u64().ok_or_else(|| format!("{name} must be a nonnegative integer"))?;
 +            }
 +        }
 +        scheduling_policy.validate_prefix_policy()?;
          if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
-             reject_for_diffusion(
-                 model.contract.is_diffusion_only(),
-@@ -1345,6 +1363,30 @@ mod tests {
+             reject_for_zero_kv(
+                 model.contract.is_zero_kv(),
+@@ -1496,6 +1514,30 @@
                  assert_eq!(defaults.server.diffusion_scheduling_policy.step_age_price, 0.0);
                  assert!(defaults.server.diffusion_scheduling_policy.fairness > 0.0);
              }
@@ -1301,10 +1295,9 @@ index fa20ad0e..0eb2b2cd 100644
                  let mut overrides = configured.clone();
                  overrides["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index f27661d7..d5d98daa 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
-@@ -735,6 +735,7 @@ struct Incoming {
+@@ -842,6 +842,7 @@
      host_lookup_outcome: Option<crate::offload::LookupOutcome>,
      pool_plan: Option<crate::scheduler::AdmissionPlan>,
      restore_wait: RestoreWait,
@@ -1312,28 +1305,7 @@ index f27661d7..d5d98daa 100644
      /// Single-step vocabulary bitmask requested by `prompt.tml_guard` after a
      /// multi-token header/protocol violation. Consumed on the next generated token
      /// so the request immediately returns to unconstrained pipelined decoding.
-@@ -770,6 +771,20 @@ struct CapacityResources {
-     free_image_slots: usize,
- }
- 
-+impl CapacityResources {
-+    fn current(scheduler: &RequestScheduler) -> Self {
-+        Self {
-+            completed: scheduler.completed(),
-+            free_pages: scheduler.free_page_count(),
-+            free_writable_pages: scheduler.free_writable_page_count(),
-+            free_snapshots: scheduler.free_snapshot_count(),
-+            free_slots: scheduler.free_slot_count(),
-+            free_audio_slots: scheduler.free_audio_slot_count(),
-+            free_image_slots: scheduler.free_image_slot_count(),
-+        }
-+    }
-+}
-+
- impl AdmissionBlock {
-     fn is_blocked(self, resources: CapacityResources) -> bool {
-         match self {
-@@ -804,6 +819,66 @@ enum HostAdmission {
+@@ -936,6 +937,66 @@
      DeferredStoreInbound,
  }
  
@@ -1400,7 +1372,18 @@ index f27661d7..d5d98daa 100644
  /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
  /// once; a failed recompute admission still waits for resources instead of polling lookups.
  #[derive(Default)]
-@@ -996,17 +1071,33 @@ impl Incoming {
+@@ -1100,6 +1161,10 @@
+ 
+     fn is_group_follower(&self) -> bool {
+         matches!(self.blocked, Some(AdmissionBlock::GroupLeader(_)))
++    }
++
++    fn is_handoff(&self) -> bool {
++        self.prompt.prefix_handoff.is_some() || self.prompt.handoff_put.is_some()
+     }
+ 
+     fn spec(&self) -> RequestSpec {
+@@ -1128,17 +1193,33 @@
          self.pool_plan = None;
      }
  
@@ -1444,10 +1427,12 @@ index f27661d7..d5d98daa 100644
          }
      }
  
-@@ -1019,6 +1110,50 @@ impl Incoming {
+@@ -1149,6 +1230,50 @@
+                 self.blocked = None;
+             }
          }
-     }
- 
++    }
++
 +    fn poll_coalesce_wait(
 +        &mut self,
 +        scheduler: &RequestScheduler,
@@ -1490,32 +1475,30 @@ index f27661d7..d5d98daa 100644
 +            policy.prefix_coalesce_max_wait_ms as f64 / 1000.0,
 +        );
 +        std::time::Duration::from_secs_f64(seconds)
-+    }
-+
-     fn awaits_pool(&self, now: std::time::Instant) -> bool {
-         self.pool_lookup.as_ref().is_some_and(|ticket| {
-             matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
-@@ -1028,6 +1163,11 @@ impl Incoming {
-         })
      }
  
-+    fn admission_eligible(&self, resources: CapacityResources, now: std::time::Instant) -> bool {
-+        !self.blocked.is_some_and(|block| block.is_blocked(resources))
-+            && !self.awaits_pool(now) && !self.awaits_coalesce()
+     fn awaits_pool(&self, now: std::time::Instant) -> bool {
+@@ -1158,6 +1283,11 @@
+                     .pool_lookup_started
+                     .is_some_and(|started| now.saturating_duration_since(started) < ticket.grace())
+         })
 +    }
 +
++    fn admission_eligible(&self, resources: AdmissionResources, now: std::time::Instant) -> bool {
++        !self.blocked.is_some_and(|block| block.is_blocked(resources))
++            && !self.awaits_pool(now) && !self.awaits_coalesce()
+     }
+ 
      fn prompt_score_range(&self, start: usize, tokens: usize) -> std::ops::Range<usize> {
-         let first = (if start == 0 { 0 } else { start + 1 }).max(self.prompt_scored);
-         first..(start + tokens + 1).min(self.prompt_score_end)
-@@ -2809,6 +2949,7 @@ impl ModelRuntime {
+@@ -3421,6 +3551,7 @@
                  host_lookup_outcome: None,
                  pool_plan: None,
                  restore_wait: RestoreWait::default(),
 +                coalesce_wait: PrefixCoalesceWait::default(),
                  one_shot_mask: None,
                  fanout_leader: None,
-             };
-@@ -3059,8 +3200,7 @@ impl CopyoutResources {
+                 handoff_reply: Mutex::new(handoff_reply.take()),
+@@ -3674,8 +3805,7 @@
      fn capture(
          scheduler: &RequestScheduler,
          exports: usize,
@@ -1525,7 +1508,7 @@ index f27661d7..d5d98daa 100644
      ) -> Self {
          // Project only copy-out-relevant resource fields so observational gauges
          // (such as cached_pages_pinned, request_kv_pages, reserved_kv_pages, or
-@@ -3081,8 +3221,7 @@ impl CopyoutResources {
+@@ -3696,8 +3826,7 @@
              inbound_waiting: stats.inbound_waiting,
              checkpoint_anchor_guards: stats.checkpoint_anchor_guards,
              exports,
@@ -1535,19 +1518,20 @@ index f27661d7..d5d98daa 100644
          }
      }
  }
-@@ -4145,7 +4284,7 @@ impl<'a> Worker<'a> {
-             return std::time::Duration::from_micros(50);
+@@ -6221,7 +6350,7 @@
+                 std::time::Duration::from_millis(1),
+             );
          }
-         let now = std::time::Instant::now();
 -        if self
 +        let mut wait = if self
              .pending
              .iter()
              .any(|incoming| incoming.awaits_pool(now))
-@@ -4157,7 +4296,19 @@ impl<'a> Worker<'a> {
+@@ -6233,7 +6362,19 @@
              std::time::Duration::from_micros(100)
          } else {
              std::time::Duration::from_millis(2)
+-        }
 +        };
 +        if let Some(earliest_coalesce) = self
 +            .pending
@@ -1559,12 +1543,12 @@ index f27661d7..d5d98daa 100644
 +                .saturating_duration_since(now)
 +                .max(std::time::Duration::from_micros(50));
 +            wait = wait.min(remaining);
-         }
++        }
 +        wait
      }
  
      fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
-@@ -4395,7 +4546,7 @@ impl<'a> Worker<'a> {
+@@ -6606,7 +6747,7 @@
              if incoming.is_group_follower() {
                  continue;
              }
@@ -1573,7 +1557,7 @@ index f27661d7..d5d98daa 100644
          }
      }
  
-@@ -4917,100 +5068,127 @@ impl<'a> Worker<'a> {
+@@ -7198,93 +7339,136 @@
      ) -> Result<(bool, bool)> {
          self.reconcile_fanout_groups();
          let mut progress = false;
@@ -1598,9 +1582,10 @@ index f27661d7..d5d98daa 100644
                      && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                  {
 -                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
-+                    begin_pool_lookup(&self.scheduler, store.as_mut(), incoming);
-                 }
+-                }
 -                incoming.poll_pool_lookup();
++                    begin_pool_lookup(&self.scheduler, store.as_mut(), incoming);
++                }
 +                incoming.poll_pool_lookup(&pricing, self.store.as_deref_mut());
                  incoming.poll_restore_wait(now);
 +                if incoming.awaits_coalesce() {
@@ -1610,32 +1595,13 @@ index f27661d7..d5d98daa 100644
 +                    });
 +                }
              }
-             // Full scheduler stats would scan every cached checkpoint on each pass.
--            let resources = CapacityResources {
--                completed: self.scheduler.completed(),
--                free_pages: self.scheduler.free_page_count(),
--                free_writable_pages: self.scheduler.free_writable_page_count(),
--                free_snapshots: self.scheduler.free_snapshot_count(),
--                free_slots: self.scheduler.free_slot_count(),
--                free_audio_slots: self.scheduler.free_audio_slot_count(),
--                free_image_slots: self.scheduler.free_image_slot_count(),
--            };
+             let resources = AdmissionResources::snapshot(&self.scheduler);
 -            let now = std::time::Instant::now();
 -            let eligible = |incoming: &Incoming| {
 -                !incoming
 -                    .blocked
 -                    .is_some_and(|block| block.is_blocked(resources))
 -                    && !incoming.awaits_pool(now)
--            };
--            let parked = self
--                .parked
--                .iter()
--                .position(|(incoming, _)| eligible(incoming));
--            let (mut incoming, parked, position) = match parked {
--                Some(index) => {
--                    let (incoming, parked) = self.parked.remove(index).unwrap();
--                    (incoming, Some(parked), index)
-+            let resources = CapacityResources::current(&self.scheduler);
 +            let can_coalesce = coalescing_enabled && self.scheduler.has_inflight_prefill_leader();
 +            // A deferral changes only the queue entry. Scan on with the same GPU
 +            // storage quotes; the first admission attempt ends their lifetime.
@@ -1646,36 +1612,123 @@ index f27661d7..d5d98daa 100644
 +                let Some((is_parked, i, incoming)) = candidates.next() else { break 'admit };
 +                if !incoming.admission_eligible(resources, std::time::Instant::now()) {
 +                    continue;
-                 }
++                }
++                let cancelled = incoming.is_cancelled();
++                if cancelled || (incoming.prompt.logprobs && self.config.max_top_logprobs == 0) {
++                    drop(selections);
++                    let (mut rejected, parked) = if is_parked {
++                        let (request, parked) = self.parked.remove(i).unwrap();
++                        (request, Some(parked))
++                    } else {
++                        (self.pending.remove(i).unwrap(), None)
++                    };
++                    if !cancelled {
++                        rejected.reject_admission("logprobs are not available in this model core".into());
++                    } else if let Some(parked) = parked {
++                        rejected.finish_cancelled(parked.carried);
++                    } else {
++                        rejected.record_cancelled();
++                    }
++                    self.release_ephemeral_branch(rejected.ephemeral_branch_salt.take());
++                    continue 'admit;
++                }
++                if (incoming.prompt.data.audio_reference.is_some()
++                    && !self.scheduler.has_available_audio_slot())
++                    || (incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
++                        && !self.scheduler.has_available_image_slot())
++                {
++                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
++                    continue 'admit;
++                }
++                let mut refreshed = self.store.as_mut().filter(|store| store.pooled())
++                    .is_some_and(|store| begin_pool_lookup(&self.scheduler, store.as_mut(), incoming));
++                if incoming.awaits_pool(std::time::Instant::now()) {
++                    continue 'admit;
++                }
++                let prompt_logprobs = incoming.prompt_scored < incoming.prompt_score_end;
++                let mut spec = None;
++                let mut plan = None;
++                if can_coalesce && !is_parked && !incoming.is_handoff()
++                    && incoming.blocked.is_none() && incoming.restore_wait.started.is_none()
++                    && !prompt_logprobs && !incoming.coalesce_wait.completed
++                {
++                    if let Some(existing) = incoming.pool_plan.as_mut() {
++                        if !refreshed {
++                            refreshed = self.scheduler.refresh_admission_plan_in_place(existing).is_ok();
++                        }
++                    } else {
++                        let built = spec.get_or_insert_with(|| incoming.spec());
++                        plan = self.scheduler.plan_admission_with_core_parameters_and_salt(
++                            built,
++                            &incoming.prompt.core_parameters,
++                            incoming.effective_cache_salt(),
++                        ).ok();
++                    }
++                    if let Some(plan_ref) = incoming.pool_plan.as_ref().filter(|_| refreshed).or(plan.as_ref()) {
++                        selections.get_or_insert_with(|| self.scheduler.checkpoint_planning_scope());
++                        if let Some(leader) = self.scheduler.inflight_prefix_leader(plan_ref)
++                            && let Some(active) = &self.active[leader.handle.slot as usize]
++                            && active.request == leader.handle
++                            && !active.incoming.is_cancelled()
++                            && !active.incoming.is_handoff()
++                        {
++                            let host_covers = incoming.allows_host_lookup() && self.store.as_mut().is_some_and(|store| {
++                                pricing.covers_leader(store.as_mut(), incoming.pool_lookup.as_ref(), plan_ref, leader, &incoming.prompt)
++                            });
++                            if !host_covers {
++                                let wait = incoming.prefix_coalesce_budget(
++                                    &self.scheduler, plan_ref.resident_tokens(), leader.matched_tokens, self.prefill_rate,
++                                );
++                                if !wait.is_zero() {
++                                    incoming.coalesce_wait.defer(
++                                        leader,
++                                        wait,
++                                        self.scheduler.prefix_coalesce_stamp(),
++                                    );
++                                    continue;
++                                }
++                            }
++                        }
++                    }
++                }
++                let spec = spec.unwrap_or_else(|| incoming.spec());
++                let plan_refreshed = plan.is_some() || refreshed;
++                break (is_parked, i, spec, plan, plan_refreshed);
+             };
+-            let parked = self
+-                .parked
+-                .iter()
+-                .position(|(incoming, _)| eligible(incoming));
+-            let (mut incoming, parked, position) = match parked {
+-                Some(index) => {
+-                    let (incoming, parked) = self.parked.remove(index).unwrap();
+-                    (incoming, Some(parked), index)
+-                }
 -                None => {
 -                    let Some(index) = self.pending.iter().position(eligible) else {
 -                        break;
 -                    };
 -                    (self.pending.remove(index).unwrap(), None, index)
-+                if incoming.cancelled.load(Ordering::Acquire) {
-+                    if is_parked {
-+                        let (request, parked) = self.parked.remove(i).unwrap();
-+                        request.finish_cancelled(parked.carried);
-+                    } else {
-+                        self.pending.remove(i).unwrap().record_cancelled();
-+                    }
-+                    continue 'admit;
-                 }
--            };
+-                }
++            drop(selections);
++            let (mut incoming, parked) = if is_parked {
++                let (incoming, parked) = self.parked.remove(position).unwrap();
++                (incoming, Some(parked))
++            } else {
++                (self.pending.remove(position).unwrap(), None)
+             };
 -            if incoming.cancelled.load(Ordering::Acquire) {
 -                if let Some(parked) = &parked {
 -                    incoming.finish_cancelled(parked.carried);
 -                } else {
 -                    incoming.record_cancelled();
-+                if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
-+                    incoming.reject_admission("logprobs are not available in this model core".into());
-+                    if is_parked { self.parked.remove(i); } else { self.pending.remove(i); }
-+                    continue 'admit;
-                 }
+-                }
+-                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
 -                continue;
 -            }
 -            if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
 -                incoming.reject_admission("logprobs are not available in this model core".into());
+-                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
 -                continue;
 -            }
 -            if incoming.prompt.data.audio_reference.is_some()
@@ -1695,78 +1748,16 @@ index f27661d7..d5d98daa 100644
 -                match parked {
 -                    Some(parked) => self.parked.insert(position, (incoming, parked)),
 -                    None => self.pending.insert(position, incoming),
-+                if (incoming.prompt.data.audio_reference.is_some()
-+                    && !self.scheduler.has_available_audio_slot())
-+                    || (incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
-+                        && !self.scheduler.has_available_image_slot())
-+                {
-+                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
-+                    continue 'admit;
-+                }
-+                let mut refreshed = self.store.as_mut().filter(|store| store.pooled())
-+                    .is_some_and(|store| begin_pool_lookup(&self.scheduler, store.as_mut(), incoming));
-+                if incoming.awaits_pool(std::time::Instant::now()) {
-+                    continue 'admit;
-+                }
-+                let prompt_logprobs = incoming.prompt_scored < incoming.prompt_score_end;
-+                let mut spec = None;
-+                let mut plan = None;
-+                if !is_parked && incoming.blocked.is_none() && incoming.restore_wait.started.is_none()
-+                    && !prompt_logprobs && !incoming.coalesce_wait.completed
-+                    && can_coalesce
-+                {
-+                    if let Some(existing) = incoming.pool_plan.as_mut() {
-+                        if !refreshed {
-+                            refreshed = self.scheduler.refresh_admission_plan_in_place(existing).is_ok();
-+                        }
-+                    } else {
-+                        let built = spec.get_or_insert_with(|| incoming.spec());
-+                        plan = self.scheduler.plan_admission_with_core_parameters_and_salt(
-+                            built,
-+                            &incoming.prompt.core_parameters,
-+                            incoming.effective_cache_salt(),
-+                        ).ok();
-+                    }
-+                    if let Some(plan_ref) = incoming.pool_plan.as_ref().filter(|_| refreshed).or(plan.as_ref()) {
-+                        selections.get_or_insert_with(|| self.scheduler.checkpoint_planning_scope());
-+                        if let Some(leader) = self.scheduler.inflight_prefix_leader(plan_ref) {
-+                            let host_covers = incoming.allows_host_lookup() && self.store.as_mut().is_some_and(|store| {
-+                                pricing.covers_leader(store.as_mut(), incoming.pool_lookup.as_ref(), plan_ref, leader, &incoming.prompt)
-+                            });
-+                            if !host_covers {
-+                                let wait = incoming.prefix_coalesce_budget(
-+                                    &self.scheduler, plan_ref.resident_tokens(), leader.matched_tokens, self.prefill_rate,
-+                                );
-+                                if !wait.is_zero() {
-+                                    incoming.coalesce_wait.defer(
-+                                        leader,
-+                                        wait,
-+                                        self.scheduler.prefix_coalesce_stamp(),
-+                                    );
-+                                    continue;
-+                                }
-+                            }
-+                        }
-+                    }
-                 }
+-                }
 -                continue;
 -            }
 -            let mut plan_refreshed = if let Some(store) =
 -                self.store.as_mut().filter(|store| store.pooled())
 -            {
 -                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
-+                let spec = spec.unwrap_or_else(|| incoming.spec());
-+                let plan_refreshed = plan.is_some() || refreshed;
-+                break (is_parked, i, spec, plan, plan_refreshed);
-+            };
-+            drop(selections);
-+            let (mut incoming, parked) = if is_parked {
-+                let (incoming, parked) = self.parked.remove(position).unwrap();
-+                (incoming, Some(parked))
-             } else {
+-            } else {
 -                false
-+                (self.pending.remove(position).unwrap(), None)
-             };
+-            };
 -            if incoming.awaits_pool(std::time::Instant::now()) {
 -                match parked {
 -                    Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -1777,7 +1768,7 @@ index f27661d7..d5d98daa 100644
              let pending_pool_answer = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
                  matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
              });
-@@ -5023,10 +5201,10 @@ impl<'a> Worker<'a> {
+@@ -7297,10 +7481,10 @@
              let use_async_grammar = async_grammar_available
                  && incoming.prompt.grammar.is_some()
                  && incoming.one_shot_mask.is_none();
@@ -1791,16 +1782,16 @@ index f27661d7..d5d98daa 100644
              let mut moved_any = false;
              if let Some(exec) = executor
                  .as_deref_mut()
-@@ -5065,6 +5243,8 @@ impl<'a> Worker<'a> {
-             let admission = if let Some(store) =
-                 self.store.as_mut().filter(|_| incoming.allows_host_lookup() && !spec.prompt_logprobs)
-             {
+@@ -7340,6 +7524,8 @@
+                 (incoming.allows_host_lookup() || incoming.prompt.prefix_handoff.is_some())
+                     && !spec.prompt_logprobs;
+             let admission = if let Some(store) = self.store.as_mut().filter(|_| wants_host) {
 +                let queued_plan = preplanned.map(QueuedPlan::Owned)
 +                    .or_else(|| incoming.pool_plan.as_ref().map(QueuedPlan::Borrowed));
                  admit_with_host_store(
                      &mut self.scheduler,
                      store.as_mut(),
-@@ -5075,7 +5255,7 @@ impl<'a> Worker<'a> {
+@@ -7350,7 +7536,7 @@
                          core_parameters: &incoming.prompt.core_parameters,
                          cache_salt: effective_cache_salt,
                          pool_lookup: incoming.pool_lookup.as_ref(),
@@ -1808,11 +1799,11 @@ index f27661d7..d5d98daa 100644
 +                        queued_plan,
                          plan_refreshed,
                          accounting: checkpoint_accounting,
-                     },
-@@ -5084,6 +5264,19 @@ impl<'a> Worker<'a> {
-                     self.metrics,
-                     &mut incoming.restore_wait,
-                 )
+                         prefix_handoff: incoming.prompt.prefix_handoff.as_ref(),
+@@ -7383,6 +7569,19 @@
+                     )
+                     .map(|handle| HostAdmission::Admitted(handle, None))
+                 }
 +            } else if let Some(mut plan) = preplanned {
 +                let refreshed = if plan_refreshed {
 +                    Ok(())
@@ -1829,7 +1820,7 @@ index f27661d7..d5d98daa 100644
              } else {
                  admit_with_checkpoint_accounting(
                      &mut self.scheduler,
-@@ -7063,7 +7256,9 @@ impl<'a> Worker<'a> {
+@@ -9502,7 +9701,9 @@
              2_000_000u64.saturating_add(transfer_ns)
          };
          let mut progress = !events.is_empty();
@@ -1839,7 +1830,16 @@ index f27661d7..d5d98daa 100644
          let mut released = false;
          let mut fetched = false;
          let mut prefix_availability_changed = false;
-@@ -7091,10 +7286,12 @@ impl<'a> Worker<'a> {
+@@ -9520,7 +9721,7 @@
+                                 checkpoint,
+                                 Some(estimate_restore_ns(*bytes)),
+                             );
+-                            if store.has_confirmed_host_copy(key) != Some(false) {
++                            if self.store.as_ref().unwrap().has_confirmed_host_copy(key) != Some(false) {
+                                 self.scheduler
+                                     .set_checkpoint_host_stored(checkpoint, true);
+                             }
+@@ -9538,10 +9739,12 @@
                          .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
                      self.scheduler.unpin_checkpoint(checkpoint)?;
                      released = true;
@@ -1852,23 +1852,50 @@ index f27661d7..d5d98daa 100644
                      if let Some((_, existing)) = self
                          .deferred_stores
                          .iter_mut()
-@@ -7108,7 +7305,14 @@ impl<'a> Worker<'a> {
-                 StoreEvent::Fetched { key, result } => {
-                     let ok = result.is_ok();
-                     self.row_restore_latency.finish(&key, ok);
--                    requeued.extend(self.scheduler.finish_inbound(key, ok)?);
-+                    let failed = self.scheduler.finish_inbound(key, ok)?;
+@@ -9582,8 +9785,9 @@
+                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                     self.scheduler.unpin_checkpoint(checkpoint)?;
+                     released = true;
++                    sampled = None;
+                     if let Some(waiter) = handoff_waiter {
+-                        let scope_id = store.pool_scope_id();
++                        let scope_id = self.store.as_ref().unwrap().pool_scope_id();
+                         if result.is_ok() && !waiter.options.ephemeral {
+                             self.scheduler.mark_offered_publication(checkpoint);
+                         }
+@@ -9624,6 +9828,7 @@
+                 StoreEvent::HandoffDeferred { checkpoint, reason } => {
+                     self.scheduler.unpin_checkpoint(checkpoint)?;
+                     released = true;
++                    sampled = None;
+                     if let Some(mut waiter) = self.active_handoff_puts.remove(&checkpoint) {
+                         if !self.draining_for_sleep
+                             && !waiter.cancelled.load(Ordering::Acquire)
+@@ -9683,7 +9888,13 @@
+                                 .handoff_restore(super::metrics::HandoffRestoreOutcome::Hit);
+                         }
+                     }
+-                    requeued.extend(requeued_here);
 +                    if coalescing_enabled {
-+                        for handle in failed {
++                        for handle in requeued_here {
 +                            self.requeue(handle, false);
 +                        }
 +                    } else {
-+                        requeued.extend(failed);
++                        requeued.extend(requeued_here);
 +                    }
-                     if let Ok(bytes) = result {
-                         prefix_availability_changed = true;
-                         if let Some(id) = self.scheduler.cache().ready_by_prefix(&key) {
-@@ -7122,6 +7326,7 @@ impl<'a> Worker<'a> {
+                     if let Ok(bytes) = result
+                         && !was_ephemeral
+                         && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+@@ -9696,7 +9907,7 @@
+                     {
+                         self.scheduler
+                             .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+-                        if handoff_waiter_count > 0 && store.stats().slots_total == 0 {
++                        if handoff_waiter_count > 0 && poll_stats.slots_total == 0 {
+                             self.scheduler.suppress_pending_publication(id);
+                         }
+                         if fetched_from_local_host {
+@@ -9707,6 +9918,7 @@
                      // changing free counts. Its completion must still wake admissions.
                      released = true;
                      fetched = true;
@@ -1876,10 +1903,10 @@ index f27661d7..d5d98daa 100644
                  }
                  StoreEvent::ExportRequested {
                      export,
-@@ -7136,12 +7341,17 @@ impl<'a> Worker<'a> {
-                         .unwrap_or_else(|e| e.into_inner())
-                         .is_sleeping;
-                     if self.draining_for_sleep || is_sleeping {
+@@ -9726,12 +9938,17 @@
+                         || self.quiescing_store_for_balloon
+                         || is_sleeping
+                     {
 -                        store.export_refused(export, flare_selene::ExportRefusal::Busy);
 +                        self.store.as_mut().unwrap()
 +                            .export_refused(export, flare_selene::ExportRefusal::Busy);
@@ -1897,7 +1924,7 @@ index f27661d7..d5d98daa 100644
                              &mut self.exports,
                              next,
                              export,
-@@ -7154,10 +7364,12 @@ impl<'a> Worker<'a> {
+@@ -9744,10 +9961,12 @@
                      if let Some(id) = self.exports.remove(&export) {
                          self.scheduler.unpin_checkpoint(id)?;
                          released = true;
@@ -1910,8 +1937,42 @@ index f27661d7..d5d98daa 100644
          // Eviction notices precede the next `store`, so a pool never learns of a
          // replacement before the removal it replaces.
          for evicted in self.scheduler.take_evictions() {
-@@ -7288,12 +7500,40 @@ impl<'a> Worker<'a> {
-                     .fetch_add(1, Ordering::Relaxed);
+@@ -10039,7 +10258,7 @@
+             Waiting,
+             Unavailable,
+         }
+-        let mut reconsider = |id, reason: Option<StoreReason>, retry| {
++        let mut reconsider = |scheduler: &RequestScheduler, pending: &mut Pending, id, reason: Option<StoreReason>, retry| {
+             if let Some(&idx) = pending.at.get(&id) {
+                 if reason.is_some() {
+                     pending.list[idx].prior_retry = reason;
+@@ -10047,13 +10266,13 @@
+                 return Disposition::Claimed;
+             }
+             if retry {
+-                let Some(publication) = self.scheduler.publication(id) else {
++                let Some(publication) = scheduler.publication(id) else {
+                     return Disposition::Unavailable;
+                 };
+                 pending.claim(publication, reason, false);
+                 Disposition::Claimed
+             } else {
+-                let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
++                let Ok(checkpoint) = scheduler.cache().checkpoint(id) else {
+                     return Disposition::Unavailable;
+                 };
+                 blocked_ancestors.insert(checkpoint.prefix(), reason);
+@@ -10067,7 +10286,7 @@
+             // not disk space. Hold Budget and Queue retries until backoff expires.
+             let disk_blocked = store_stats.disk_write_backoff
+                 && matches!(reason, StoreReason::Budget | StoreReason::Queue);
+-            match reconsider(id, Some(reason), retry && !disk_blocked) {
++            match reconsider(&self.scheduler, &mut pending, id, Some(reason), retry && !disk_blocked) {
+                 Disposition::Claimed => {}
+                 Disposition::Waiting => {
+                     if seen_waiting.insert(id) {
+@@ -10080,21 +10299,27 @@
+                 }
              }
          }
 -        let resources = CopyoutResources::capture(
@@ -1920,44 +1981,34 @@ index f27661d7..d5d98daa 100644
 -            &self.parked,
 -            &self.pending,
 -        );
-+        if pending.list.is_empty() && self.deferred_copyouts.is_empty() {
-+            if coalescing_enabled && (released || fetched) && sampled.is_none() {
-+                let _ = self.store_admission(released, fetched);
-+            }
-+            self.copyout_resources = None;
-+            let mut active_queue_retries = HashSet::new();
-+            for &(id, reason) in &waiting {
-+                if reason == StoreReason::Queue {
-+                    active_queue_retries.insert(id);
-+                    self.queue_retry_seq.entry(id).or_insert_with(|| {
-+                        self.next_queue_retry_seq = self.next_queue_retry_seq.wrapping_add(1);
-+                        self.next_queue_retry_seq
-+                    });
-+                }
-+            }
-+            self.queue_retry_seq
-+                .retain(|id, _| active_queue_retries.contains(id));
-+            self.deferred_stores = waiting;
-+            // Store gauges change without events, so they are refreshed every pass.
-+            let stats = self.store.as_ref().unwrap().stats();
-+            self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
-+            self.metrics.store(stats);
-+            for handle in requeued {
-+                self.requeue(handle, false);
-+            }
-+            return Ok(progress);
-+        }
-+        let next = if coalescing_enabled {
+-        let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
+-        self.copyout_resources = Some(resources);
++        let has_copyouts = !pending.list.is_empty() || !self.deferred_copyouts.is_empty();
++        let next = if coalescing_enabled && (has_copyouts || released || fetched) {
 +            sampled.unwrap_or_else(|| self.store_admission(released, fetched))
-+        } else {
++        } else if has_copyouts {
 +            next_admission(&self.scheduler, &self.parked, &self.pending)
++        } else {
++            None
 +        };
 +        let store = self.store.as_mut().unwrap();
-+        let resources = CopyoutResources::capture(&self.scheduler, self.exports.len(), next);
-         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
-         self.copyout_resources = Some(resources);
++        let resources = has_copyouts.then(|| {
++            CopyoutResources::capture(&self.scheduler, self.exports.len(), next)
++        });
++        let retry_copyouts = retry || progress || self.copyout_resources != resources;
++        self.copyout_resources = resources;
          let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
-@@ -7460,7 +7700,6 @@ impl<'a> Worker<'a> {
+         let prev_deferred_copyouts: HashSet<crate::cache::CheckpointId> =
+             deferred_copyouts.iter().copied().collect();
+         let mut seen_copyouts = HashSet::new();
+         for id in deferred_copyouts {
+             if !seen_waiting.contains(&id)
+-                && let Disposition::Waiting = reconsider(id, None, retry_copyouts)
++                && let Disposition::Waiting = reconsider(&self.scheduler, &mut pending, id, None, retry_copyouts)
+                 && seen_copyouts.insert(id)
+             {
+                 self.deferred_copyouts.push(id);
+@@ -10245,7 +10470,6 @@
                  }
                  continue;
              }
@@ -1965,24 +2016,7 @@ index f27661d7..d5d98daa 100644
              if !self.scheduler.export_fits(publication.id, next) {
                  blocked_ancestors.insert(publication.key, None);
                  if !prev_deferred_copyouts.contains(&publication.id) {
-@@ -7780,15 +8019,7 @@ fn next_admission(
-     parked: &VecDeque<(Incoming, Parked<'_>)>,
-     pending: &VecDeque<Incoming>,
- ) -> Option<crate::scheduler::NextAdmission> {
--    let resources = CapacityResources {
--        completed: scheduler.completed(),
--        free_pages: scheduler.free_page_count(),
--        free_writable_pages: scheduler.free_writable_page_count(),
--        free_snapshots: scheduler.free_snapshot_count(),
--        free_slots: scheduler.free_slot_count(),
--        free_audio_slots: scheduler.free_audio_slot_count(),
--        free_image_slots: scheduler.free_image_slot_count(),
--    };
-+    let resources = CapacityResources::current(scheduler);
-     parked
-         .iter()
-         .map(|(incoming, _)| incoming)
-@@ -7805,6 +8036,125 @@ fn next_admission(
+@@ -10618,6 +10842,136 @@
          })
  }
  
@@ -1994,7 +2028,7 @@ index f27661d7..d5d98daa 100644
 +        let pricing = HostRestorePricing {
 +            scheduler, row_latency: &self.row_restore_latency, prefill_rate: self.prefill_rate,
 +        };
-+        let resources = CapacityResources::current(scheduler);
++        let resources = AdmissionResources::snapshot(scheduler);
 +        let now = std::time::Instant::now();
 +        let mut cuts = None;
 +        let mut next = None;
@@ -2036,7 +2070,7 @@ index f27661d7..d5d98daa 100644
 +}
 +
 +struct PricedRestore {
-+    hit: flare_selene::HostHit,
++    candidate: HostCandidate,
 +    transfer_seconds: f64,
 +    prefill_saved_seconds: f64,
 +}
@@ -2067,11 +2101,14 @@ index f27661d7..d5d98daa 100644
 +        let resident = plan.resident_tokens();
 +        let mut before = u64::MAX;
 +        let mut inputs = None;
-+        while let Some(hit) = store.lookup_for(ticket, history, resident, before) {
++        while let Some(HostCandidate { hit, split_child }) =
++            next_host_candidate(self.scheduler, store, ticket, history, resident, before)
++        {
 +            if hit.consumed_tokens < minimum_tokens {
 +                break;
 +            }
 +            let depth = hit.consumed_tokens;
++            let key = hit.key;
 +            let saved = estimated_prefill_saved_ns(
 +                self.scheduler, history.token_count() as usize, resident, depth, scored, spans,
 +                inputs.get_or_insert_with(|| conditioned_inputs_from_images(images)), self.prefill_rate,
@@ -2084,7 +2121,9 @@ index f27661d7..d5d98daa 100644
 +                };
 +                sample((depth.saturating_sub(resident), transfer, saved));
 +                flare_selene::worth_restore(transfer, saved).then_some(PricedRestore {
-+                    hit, transfer_seconds: transfer, prefill_saved_seconds: saved,
++                    candidate: HostCandidate { hit, split_child },
++                    transfer_seconds: transfer,
++                    prefill_saved_seconds: saved,
 +                })
 +            };
 +            let pooled_row = hit.pooled && hit.pages == 0;
@@ -2092,12 +2131,18 @@ index f27661d7..d5d98daa 100644
 +                return Some(restore);
 +            }
 +            // A local copy at the same endpoint can beat the pooled row's latency floor.
-+            if pooled_row
-+                && let Some(local) = store.lookup(history, resident, before)
-+                && !local.pooled && local.consumed_tokens == depth
-+                && let Some(restore) = quote(local)
-+            {
-+                return Some(restore);
++            if pooled_row {
++                let local = if split_child.is_some() {
++                    store.lookup_row(history, key)
++                } else {
++                    store.lookup(history, resident, before)
++                };
++                if let Some(local) = local
++                    && !local.pooled && local.consumed_tokens == depth
++                    && let Some(restore) = quote(local)
++                {
++                    return Some(restore);
++                }
 +            }
 +            before = depth;
 +        }
@@ -2108,7 +2153,7 @@ index f27661d7..d5d98daa 100644
  /// Answers one export request in the iteration it arrived: validate, check
  /// headroom, pin, then describe the chain to the store. Nothing is pinned after
  /// a refusal, and the pin is recorded before the store hears of the export.
-@@ -7857,7 +8207,7 @@ fn issue_pool_lookup(incoming: &mut Incoming, store: &mut dyn flare_selene::Host
+@@ -10670,7 +11024,7 @@
  }
  
  fn begin_pool_lookup(
@@ -2117,7 +2162,7 @@ index f27661d7..d5d98daa 100644
      store: &mut dyn flare_selene::HostStore,
      incoming: &mut Incoming,
  ) -> bool {
-@@ -7977,30 +8327,6 @@ fn estimated_prefill_saved_ns(
+@@ -10800,30 +11154,6 @@
          })
  }
  
@@ -2148,7 +2193,7 @@ index f27661d7..d5d98daa 100644
  fn conditioned_inputs_from_images(
      images: &[crate::frontend::images::PreparedImageInput],
  ) -> Vec<crate::scheduler::ConditionedInput> {
-@@ -8010,6 +8336,11 @@ fn conditioned_inputs_from_images(
+@@ -10833,6 +11163,11 @@
          .collect()
  }
  
@@ -2160,7 +2205,7 @@ index f27661d7..d5d98daa 100644
  struct HostAdmissionProbe<'a> {
      spec: RequestSpec,
      prefill_spans: &'a [std::ops::Range<usize>],
-@@ -8017,7 +8348,7 @@ struct HostAdmissionProbe<'a> {
+@@ -10840,7 +11175,7 @@
      core_parameters: &'a crate::model::CoreParameters,
      cache_salt: Option<&'a str>,
      pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
@@ -2168,8 +2213,8 @@ index f27661d7..d5d98daa 100644
 +    queued_plan: Option<QueuedPlan<'a>>,
      plan_refreshed: bool,
      accounting: Option<crate::scheduler::CheckpointAccounting>,
- }
-@@ -8042,15 +8373,16 @@ fn peek_inbound_for_migration(
+     prefix_handoff: Option<&'a PrefixHandoff>,
+@@ -10926,15 +11261,16 @@
          plan.resident_tokens(),
          before,
      ) {
@@ -2177,22 +2222,22 @@ index f27661d7..d5d98daa 100644
 +        let prefill_saved_seconds = estimated_prefill_saved_ns(
              scheduler,
 -            spec,
--            &incoming.prompt.data.spans,
--            &conditioned_inputs,
 +            spec.prompt.len(),
-             plan.resident_tokens(),
-             hit.consumed_tokens,
++            plan.resident_tokens(),
++            hit.consumed_tokens,
 +            spec.prompt_logprobs,
-+            &incoming.prompt.data.spans,
-+            &conditioned_inputs,
+             &incoming.prompt.data.spans,
+             &conditioned_inputs,
+-            plan.resident_tokens(),
+-            hit.consumed_tokens,
              prefill_rate,
 -        );
 +        ) as f64 * 1e-9;
          let source = row_restore_source(&hit);
          let transfer_seconds = if hit.pages == 0 {
              hit.estimated_seconds
-@@ -8093,8 +8425,13 @@ fn admit_with_host_store(
-         accounting,
+@@ -10981,8 +11317,13 @@
+         prefix_handoff,
      } = probe;
      let plan = match (queued_plan, plan_refreshed) {
 -        (Some(plan), true) => plan.clone(),
@@ -2207,7 +2252,7 @@ index f27661d7..d5d98daa 100644
              let mut plan = plan.clone();
              scheduler.refresh_admission_plan_in_place(&mut plan)?;
              plan
-@@ -8122,77 +8459,17 @@ fn admit_with_host_store(
+@@ -11141,89 +11482,24 @@
                  None,
              ));
          }
@@ -2216,9 +2261,14 @@ index f27661d7..d5d98daa 100644
 -        let mut before = u64::MAX;
          let mut cost_samples = Vec::new();
 -        let selected = loop {
--            let Some(hit) =
--                store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
--            else {
+-            let Some(HostCandidate { hit, split_child }) = next_host_candidate(
+-                scheduler,
+-                store,
+-                pool_lookup,
+-                plan.history(),
+-                plan.resident_tokens(),
+-                before,
+-            ) else {
 -                break None;
 -            };
 -            let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
@@ -2240,86 +2290,98 @@ index f27661d7..d5d98daa 100644
 -            };
 -            cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
 -            if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
--                break Some((hit, source, transfer_seconds, prefill_saved_seconds));
+-                break Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds));
 -            }
 -            // A slow pooled row-only source can be ranked ahead of an affordable local copy
 -            // at the same endpoint. Check the local store before shrinking `before` past it.
--            if hit.pooled
--                && hit.pages == 0
--                && let Some(local_hit) =
--                    store.lookup(plan.history(), plan.resident_tokens(), before)
--                && !local_hit.pooled
--                && local_hit.consumed_tokens == hit.consumed_tokens
--            {
--                let local_source = row_restore_source(&local_hit);
--                let local_transfer_seconds = if local_hit.pages == 0 {
--                    local_hit
--                        .estimated_seconds
--                        .max(row_restore_latency.estimate_seconds(local_source))
+-            if hit.pooled && hit.pages == 0 {
+-                let local_hit = if split_child.is_some() {
+-                    store.lookup_row(plan.history(), hit.key)
 -                } else {
--                    local_hit.estimated_seconds
+-                    store.lookup(plan.history(), plan.resident_tokens(), before)
 -                };
--                cost_samples.push((
--                    missing_tokens,
--                    local_transfer_seconds,
--                    prefill_saved_seconds,
--                ));
--                if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
--                    break Some((
--                        local_hit,
--                        local_source,
+-                if let Some(local_hit) = local_hit
+-                    && !local_hit.pooled
+-                    && local_hit.consumed_tokens == hit.consumed_tokens
+-                {
+-                    let local_source = row_restore_source(&local_hit);
+-                    let local_transfer_seconds = if local_hit.pages == 0 {
+-                        local_hit
+-                            .estimated_seconds
+-                            .max(row_restore_latency.estimate_seconds(local_source))
+-                    } else {
+-                        local_hit.estimated_seconds
+-                    };
+-                    cost_samples.push((
+-                        missing_tokens,
 -                        local_transfer_seconds,
 -                        prefill_saved_seconds,
 -                    ));
+-                    if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
+-                        break Some((
+-                            local_hit,
+-                            split_child,
+-                            local_source,
+-                            local_transfer_seconds,
+-                            prefill_saved_seconds,
+-                        ));
+-                    }
 -                }
 -            }
 -            outcome = LookupOutcome::CostRejected;
 -            before = hit.consumed_tokens;
 -        };
 +        let pricing = HostRestorePricing { scheduler, row_latency: row_restore_latency, prefill_rate };
-+        let selected = pricing.select(store, pool_lookup, &plan, 0, spec.prompt_logprobs, prefill_spans, conditioned_images,
-+            |sample| cost_samples.push(sample));
++        let selected = pricing.select(
++            store, pool_lookup, &plan, 0, spec.prompt_logprobs, prefill_spans,
++            conditioned_images, |sample| cost_samples.push(sample),
++        );
          let record_cost_samples = |samples: &[(u64, f64, f64)]| {
              for &(missing, transfer, saved) in samples {
                  metrics.host_lookup_cost(missing, transfer, saved);
              }
          };
--        let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-+        let Some(PricedRestore { hit, transfer_seconds, prefill_saved_seconds }) = selected else {
+         let host_lookup_tokens = (spec.prompt.len() as u64).saturating_sub(plan.resident_tokens());
+-        let Some((hit, split_child, source, transfer_seconds, prefill_saved_seconds)) = selected
+-        else {
++        let Some(PricedRestore {
++            candidate: HostCandidate { hit, split_child },
++            transfer_seconds,
++            prefill_saved_seconds,
++        }) = selected else {
 +            let outcome = if cost_samples.is_empty() { LookupOutcome::NoMatch } else { LookupOutcome::CostRejected };
              let handle = scheduler.admit_planned_with_checkpoint_accounting(
                  spec,
                  plan,
-@@ -8275,7 +8552,7 @@ fn admit_with_host_store(
-         let row_only = hit.pages == 0;
+@@ -11309,7 +11585,7 @@
+         let fetched_from_local_host = !hit.pooled && hit.tier != flare_selene::Tier::Gpu;
          let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
          if row_only {
 -            row_restore_latency.start(key, source);
 +            row_restore_latency.start(key, row_restore_source(&hit));
          }
          if store.fetch(hit, ticket).is_err() {
-             if row_only {
-@@ -8707,6 +8984,7 @@ mod tests {
+             inbound_host_stored_fetches.remove(&key);
+@@ -11758,6 +12034,7 @@
              host_lookup_outcome: None,
              pool_plan: None,
              restore_wait: RestoreWait::default(),
 +            coalesce_wait: PrefixCoalesceWait::default(),
              one_shot_mask: None,
              fanout_leader: None,
-         };
+             handoff_reply: Mutex::new(None),
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index f56986e8..c5b4a3c6 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
-@@ -293,6 +293,7 @@ impl Fixture {
+@@ -303,6 +303,7 @@
                  host_lookup_outcome: None,
                  pool_plan: None,
                  restore_wait: RestoreWait::default(),
 +                coalesce_wait: PrefixCoalesceWait::default(),
                  one_shot_mask: None,
                  fanout_leader: None,
-             },
-@@ -2550,13 +2551,14 @@ impl flare_selene::HostStore for FakeStore {
+                 handoff_reply: Mutex::new(None),
+@@ -2891,13 +2892,14 @@
          before: u64,
      ) -> Option<flare_selene::HostHit> {
          self.tickets_seen.push(ticket.is_some());
@@ -2341,10 +2403,59 @@ index f56986e8..c5b4a3c6 100644
          {
              return Some(hit);
          }
-@@ -3370,6 +3372,187 @@ fn host_restore_waits_for_free_inbound_slot_and_restores() {
+@@ -3726,6 +3728,237 @@
+         restored.incoming.host_lookup_outcome,
+         Some(crate::offload::LookupOutcome::Admitted)
      ));
- }
- 
++}
++
++#[test]
++fn prefix_coalesce_never_delays_or_waits_on_a_strict_handoff_claim() {
++    for handoff_first in [false, true] {
++        let fixture = Fixture::new();
++        let (sender, receiver) = mpsc::channel();
++        let mut worker = fixture.worker(receiver);
++        worker.scheduler.configure_policy(crate::scheduler::PolicyConfig {
++            prefix_coalesce_min_wait_ms: 5_000,
++            prefix_coalesce_max_wait_ms: 5_000,
++            ..Default::default()
++        }).unwrap();
++        let (ordinary, _reader) = fixture.incoming(vec![0; 70], 4);
++        let (mut claim, reader, mut hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
++        let scope_id = [7; 32];
++        let key = hit.key;
++        claim.prompt.prefix_handoff = Some(PrefixHandoff {
++            key,
++            scope_id,
++            ephemeral: false,
++            ephemeral_salt: None,
++            strict: true,
++        });
++        hit.pooled = true;
++        let mut store = FakeStore::new(None);
++        store.pooled = true;
++        store.pool_ready = true;
++        store.scope_id = Some(scope_id);
++        store.direct_hit = Some(hit);
++        worker.attach_store(Some(Box::new(store)));
++        let requests = if handoff_first { [claim, ordinary] } else { [ordinary, claim] };
++        for request in requests {
++            sender.send(WorkerMessage::Text(vec![request])).unwrap();
++        }
++        let _ = worker.admit().unwrap();
++        assert!(worker.pending.is_empty());
++        assert_eq!(worker.active.iter().flatten().count(), 2);
++        assert_eq!(fake_store(&mut worker).direct_hits, vec![(key, 0, false)]);
++        fake_store(&mut worker).events.push_back(flare_selene::StoreEvent::Fetched {
++            key,
++            result: Err("claim expired".into()),
++        });
++        worker.service_store().unwrap();
++        assert!(worker.parked.is_empty());
++        assert!(matches!(reader.failure(), Error::Admission(AdmissionError::Unavailable(_))));
++    }
++}
++
 +#[test]
 +fn host_restore_wait_competes_with_a_live_prefix_leader() {
 +    for depth in [69, 70] {
@@ -2459,6 +2570,8 @@ index f56986e8..c5b4a3c6 100644
 +        let _ = worker.admit().unwrap();
 +        if restores {
 +            assert!(worker.pending.is_empty());
++            let stats = worker.scheduler.stats();
++            assert_eq!((stats.host_lookups, stats.host_lookup_tokens), (1, 70));
 +            let active = worker.active[1].as_ref().unwrap();
 +            assert_eq!(worker.scheduler.request(active.request).unwrap().phase, RequestPhase::Inbound);
 +            assert_eq!(fake_store(&mut worker).fetched[0].1.key, hit.key);
@@ -2466,7 +2579,8 @@ index f56986e8..c5b4a3c6 100644
 +            assert_eq!(worker.pending.len(), 1, "cost-rejected host hit must wait for the leader");
 +            assert_eq!(worker.pending[0].coalesce_wait.leader, Some(target));
 +            assert!(fake_store(&mut worker).fetched.is_empty());
-+            assert_eq!(worker.scheduler.stats().host_lookups, 0);
++            let stats = worker.scheduler.stats();
++            assert_eq!((stats.host_lookups, stats.host_lookup_tokens), (0, 0));
 +        }
 +    }
 +}
@@ -2524,15 +2638,15 @@ index f56986e8..c5b4a3c6 100644
 +            assert_eq!(fake_store(&mut worker).fetched[0].1.key, hit.key);
 +        }
 +    }
-+}
-+
- #[test]
- fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
-     let fixture = Fixture::new();
-@@ -3924,6 +4107,103 @@ fn a_store_that_rejects_a_pinned_export_gets_the_pin_back() {
-     assert!(worker.exports.is_empty());
  }
  
+ #[test]
+@@ -4292,6 +4525,103 @@
+     worker.service_store().unwrap();
+     assert_eq!(pins(&worker, id), base);
+     assert!(worker.exports.is_empty());
++}
++
 +#[test]
 +fn export_headroom_skips_waiting_follower_until_its_deadline() {
 +    let mut fixture = Fixture::new();
@@ -2628,12 +2742,10 @@ index f56986e8..c5b4a3c6 100644
 +    let live = worker.active.iter().flatten().map(|a| worker.scheduler.request(a.request).unwrap())
 +        .find(|r| r.prompt_tokens == 250).unwrap();
 +    assert_eq!((live.phase, live.reused_prompt_tokens()), (RequestPhase::Restore, 70));
-+}
-+
+ }
+ 
  #[test]
- fn an_export_is_refused_when_the_next_admission_would_no_longer_fit() {
-     let mut fixture = Fixture::new();
-@@ -9531,14 +9811,10 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
+@@ -9944,14 +10274,10 @@
      // `deferred_copyouts` before any real headroom changes.
      assert_eq!(worker.scheduler.stats().cached_pages_pinned, 1);
      let saved_resources = worker.copyout_resources;
@@ -2650,10 +2762,12 @@ index f56986e8..c5b4a3c6 100644
      );
      worker.service_store().unwrap();
      assert_eq!(worker.copyout_resources, saved_resources);
-@@ -17114,6 +17390,362 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
+@@ -17664,6 +17990,362 @@
+     assert!(paused_snap.healthy);
+     assert!(!paused_snap.accepting);
      assert!(!paused_snap.ready);
- }
- 
++}
++
 +#[test]
 +fn coalesce_wait_requires_matching_parameters_and_conditioning() {
 +    let mut fixture = Fixture::new();
@@ -3008,12 +3122,21 @@ index f56986e8..c5b4a3c6 100644
 +        2,
 +        "both leader and divergent follower must admit immediately"
 +    );
-+}
-+
+ }
+ 
  #[test]
- fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags_leaked_work() {
-     struct UndrainedMock(bool);
-@@ -22930,12 +23562,16 @@ fn queued_vision_request_readmits_when_its_pool_lookup_resolves() {
+@@ -27064,6 +27746,10 @@
+     // (queue full) so no host copy exists when warm_index sleep runs.
+     let mut store = FakeStore::new(None);
+     store.pooled = true;
++    let mut candidate = pool_dram_candidate(key);
++    candidate.plan.level = flare_selene::levels::Level::NeighbourGpu;
++    candidate.tier = flare_selene::Tier::Gpu;
++    store.pool_candidates.push(candidate);
+     store.pool_hit = Some(peer_gpu_hit);
+     store.store_outcomes = std::iter::repeat_n(
+         flare_selene::StoreOutcome::Retry(flare_selene::StoreReason::Queue),
+@@ -28840,12 +29526,16 @@
          LookupState::Pending
      ));
  

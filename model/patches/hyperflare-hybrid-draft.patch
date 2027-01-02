@@ -1,8 +1,8 @@
 diff --git a/flare-cli/src/cli.rs b/flare-cli/src/cli.rs
-index ac41b4c04937191150db82b1f63eb3caa2cea7a4..1c6ec3cbb513d5bf2b284e4ad08d989218d82bed 100644
+index 435caf5..e347513 100644
 --- a/flare-cli/src/cli.rs
 +++ b/flare-cli/src/cli.rs
-@@ -1178,7 +1178,7 @@ pub struct ServerOptions {
+@@ -1356,7 +1356,7 @@ pub struct ServerOptions {
  #[derive(Clone, Debug, Args)]
  #[command(
      args_override_self = true,
@@ -11,40 +11,8 @@ index ac41b4c04937191150db82b1f63eb3caa2cea7a4..1c6ec3cbb513d5bf2b284e4ad08d9892
  )]
  pub struct Run {
      /// Local core, MODEL[@VERSION], or Hugging Face repository; local models resolve first.
-diff --git a/helios/src/model.rs b/helios/src/model.rs
-index d9faa81190f4883f64d9b6df3cdd3809cc447357..f49698065c309b1a19264ebb5910f51fb5c28a0d 100644
---- a/helios/src/model.rs
-+++ b/helios/src/model.rs
-@@ -431,6 +431,8 @@ pub fn scheduler_capabilities_with_manifest(
-     Ok(capabilities)
- }
- 
-+pub(crate) const QWEN4_DRAFT_TRACE_TAG: i64 = 0x5144i64 << 48;
-+
- pub fn validate_completion(
-     config: &ModelConfig,
-     contract: &contract::GraphContract,
-@@ -440,7 +442,17 @@ pub fn validate_completion(
-     if ((record.status == 1 || record.status == 2)
-         && record.token_id >= config.contract.vocabulary as i64)
-         || record.vector.as_ref().is_some_and(|v| {
--            v.model_reserved != -1
-+            let reserved_valid = v.model_reserved == -1
-+                || (matches!(config.model_id.as_str(),
-+                        "Qwen4-35B-A3B" |
-+                        "nokeepai-Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1f7840a408eb57cc64f5460ef07f2")
-+                    && config.contract.vocabulary == 248_320
-+                    && kind == GraphKind::Speculative
-+                    && matches!(record.status, 1 | 2)
-+                    && v.emitted_count > 0
-+                    && (0..=7).contains(&v.offered_drafts)
-+                    && (v.model_reserved ^ QWEN4_DRAFT_TRACE_TAG) >> (4 * v.offered_drafts) == 0);
-+            !reserved_valid
-                 || v.tokens
-                     .iter()
-                     .any(|id| *id >= config.contract.vocabulary as i64)
 diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
-index 59232374e47a6a96967a007d58ccda0bc91800b1..da28ca6da4236a9b49bc757945a93e6defd438b3 100644
+index c8ea3a1..ebbfd6b 100644
 --- a/helios/src/model/tests.rs
 +++ b/helios/src/model/tests.rs
 @@ -944,6 +944,32 @@ fn completion_frontiers_follow_declared_history_cursor() {
@@ -80,12 +48,44 @@ index 59232374e47a6a96967a007d58ccda0bc91800b1..da28ca6da4236a9b49bc757945a93e6d
  #[test]
  fn invalid_sources_and_storage_views_reject_before_packing() {
      let config = config();
+diff --git a/helios/src/model.rs b/helios/src/model.rs
+index cb420cb..e36438a 100644
+--- a/helios/src/model.rs
++++ b/helios/src/model.rs
+@@ -486,6 +486,8 @@ pub fn mixed_prompt_conditioning(
+     Ok(entries)
+ }
+ 
++pub(crate) const QWEN4_DRAFT_TRACE_TAG: i64 = 0x5144i64 << 48;
++
+ pub fn validate_completion(
+     config: &ModelConfig,
+     contract: &contract::GraphContract,
+@@ -495,7 +497,17 @@ pub fn validate_completion(
+     if ((record.status == 1 || record.status == 2)
+         && record.token_id >= config.contract.vocabulary as i64)
+         || record.vector.as_ref().is_some_and(|v| {
+-            v.model_reserved != -1
++            let reserved_valid = v.model_reserved == -1
++                || (matches!(config.model_id.as_str(),
++                        "Qwen4-35B-A3B" |
++                        "nokeepai-Qwen4-35B-A3B-Unbound-NVFP4-2925ce097da1f7840a408eb57cc64f5460ef07f2")
++                    && config.contract.vocabulary == 248_320
++                    && kind == GraphKind::Speculative
++                    && matches!(record.status, 1 | 2)
++                    && v.emitted_count > 0
++                    && (0..=7).contains(&v.offered_drafts)
++                    && (v.model_reserved ^ QWEN4_DRAFT_TRACE_TAG) >> (4 * v.offered_drafts) == 0);
++            !reserved_valid
+                 || v.tokens
+                     .iter()
+                     .any(|id| *id >= config.contract.vocabulary as i64)
 diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
-index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df0515dc45b71 100644
+index 2500c11..af3daaa 100644
 --- a/helios/src/server/metrics.rs
 +++ b/helios/src/server/metrics.rs
-@@ -545,7 +545,7 @@ pub(super) struct Metrics {
-     launches: [AtomicU64; 13],
+@@ -607,7 +607,7 @@ pub(super) struct Metrics {
+     launches: [AtomicU64; 14],
      sampling_launches: [AtomicU64; 5],
      speculative: Vec<Vec<RoundMetrics>>,
 -    draft_sources: Vec<[AtomicU64; 2]>,
@@ -93,7 +93,7 @@ index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df051
      mixed_grammar_decode_steps: AtomicU64,
      constrained_max_inflight: AtomicU64,
      cache_lookups: AtomicU64,
-@@ -981,9 +981,11 @@ impl Metrics {
+@@ -1104,9 +1104,11 @@ impl Metrics {
                  .accepted
                  .fetch_add(v.accepted_drafts as u64, Ordering::Relaxed);
              for depth in 0..v.offered_drafts as usize {
@@ -107,19 +107,23 @@ index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df051
                  }
              }
          }
-@@ -1639,14 +1641,16 @@ impl Metrics {
+@@ -1851,18 +1853,17 @@ impl Metrics {
              self.speculative_draft_tokens,
          );
          text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
 -        for (index, outcomes) in self.draft_sources.iter().enumerate() {
 +        for (index, sources) in self.draft_sources.iter().enumerate() {
              let depth = index + 1;
--            for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
--                let value = count.load(Ordering::Relaxed);
--                let _ = writeln!(
--                    text,
--                    "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
--                );
+-            let offered = outcomes[0].load(Ordering::Relaxed);
+-            let accepted = outcomes[1].load(Ordering::Relaxed);
+-            let _ = writeln!(
+-                text,
+-                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"offered\"}} {offered}"
+-            );
+-            let _ = writeln!(
+-                text,
+-                "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"accepted\"}} {accepted}"
+-            );
 +            for (source, outcomes) in ["mtp", "copy"].into_iter().zip(sources) {
 +                for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
 +                    let value = count.load(Ordering::Relaxed);
@@ -128,10 +132,11 @@ index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df051
 +                        "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"{source}\",outcome=\"{outcome}\"}} {value}"
 +                    );
 +                }
-             }
++            }
          }
          text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
-@@ -3075,10 +3079,11 @@ mod tests {
+         for (reason, label) in FinishReason::LABELS {
+@@ -3504,10 +3505,11 @@ mod tests {
              "flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 1",
              "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 1",
              "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0",
@@ -144,7 +149,7 @@ index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df051
      }
  
      #[test]
-@@ -3568,6 +3573,21 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
+@@ -4000,6 +4002,21 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
      assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 1"));
  }
  
@@ -166,20 +171,20 @@ index 457bfdad794c4a2bf682c2df8483ad8686a71609..6ee404cbc3e5b6b679e6e45cd43df051
  #[cfg(test)]
  #[test]
  fn core_capacity_sizes_metrics_to_declared_draft_depth() {
-@@ -3583,7 +3603,7 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
+@@ -4015,7 +4032,7 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
          metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
          assert_eq!(metrics.speculative[0].len(), capacity);
          assert_eq!(metrics.draft_sources.len(), drafts);
 -        assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
 +        assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
-     }
- }
- 
+         let drafts = u16::try_from(drafts).unwrap();
+         metrics.progress(0, capacity, 1, &[(drafts, drafts)]);
+         let text = metrics.render();
 diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
-index f27661d7cf3e00b33b3b2d5c8d9c2da97e2aaf27..f178a2a64699fcdce932c71d33563386fea97cf6 100644
+index 85a3358..aba231a 100644
 --- a/helios/src/server/runtime.rs
 +++ b/helios/src/server/runtime.rs
-@@ -5576,6 +5576,39 @@ impl<'a> Worker<'a> {
+@@ -7789,6 +7789,39 @@ impl<'a> Worker<'a> {
                      if let Some(vector) = record.vector.as_ref() {
                          let offered =
                              (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
@@ -216,6 +221,6 @@ index f27661d7cf3e00b33b3b2d5c8d9c2da97e2aaf27..f178a2a64699fcdce932c71d33563386
 +                                }
 +                            }
 +                        }
-                         verification_drafts += offered as u64;
                          if offered > 0 {
-                             let accepted_drafts =
+                             let accepted_drafts = (vector.accepted_drafts as usize).min(offered);
+                             let buf = drafts.get_or_insert_with(|| {

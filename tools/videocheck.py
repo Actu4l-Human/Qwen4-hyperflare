@@ -17,7 +17,8 @@ import media_input
 import visioncheck
 
 MIME = {'.webm': 'video/webm', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska'}
-QUESTION = 'Which shape appears first and which appears later? Name colour and shape in order.'
+QUESTION = ('Which shape appears first and which appears later? Name colour and shape in order. '
+            'Reply in two lines, each just the color followed by the shape, with no formatting or other text.')
 
 
 def default_clip():

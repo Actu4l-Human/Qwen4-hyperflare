@@ -95,7 +95,8 @@ def verify():
     for name in sorted(locked - core_paths(config, locked)):
         problems.append(f'not core: {name}')
     for name in sorted(core_paths(config, names) - locked):
-        problems.append(f'unlocked: {name}')
+        if os.path.lexists(ROOT / name):
+            problems.append(f'unlocked: {name}')
     if problems:
         raise ValueError('\n'.join(problems))
     return config, lock['files'], names

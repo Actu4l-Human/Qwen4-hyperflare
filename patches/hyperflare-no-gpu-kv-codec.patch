@@ -32,24 +32,19 @@ index 98037804..e66e017b 100644
  `$TMPDIR`. `[paths] cuda` selects a toolkit directory; otherwise non-Windows
  hosts follow `CUDA_HOME` and `/usr/local/cuda` rules in
 diff --git a/docs/prefix-cache-offload.md b/docs/prefix-cache-offload.md
-index 080ded40..5be5b9b3 100644
 --- a/docs/prefix-cache-offload.md
 +++ b/docs/prefix-cache-offload.md
-@@ -49,7 +49,13 @@ Ignition export into a cubin stored in the signed core as
+@@ -49,7 +49,9 @@
  `CodecLayout.gpu_module`, loaded lazily via `cuModuleLoadData` only in `gpu`
  mode (no CUDA compiler needed for `cargo` builds; `CUDA_DISABLE_JIT=1` honored;
  cores lacking `gpu_module` support `off`/`cpu` and fail `gpu` at startup
--suggesting `cpu` or re-export). During export of paged-KV recipes, Ignition
-+suggesting `cpu` or re-export). Passing `--no-gpu-kv-codec` to `ignition export`
-+omits the embedded `kv_codec_gpu` cubin and skips the GPU KV codec SM
-+reservation so preparation tunes and captures against the full device SM count
-+(useful on small-SM unified-memory GPUs where `off` or `cpu` KV compression is
-+used; enabling `--lossless-kv-compression gpu` later requires re-exporting
-+without `--no-gpu-kv-codec`). When GPU KV codec embedding is enabled (the default for paged-KV
-+recipes), Ignition
- queries the device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and
- caps the active preparation SM budget to the compute SMs remaining after
- reserving the aligned GPU KV codec partition (matching Helios's
+-suggesting `cpu` or re-export). During preparation, Ignition queries the
++suggesting `cpu` or re-export). `ignition export --no-gpu-kv-codec` omits
++the cubin and skips the codec SM reservation. A recipe's persistent worker
++still reserves its own partition. During preparation, Ignition queries the
+ device's CUDA SM resource alignment (`cuDeviceGetDevResource`) and caps the
+ active preparation SM budget to the compute SMs remaining after reserving the
+ aligned GPU KV codec partition for paged-KV exports, any recipe-declared
 diff --git a/ignition/cli/__init__.py b/ignition/cli/__init__.py
 index 585a97b3..ae21e1d0 100644
 --- a/ignition/cli/__init__.py
@@ -173,10 +168,9 @@ index 17c53d2a..0a30e7fa 100644
  
  SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
 diff --git a/ignition/preparation/runtime_core.py b/ignition/preparation/runtime_core.py
-index 9a5a8f95..fa24d306 100644
 --- a/ignition/preparation/runtime_core.py
 +++ b/ignition/preparation/runtime_core.py
-@@ -476,7 +476,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+@@ -559,7 +559,7 @@
      """Hand captured handles and preparation metadata to the native exporter."""
      import flare_heliopause
      from .tensor_metadata import live_metadata
@@ -185,15 +179,14 @@ index 9a5a8f95..fa24d306 100644
      from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
      from .host_memory import release_unused
      from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
-@@ -573,7 +573,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
+@@ -657,6 +657,7 @@
+         isinstance(model_contract, dict)
          and isinstance(model_contract.get("cache"), dict)
          and bool(model_contract["cache"].get("codec_layout"))
++        and should_embed_gpu_kv_codec()
      )
--    if has_codec_layout:
-+    if has_codec_layout and should_embed_gpu_kv_codec():
-         from .kv_codec import (
-             GPU_CODEC_MODULE_NAME,
-             codec_sm_headroom_warning,
+     workers = getattr(prepared, "persistent_workers", ())
+     worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
 diff --git a/tests/preparation/test_host_ranks.py b/tests/preparation/test_host_ranks.py
 index 5fc38335..1f8793e0 100644
 --- a/tests/preparation/test_host_ranks.py
@@ -250,6 +243,19 @@ index 5fc38335..1f8793e0 100644
      assert observed["export_progress"] is peer_progress
      assert (observed["export_cache"] is not None) is cache_enabled
      assert observed["export_remote_cache"] is cache_enabled
+@@ -2120,8 +2128,10 @@ def test_export_options_json_codec_is_dataclass_driven_and_rejects_unknown_keys(tmp_path):
+     assert host_ranks._decode_export_options(None) is None
+ 
+     # Unknown keys fail closed instead of silently dropping future ExportOptions fields.
+-    with pytest.raises(ValueError, match="unexpected export options fields: embed_gpu_kv_codec"):
+-        host_ranks._decode_export_options({**encoded, "embed_gpu_kv_codec": True})
++    with pytest.raises(ValueError, match="unexpected export options fields: unknown_option"):
++        host_ranks._decode_export_options({**encoded, "unknown_option": True})
++    with pytest.raises(ValueError, match="must be a boolean"):
++        host_ranks._decode_export_options({**encoded, "embed_gpu_kv_codec": 1})
+ 
+     # Missing required fields and invalid field types are rejected.
+     with pytest.raises(ValueError, match="missing required export option 'cache'"):
 diff --git a/tests/test_kv_codec.py b/tests/test_kv_codec.py
 index a8ef7d66..0d0f1495 100644
 --- a/tests/test_kv_codec.py
